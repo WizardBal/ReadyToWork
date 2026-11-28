@@ -13,6 +13,14 @@ local NOTICE_WIDTH = 470
 
 local CHANGELOG = {
   {
+    version = "1.59.1",
+    newModule = false,
+    notes = {
+      "Spell ranks & Bar profiles now preserve lower-rank spells automatically whenever a higher rank of the same spell is also on your bars (toggleable via 'Keep lower ranks when higher rank is on bars').",
+      "Added a per-character 'Kept lower-rank spells' drop zone and spellbook picker under Settings > Spell ranks (/rtw spells keep) to pin exact ranks even when no max-rank copy is on your bars.",
+    },
+  },
+  {
     version = "1.59.0",
     newModule = true,
     notes = {

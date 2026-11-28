@@ -832,6 +832,91 @@ editors.vendorItems = function(_, option)
   end
 end
 
+local spellPickerOpen = false
+editors.keptSpells = function(_, option)
+  local db = Helper.db.maxSpells
+  subtitle(option.label)
+  local drop = widget("spellDrop", function()
+    local zone = button()
+    zone.restFill = { .068, .074, .088, 1 }
+    zone.restBorder = W.colors.accentBorder
+    local badge = W.IconBadge(zone, "Interface\\Icons\\INV_Misc_Book_03", 26, 38)
+    badge:SetPoint("LEFT", 12, 0)
+    zone.label:ClearAllPoints(); zone.label:SetPoint("LEFT", 60, 8)
+    zone.label:SetTextColor(unpack(W.colors.text))
+    zone.label:SetText("Drop a spell here")
+    local hint = W.Font(zone, "dim"); hint:SetPoint("LEFT", 60, -9)
+    hint:SetText("Drag a ranked spell from your spellbook or action bar to keep it at that rank.")
+    local function acceptCursorSpell()
+      local ms = Helper.MaxSpells
+      if not (ms and ms.CursorSpell) then return end
+      local id, label = ms.CursorSpell()
+      if not id then return end
+      if not (InCombatLockdown and InCombatLockdown()) then pcall(ClearCursor) end
+      edit("Keep lower rank", function() ms.SetKept(id, true, label) end, "maxSpells")
+      draw()
+    end
+    zone:SetScript("OnReceiveDrag", acceptCursorSpell)
+    zone:SetScript("OnClick", function() if GetCursorInfo and GetCursorInfo() == "spell" then acceptCursorSpell() end end)
+    return zone
+  end, X, y, CW, 60)
+  tint(drop, false)
+  y = y + 68
+  local entries = {}
+  for id, stored in pairs(type(db.keepRanks) == "table" and db.keepRanks or {}) do
+    local label = Helper.MaxSpells and Helper.MaxSpells.Label and Helper.MaxSpells.Label(id)
+      or (type(stored) == "string" and stored or ("Spell #" .. id))
+    entries[#entries + 1] = { id = id, label = label }
+  end
+  table.sort(entries, function(a, b) if a.label ~= b.label then return a.label < b.label end return a.id < b.id end)
+  local listHeader = widget("spellListHeader", function()
+    local bar = CreateFrame("Frame", nil, content)
+    bar.title = W.Font(bar, "body"); bar.title:SetPoint("LEFT")
+    bar.pick = W.Button(bar, ""); bar.pick:SetSize(166, 26); bar.pick:SetPoint("RIGHT")
+    bar.pick:SetScript("OnClick", function() spellPickerOpen = not spellPickerOpen; draw() end)
+    return bar
+  end, X, y, CW, 28)
+  listHeader.title:SetText(("Kept lower ranks (%d)"):format(#entries))
+  listHeader.pick.label:SetText(spellPickerOpen and "Hide spellbook choices" or "Choose from spellbook...")
+  y = y + 34
+  for _, entry in ipairs(entries) do
+    local row = widget("keptSpell", function()
+      local part = CreateFrame("Frame", nil, content)
+      local c = W.colors.divider
+      local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
+      line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+      part.icon = W.Icon(part, questionMark, 22); part.icon:SetPoint("LEFT", 4, 0)
+      part.name = W.Font(part, "body"); part.name:SetPoint("LEFT", 36, 0); part.name:SetPoint("RIGHT", -84, 0)
+      part.remove = W.Button(part, "Remove"); part.remove:SetSize(74, 26); part.remove:SetPoint("RIGHT")
+      return part
+    end, X, y, CW, 36)
+    row.icon:SetTexture((Helper.MaxSpells and Helper.MaxSpells.Icon and Helper.MaxSpells.Icon(entry.id)) or questionMark)
+    row.name:SetText(entry.label)
+    row.remove:SetScript("OnClick", function()
+      edit("Remove kept spell", function()
+        if Helper.MaxSpells and Helper.MaxSpells.SetKept then Helper.MaxSpells.SetKept(entry.id, false)
+        elseif type(db.keepRanks) == "table" then db.keepRanks[entry.id] = nil end
+      end, "maxSpells")
+      draw()
+    end)
+    y = y + 36
+  end
+  if #entries == 0 then note("No individually kept lower-rank spells.") end
+  if spellPickerOpen then
+    local choices = {}
+    for _, choice in ipairs(Helper.MaxSpells and Helper.MaxSpells.LowerRankChoices and Helper.MaxSpells.LowerRankChoices() or {}) do
+      local id, label = choice.id, choice.label
+      local text = choice.onBar and (label .. "  (on bar)") or label
+      choices[#choices + 1] = node(text, function()
+        edit("Keep lower rank", function()
+          if Helper.MaxSpells and Helper.MaxSpells.SetKept then Helper.MaxSpells.SetKept(id, true, label) end
+        end, "maxSpells")
+      end)
+    end
+    if #choices == 0 then note("No other lower-rank spells available in your spellbook.") else tiles(choices) end
+  end
+end
+
 editors.protection = function(_, option)
   local db = Helper.db.destroy
   subtitle(option.label)

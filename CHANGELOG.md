@@ -1,5 +1,9 @@
 # ReadyToWork Changelog
 
+## 1.59.1 (2026-11-28): Keep lower-rank spells
+- **Automatic multi-rank preservation (Spell ranks & Bar profiles):** Lower-rank spells on your action bars and saved Bar profiles are now left untouched whenever a higher rank of the same spell is also present (controlled by **Keep lower ranks when higher rank is on bars** / `/rtw spells multi [on|off]`, on by default).
+- **Per-character kept-rank pins:** Added a **Kept lower-rank spells** drop zone and spellbook picker under **Settings > Spell ranks** (`/rtw spells keep [id|clear]`, `/rtw spells unkeep <id>`) to pin exact spell ranks even when no max-rank copy is on your bars.
+
 ## 1.59.0 (2026-11-28): Fast loot, Mailbox, per-character settings & quiet changelog
 
 - **New module — Fast loot (`FastLoot.lua`):**

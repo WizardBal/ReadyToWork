@@ -333,8 +333,28 @@ local function Label(entry)
   return "a button the game didn't show"
 end
 
+local function LayoutMaxRanks(slots)
+  if type(slots) ~= "table" or not (T.KeepLowerMultiOn and T.KeepLowerMultiOn()) then return nil end
+  local maxRanks = {}
+  for _, entry in pairs(slots) do
+    if type(entry) == "table" and entry.kind == "spell" and entry.name and entry.rank and entry.rank > (maxRanks[entry.name] or 0) then
+      maxRanks[entry.name] = entry.rank
+    end
+  end
+  return maxRanks
+end
+
+local function KeepLower(entry, maxRanks)
+  if not entry or entry.kind ~= "spell" then return false end
+  if T.IsRankKept and T.IsRankKept(entry.id) then return true end
+  if maxRanks and entry.name and entry.rank and maxRanks[entry.name] and entry.rank < maxRanks[entry.name] then
+    return true
+  end
+  return false
+end
+
 -- Whether `have` already is what `want` asks for.
-local function Matches(want, have)
+local function Matches(want, have, wantMaxRanks)
   if want == nil or have == nil then
     return want == have
   end
@@ -344,6 +364,9 @@ local function Matches(want, have)
   if want.kind == "spell" then
     if have.id == want.id then
       return true
+    end
+    if KeepLower(want, wantMaxRanks) then
+      return false
     end
     -- A higher rank of the same spell, as rank upgrades leave it, while they are on.
     return T.UpgradesOn() and want.name ~= nil and have.name == want.name and (have.rank or 0) >= (want.rank or 0)
@@ -397,8 +420,8 @@ end
 -- The spell ID a load puts on the bars for `want`: with rank upgrades on, the highest rank you know of it (a
 -- profile saved before you trained a rank put the old rank back, and nothing upgraded it until the next login);
 -- otherwise the saved rank, or the highest you know when that one is gone. nil when you know none.
-local function LoadSpellID(want)
-  if T.UpgradesOn() and want.name then
+local function LoadSpellID(want, maxRanks)
+  if T.UpgradesOn() and want.name and not KeepLower(want, maxRanks) then
     local best = T.HighestKnown(want.name)
     if best then
       return best.id
@@ -411,9 +434,9 @@ local function LoadSpellID(want)
   return best and best.id or nil
 end
 
-local function PickUp(want)
+local function PickUp(want, maxRanks)
   if want.kind == "spell" then
-    local id = LoadSpellID(want)
+    local id = LoadSpellID(want, maxRanks)
     if not id then
       return nil, "not learned"
     end
@@ -461,14 +484,14 @@ end
 
 -- `want` into `slot`; whatever was there is dropped (it was kept for undo first). Returns whether it worked,
 -- why not, and whether the slot was touched at all (nothing is, when `want` couldn't be picked up).
-local function Put(slot, want)
+local function Put(slot, want, maxRanks)
   if T.IsTotemSlot(slot) then
     -- The totem bar takes only spells, through SetMultiCastSpell (see TotemSlots in MaxSpells.lua): PlaceAction
     -- there showed the button until the next zone, then the game put the old one back.
     if want.kind ~= "spell" then
       return false, "the totem bar takes only totems", false
     end
-    local id = LoadSpellID(want)
+    local id = LoadSpellID(want, maxRanks)
     if not id then
       return false, "not learned", false
     end
@@ -481,7 +504,7 @@ local function Put(slot, want)
     end
     return false, "the totem bar didn't confirm it", true
   end
-  local held, why = PickUp(want)
+  local held, why = PickUp(want, maxRanks)
   if not held then
     DropCursor()
     return false, why, false
@@ -724,6 +747,7 @@ local function Apply(character, layout, spec, title)
     return false
   end
   local current = Snapshot(spec)
+  local layoutMax = LayoutMaxRanks(layout.slots)
   local steps, problems, right = {}, {}, 0
   for slot = 1, T.SLOT_LIMIT do
     local want, have = layout.slots[slot], current.slots[slot]
@@ -731,8 +755,8 @@ local function Apply(character, layout, spec, title)
       -- not readable when saved: left as it is
     elseif want == nil and T.IsTotemSlot(slot) then
       -- (an empty totem bar slot in the profile: the totem bar is never emptied, see Put)
-    elseif Matches(want, have) and not (want and want.kind == "spell" and LoadSpellID(want) and
-        have.id ~= LoadSpellID(want)) then
+    elseif Matches(want, have, layoutMax) and not (want and want.kind == "spell" and LoadSpellID(want, layoutMax) and
+        have.id ~= LoadSpellID(want, layoutMax)) then
       -- (the right spell on a lower rank than a load gives, with rank upgrades on, is put on the higher rank)
       if want then right = right + 1 end
     elseif not Placeable(want) then
@@ -768,7 +792,7 @@ local function Apply(character, layout, spec, title)
         problems[#problems + 1] = ("slot %d: couldn't clear it"):format(step.slot)
       end
     else
-      local done, reason, changed = Put(step.slot, step.want)
+      local done, reason, changed = Put(step.slot, step.want, layoutMax)
       touched = touched or changed
       if done then
         placed = placed + 1
@@ -889,8 +913,8 @@ local function SameRecord(base, key)
 end
 
 -- The same button either way round (with rank upgrades on, a higher rank of it counts).
-local function Same(a, b)
-  return Matches(a, b) or Matches(b, a)
+local function Same(a, b, aMax, bMax)
+  return Matches(a, b, aMax) or Matches(b, a, bMax)
 end
 
 -- After a crash right after a load (SavedVariables are written only at /reload or logout) the record still
@@ -902,12 +926,13 @@ end
 -- here, so they never are; and an ordinary change leaves most of the loaded profile's own buttons in place.
 local function LooksLike(layout, other, bars)
   local mine, theirs = 0, 0
+  local lMax, oMax = LayoutMaxRanks(layout.slots), LayoutMaxRanks(other.slots)
   for slot = 1, T.SLOT_LIMIT do
     local a, b, have = layout.slots[slot], other.slots[slot], bars[slot]
-    if have ~= nil and not Unreadable(have) and not Same(a, b) and Restorable(a) and Restorable(b) then
-      if Matches(a, have) then
+    if have ~= nil and not Unreadable(have) and not Same(a, b, lMax, oMax) and Restorable(a) and Restorable(b) then
+      if Matches(a, have, lMax) then
         mine = mine + 1
-      elseif Matches(b, have) then
+      elseif Matches(b, have, oMax) then
         theirs = theirs + 1
       end
     end
@@ -929,18 +954,20 @@ end
 
 -- A slot showing the profile's own button where the record has something else (you put it back, or a used-up
 -- item came back): from now on it is that button the slot is counted from.
-local function Refreshes(record, layout, slot, now)
+local function Refreshes(record, layout, slot, now, layoutMax, recordMax)
   local want = layout.slots[slot]
-  return record.slots ~= layout.slots and want ~= nil and Matches(want, now) and not Matches(want, record.slots[slot])
+  return record.slots ~= layout.slots and want ~= nil and Matches(want, now, layoutMax)
+    and not Matches(want, record.slots[slot], recordMax or layoutMax)
 end
-local function Refresh(record, layout, slot, now)
-  if Refreshes(record, layout, slot, now) then
+
+local function Refresh(record, layout, slot, now, layoutMax, recordMax)
+  if Refreshes(record, layout, slot, now, layoutMax, recordMax) then
     record.slots[slot] = now
   end
 end
 
-local function SlotDiffers(want, was, now)
-  return not (Unreadable(now) or Unreadable(was) or Matches(want, now) or Matches(was, now))
+local function SlotDiffers(want, was, now, layoutMax, recordMax)
+  return not (Unreadable(now) or Unreadable(was) or Matches(want, now, layoutMax) or Matches(was, now, recordMax))
 end
 
 -- The profile loaded on `spec` and the slots you changed since its record (a slot that differs from the record
@@ -966,25 +993,27 @@ local function Changes(character, spec, commit)
     return nil
   end
   local record = Record(character, spec, key, layout)
+  local layoutMax = LayoutMaxRanks(layout.slots)
+  local recordMax = LayoutMaxRanks(record.slots)
   local bars = {}
   local changed, count, replace, replaceCount, held, heldCount = {}, 0, {}, 0, {}, 0
   for slot = 1, T.SLOT_LIMIT do
     local now, want = Bars.ReadSlot(slot), layout.slots[slot]
     bars[slot] = now
     local was = record.slots[slot]
-    if Refreshes(record, layout, slot, now) then
+    if Refreshes(record, layout, slot, now, layoutMax, recordMax) then
       was = now
       if commit then
         record.slots[slot] = now
       end
     end
-    local differs = SlotDiffers(want, was, now)
+    local differs = SlotDiffers(want, was, now, layoutMax, recordMax)
     if differs and record.guess then
       differs = Restorable(now) and (was == nil or CanLoad(was))
     end
     if differs then
       local missingSameSpecMacro = layout.spec == spec and want ~= nil and want.kind == "macro" and resolveMacro(want) == nil
-      if want ~= nil and want.kind ~= "unknown" and not Matches(want, was) and not missingSameSpecMacro then
+      if want ~= nil and want.kind ~= "unknown" and not Matches(want, was, layoutMax) and not missingSameSpecMacro then
         if now ~= nil then
           replace[slot] = { want = want, now = now }
           replaceCount = replaceCount + 1
@@ -1274,10 +1303,12 @@ local function SlotChanged(slot)
     end
     if state and SameRecord(state.base, key) then
       local now = Bars.ReadSlot(slot)
-      Refresh(state.base, profile.layout, slot, now)
+      local layoutMax = LayoutMaxRanks(profile.layout.slots)
+      local recordMax = LayoutMaxRanks(state.base.slots)
+      Refresh(state.base, profile.layout, slot, now, layoutMax, recordMax)
       -- Travel can refresh slots without changing the buttons saved in them.
       if state.autoUpdate and Helper.db.barProfiles.enabled and
-          SlotDiffers(profile.layout.slots[slot], state.base.slots[slot], now) then
+          SlotDiffers(profile.layout.slots[slot], state.base.slots[slot], now, layoutMax, recordMax) then
         if not pendingUpdate or pendingUpdate.state ~= state or pendingUpdate.key ~= key then
           pendingUpdate = {character=character, state=state, key=key, spec=spec, name=profile.name, slots={}}
         end
@@ -1341,8 +1372,9 @@ function Bars.Undo(forSpec)
         base.slots[slot] = entry
       end
       local now = Snapshot(spec).slots
+      local undoMax = LayoutMaxRanks(undo.slots)
       for slot = 1, T.SLOT_LIMIT do
-        if not Matches(undo.slots[slot], now[slot]) then
+        if not Matches(undo.slots[slot], now[slot], undoMax) then
           base.slots[slot] = now[slot]
         end
       end

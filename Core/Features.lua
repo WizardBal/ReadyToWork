@@ -689,28 +689,40 @@ Declare{
   rowTip = "Keeps your action bars on the highest rank of each spell you know, and places newly learned spells in empty slots.",
   -- enabled: upgrade bar spells to the highest rank known. autoPlace: put newly learned spells in empty bar
   -- slots. blockGamePush stays on silently by default so switching specs doesn't re-push dropped spells.
-  defaults = { enabled = true, autoPlace = true, reportChanges = false },
-  prefs = { "enabled", "autoPlace", "reportChanges" },
+  -- keepLowerMulti: keep lower ranks untouched when a higher rank of the same spell is also on the bars.
+  -- keepRanks: [spellID] = label for specific downranked spells pinned individually.
+  defaults = { enabled = true, autoPlace = true, reportChanges = false, keepLowerMulti = true, keepRanks = {} },
+  prefs = { "enabled", "autoPlace", "reportChanges", "keepLowerMulti", "keepRanks" },
+  noReset = { keepRanks = true },
   status = function(db)
     return { db.enabled and "Upgrading bar spells" or "Rank upgrades off",
       db.autoPlace and "Places new spells" or "New spells manual" }
   end,
   statusChips = function(db)
+    local kept = Count(db.keepRanks)
     return {
       { label = "Rank upgrades", value = db.enabled and "Active" or "Off", tone = db.enabled and "accent" or "dim" },
       { label = "New spells", value = db.autoPlace and "Auto-place" or "Manual", tone = db.autoPlace and "accent" or "dim" },
+      { label = "Kept ranks", value = tostring(kept), tone = kept > 0 and "accent" or nil },
     }
   end,
   options = {
     { type = "toggle", key = "autoPlace", label = "Place new spells", cmd = "place",
       tip = "Puts spells new to this character in empty bar slots. Spells you had before, or that come back with a spec switch, stay off." },
+    { type = "toggle", key = "keepLowerMulti", label = "Keep lower ranks when higher rank is on bars", cmd = "multi",
+      tip = "When the same spell appears on your bars at two or more different ranks (such as max-rank Healing Wave and Rank 4), only the highest rank on your bars upgrades." },
     { type = "toggle", key = "reportChanges", label = "Report automatic bar changes in chat",
       tip = "Says in chat each time a bar slot is upgraded or a new spell is placed." },
     Word("Scan now", "scan", "Looks at your bars for lower spell ranks now.", { card = "status", header = true }),
+    { type = "custom", render = "keptSpells", card = "lists", label = "Kept lower-rank spells",
+      tip = "Specific spell ranks that never auto-upgrade, even when they are the only rank of that spell on your bars." },
   },
   apply = function(changed, db, command)
-    if not command then return end
-    if changed.autoPlace then command(db.autoPlace and "place on" or "place off") end
+    if Helper.MaxSpells and Helper.MaxSpells.Apply then
+      Helper.MaxSpells.Apply(changed)
+    elseif command and changed.autoPlace then
+      command(db.autoPlace and "place on" or "place off")
+    end
   end,
 }
 

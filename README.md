@@ -1,6 +1,6 @@
 # ReadyToWork
 
-Quality-of-life helpers for **World of Warcraft: Forever** (`v1.59.0`).
+Quality-of-life helpers for **World of Warcraft: Forever** (`v1.59.1`).
 
 Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over automatically, and `/bh`, `/balhelper`, `/minifan`, and `/mmfan` still work alongside `/rtw` and `/readytowork`.
 
@@ -72,8 +72,9 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 
 ### Spell ranks (`/rtw spells`, `/bms`, `/mrb`)
 - Keeps action bars (including shaman totem bar slots) on the highest rank of each spell you know, and places newly learned spells into empty visible bar slots (**Place new spells**).
+- Automatically preserves lower-rank spells when a higher rank of the same spell is also on your bars (**Keep lower ranks when higher rank is on bars**), plus a per-character **Kept lower-rank spells** drop zone and spellbook picker under **Settings > Spell ranks** to pin exact ranks.
 - Suppresses Blizzard's `AutoPushSpellToActionBar` during spec switches (`/rtw spells gamepush on` to re-enable).
-- **Commands:** `/rtw spells [scan|on|off|place [on|off]|casts [on|off]|gamepush [on|off]|status]`.
+- **Commands:** `/rtw spells [scan|on|off|place [on|off]|casts [on|off]|multi [on|off]|keep [id|clear]|unkeep <id>|gamepush [on|off]|status]`.
 
 ### Quest markers (`/rtw questkills`)
 - Marks living, attackable quest mobs on nameplates (and distant hovered creatures above your cursor) with customizable icons for kill and loot objectives.

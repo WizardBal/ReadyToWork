@@ -624,6 +624,125 @@ local function HasWork()
     return db.enabled or db.autoPlace or ownedCursorID ~= nil
 end
 
+local MaxSpells = {}
+Helper.MaxSpells = MaxSpells
+
+local function SpellLabel(id, fallback)
+    local entry = Spell(id)
+    if entry and entry.name then
+        return entry.rank and (entry.name .. " (Rank " .. entry.rank .. ")") or entry.name
+    end
+    return Text(fallback) and fallback or ("Spell #" .. tostring(id))
+end
+
+local function IsRankKept(id)
+    return db ~= nil and type(db.keepRanks) == "table" and Number(id) and db.keepRanks[id] ~= nil
+end
+
+local function KeepLowerMultiOn()
+    return ready == true and db ~= nil and db.keepLowerMulti ~= false
+end
+
+local function ShouldKeepRank(old, barMaxRank)
+    if not old then return false end
+    if IsRankKept(old.id) then return true end
+    if db and db.keepLowerMulti ~= false and barMaxRank and old.name and old.rank then
+        local highestOnBar = barMaxRank[old.name]
+        if highestOnBar and old.rank < highestOnBar then return true end
+    end
+    return false
+end
+
+function MaxSpells.IsKept(id)
+    return IsRankKept(id)
+end
+
+function MaxSpells.Label(id)
+    return SpellLabel(id, db and type(db.keepRanks) == "table" and db.keepRanks[id])
+end
+
+function MaxSpells.Icon(id)
+    if C_Spell and type(C_Spell.GetSpellTexture) == "function" then
+        local ok, tex = pcall(C_Spell.GetSpellTexture, id)
+        if ok and not Secret(tex) and tex then return tex end
+    end
+    if C_Spell and type(C_Spell.GetSpellInfo) == "function" then
+        local ok, info = pcall(C_Spell.GetSpellInfo, id)
+        if ok and not Secret(info) and type(info) == "table" and not Secret(info.iconID) and info.iconID then
+            return info.iconID
+        end
+    end
+end
+
+function MaxSpells.CursorSpell()
+    local kind, id = Cursor()
+    if kind ~= "spell" or not Number(id) or id <= 0 then
+        Say("Drag a ranked spell from your spellbook or action bar here.")
+        return nil
+    end
+    local entry = spells[id] or Spell(id)
+    if not (entry and entry.rank) then
+        Say("Only ranked spells can be pinned at a lower rank.")
+        return nil
+    end
+    return id, SpellLabel(id)
+end
+
+function MaxSpells.SetKept(id, keep, label)
+    if not db or not Number(id) or id <= 0 then return false end
+    if type(db.keepRanks) ~= "table" then db.keepRanks = {} end
+    if keep then
+        local entry = spells[id] or Spell(id)
+        if not (entry and entry.rank) then
+            return false, "Only ranked spells can be pinned at a lower rank."
+        end
+        db.keepRanks[id] = Text(label) and label or SpellLabel(id)
+    else
+        local had = db.keepRanks[id] ~= nil
+        db.keepRanks[id] = nil
+        if had and db.enabled then Request(true, nil, true) end
+    end
+    return true
+end
+
+function MaxSpells.LowerRankChoices()
+    if not ready then return {} end
+    if bookDirty then BuildBook() end
+    local onBar = {}
+    for slot = 1, SLOT_LIMIT do
+        local kind, id = Action(slot)
+        if kind == "spell" and Number(id) and id > 0 then onBar[id] = true end
+    end
+    local kept = type(db and db.keepRanks) == "table" and db.keepRanks or {}
+    local list = {}
+    for name, family in pairs(families) do
+        local high = family.highest and family.highest.rank or 0
+        for rank, id in pairs(family.ranks or {}) do
+            if not kept[id] and (rank < high or onBar[id]) then
+                list[#list + 1] = {
+                    id = id, name = name, rank = rank,
+                    label = SpellLabel(id), onBar = onBar[id] == true,
+                }
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.onBar ~= b.onBar then return a.onBar end
+        if a.name ~= b.name then return a.name < b.name end
+        return a.rank < b.rank
+    end)
+    return list
+end
+
+function MaxSpells.Apply(changed)
+    if not ready or not db then return end
+    syncCastEvent()
+    if not db.autoPlace then learnQueue, learnedByID = {}, {} end
+    if changed and db.enabled and (changed.keepRanks or (changed.keepLowerMulti and db.keepLowerMulti == false)) then
+        Request(true, nil, true)
+    end
+end
+
 local function APIsAvailable()
     return C_SpellBook and type(C_SpellBook.GetNumSpellBookSkillLines) == "function" and
         type(C_SpellBook.GetSpellBookSkillLineInfo) == "function" and
@@ -669,34 +788,54 @@ Process = function()
         end
         return
     end
-    stats.changed, stats.spellButtons, stats.macros, stats.unresolved, stats.placed = 0, 0, 0, 0, 0
+    stats.changed, stats.spellButtons, stats.macros, stats.unresolved, stats.placed, stats.kept = 0, 0, 0, 0, 0, 0
     stats.status = "up to date"
-    for slot = 1, db.enabled and rankWanted and SLOT_LIMIT or 0 do
-        if Locked() then pending = true; stats.status = "waiting for combat to end"; break end
-        local kind, id = Action(slot)
-        if kind == "macro" then
-            stats.macros = stats.macros + 1
-        elseif kind == "spell" and Number(id) and id > 0 then
-            stats.spellButtons = stats.spellButtons + 1
-            local old = spells[id] or Spell(id)
-            local family = old and families[old.name]
-            local attempt = old and family and (slot .. ":" .. family.highest.id)
-            if old and old.rank and family and not family.ambiguous and old.rank < family.highest.rank and
-                not failedUpgrades[attempt] then
-                local changed, blocked, reason
-                if IsTotemSlot(slot) then
-                    changed, blocked, reason = SetTotem(slot, old, family.highest)
-                else
-                    changed, blocked, reason = SetSpell(slot, old, family.highest)
+    if db.enabled and rankWanted then
+        local multiKeep = db.keepLowerMulti ~= false
+        local slotKinds, slotIDs, barMaxRank, scanned = {}, {}, {}, 0
+        for slot = 1, SLOT_LIMIT do
+            if Locked() then pending = true; stats.status = "waiting for combat to end"; break end
+            local kind, id = Action(slot)
+            scanned = slot
+            slotKinds[slot], slotIDs[slot] = kind, id
+            if multiKeep and kind == "spell" and Number(id) and id > 0 then
+                local entry = spells[id] or Spell(id)
+                if entry and entry.name and entry.rank and entry.rank > (barMaxRank[entry.name] or 0) then
+                    barMaxRank[entry.name] = entry.rank
                 end
-                if changed then stats.changed = stats.changed + 1 end
-                if reason then stats.status = reason end
-                -- A slot that wouldn't take the rank is left alone for the rest of the session: retrying it on
-                -- every later event picked it up and put it down again and again (see TotemSlots).
-                if not changed and reason and not reason:find("^waiting") then failedUpgrades[attempt] = true end
-                if blocked then pending = true; break end
-            elseif not old or not old.rank then
-                stats.unresolved = stats.unresolved + 1
+            end
+        end
+        for slot = 1, pending and 0 or scanned do
+            if Locked() then pending = true; stats.status = "waiting for combat to end"; break end
+            local kind, id = slotKinds[slot], slotIDs[slot]
+            if kind == "macro" then
+                stats.macros = stats.macros + 1
+            elseif kind == "spell" and Number(id) and id > 0 then
+                stats.spellButtons = stats.spellButtons + 1
+                local old = spells[id] or Spell(id)
+                local family = old and families[old.name]
+                local attempt = old and family and (slot .. ":" .. family.highest.id)
+                if old and old.rank and family and not family.ambiguous and old.rank < family.highest.rank and
+                    not failedUpgrades[attempt] then
+                    if ShouldKeepRank(old, multiKeep and barMaxRank or nil) then
+                        stats.kept = stats.kept + 1
+                    else
+                        local changed, blocked, reason
+                        if IsTotemSlot(slot) then
+                            changed, blocked, reason = SetTotem(slot, old, family.highest)
+                        else
+                            changed, blocked, reason = SetSpell(slot, old, family.highest)
+                        end
+                        if changed then stats.changed = stats.changed + 1 end
+                        if reason then stats.status = reason end
+                        -- A slot that wouldn't take the rank is left alone for the rest of the session: retrying it on
+                        -- every later event picked it up and put it down again and again (see TotemSlots).
+                        if not changed and reason and not reason:find("^waiting") then failedUpgrades[attempt] = true end
+                        if blocked then pending = true; break end
+                    end
+                elseif not old or not old.rank then
+                    stats.unresolved = stats.unresolved + 1
+                end
             end
         end
     end
@@ -704,8 +843,9 @@ Process = function()
     running = false
     if not pending then rankWanted = false end
     if reportRequested and not pending then
+        local keptNote = (stats.kept or 0) > 0 and ("; " .. stats.kept .. " lower-rank spell(s) kept") or ""
         Say("Scan complete: " .. stats.changed .. " spell button(s) upgraded; " .. stats.spellButtons ..
-            " spell button(s) checked. Status: " .. stats.status .. ".")
+            " spell button(s) checked" .. keptNote .. ". Status: " .. stats.status .. ".")
         reportRequested = false
     end
     if pending and not Locked() and Cursor() == nil then Request(false) end
@@ -777,6 +917,51 @@ local function Command(message)
         else Say("Use /rtw spells place on or /rtw spells place off."); return end
         if not db.autoPlace then learnQueue, learnedByID = {}, {} end
         Say("Place newly learned spells on your bars = " .. (db.autoPlace and "on" or "off") .. ".")
+    elseif command == "multi" then
+        if argument == "" or argument == "toggle" then db.keepLowerMulti = db.keepLowerMulti == false
+        elseif argument == "on" then db.keepLowerMulti = true
+        elseif argument == "off" then db.keepLowerMulti = false
+        else Say("Use /rtw spells multi on or /rtw spells multi off."); return end
+        if db.enabled and db.keepLowerMulti == false then Request(true, nil, true) end
+        Say("Keep lower ranks when higher rank is on bars = " .. (db.keepLowerMulti ~= false and "on" or "off") .. ".")
+    elseif command == "keep" then
+        if type(db.keepRanks) ~= "table" then db.keepRanks = {} end
+        if argument == "clear" then
+            local cleared = 0
+            for _ in pairs(db.keepRanks) do cleared = cleared + 1 end
+            db.keepRanks = {}
+            if db.enabled and cleared > 0 then Request(true, nil, true) end
+            Say(cleared > 0 and ("Cleared " .. cleared .. " kept lower-rank spell(s).") or "No kept lower-rank spells.")
+        elseif argument ~= "" then
+            local id = tonumber(argument)
+            local ok, err = MaxSpells.SetKept(id, true)
+            if ok then Say(SpellLabel(id) .. " will stay at that rank.")
+            else Say(err or "Use /rtw spells keep <spellID> or drag a spell into Settings > Spell ranks.") end
+        elseif Cursor() == "spell" then
+            local id, label = MaxSpells.CursorSpell()
+            if id then
+                if not Locked() then pcall(ClearCursor) end
+                MaxSpells.SetKept(id, true, label)
+                Say(label .. " will stay at that rank.")
+            end
+        else
+            local names = {}
+            for id, stored in pairs(db.keepRanks) do
+                names[#names + 1] = SpellLabel(id, stored) .. " (" .. id .. ")"
+            end
+            table.sort(names)
+            Say(#names > 0 and ("Kept lower ranks: " .. table.concat(names, ", ") .. ".")
+                or "No individually kept lower-rank spells.")
+        end
+    elseif command == "unkeep" then
+        local id = tonumber(argument)
+        if id and type(db.keepRanks) == "table" and db.keepRanks[id] ~= nil then
+            local label = SpellLabel(id, db.keepRanks[id])
+            MaxSpells.SetKept(id, false)
+            Say("Removed " .. label .. " from kept lower ranks.")
+        else
+            Say("Use /rtw spells unkeep <spellID> (check /rtw spells keep for IDs).")
+        end
     elseif command == "gamepush" then
         if argument == "on" or argument == "off" then db.blockGamePush = argument == "off"
         elseif argument == "" or argument == "toggle" then db.blockGamePush = not db.blockGamePush
@@ -789,9 +974,8 @@ local function Command(message)
         Say("Max-rank spells are in ReadyToWork's menu now: click the ReadyToWork minimap button, or /rtw menu.")
         if Helper.ShowMenu and command ~= "minimap" then Helper.ShowMenu() end
     else
-        Say("/rtw spells scan | on | off | casts [on|off] | place [on|off] | gamepush [on|off] | status  (/bms and /mrb still work)")
-        Say("Rank upgrades are on by default. Combat/cursor work waits. Macros keep their own cast commands. " ..
-            "Turn on chat reports in Spell ranks settings to print upgrades.")
+        Say("/rtw spells scan | on | off | multi [on|off] | keep [id|clear] | place [on|off] | casts [on|off] | status  (/bms and /mrb still work)")
+        Say("Rank upgrades are on by default. Lower ranks stay untouched when a higher rank is on your bars or pinned under Settings > Spell ranks.")
     end
 end
 
@@ -802,7 +986,7 @@ SLASH_BALMAXSPELLS4 = "/maxrankbars"
 SlashCmdList.BALMAXSPELLS = Command
 Helper.commands.spells = Command
 Helper.commands.maxspells = Command
-Helper.help[#Helper.help + 1] = "/rtw spells [scan|on|off|casts|place|status] - keep your bars on the highest spell ranks"
+Helper.help[#Helper.help + 1] = "/rtw spells [scan|on|off|multi|keep|place|status] - keep your bars on max ranks while protecting chosen downranks"
 
 -- Shared with BarLayouts.lua, so saving and restoring bars reads spells, the cursor and combat exactly as
 -- the rank upgrades do.
@@ -832,6 +1016,8 @@ Helper.BarTools = {
     end,
     -- Whether rank upgrades are on: then a higher rank of a saved spell counts as the same button.
     UpgradesOn = function() return ready == true and db ~= nil and db.enabled == true end,
+    IsRankKept = IsRankKept,
+    KeepLowerMultiOn = KeepLowerMultiOn,
 }
 
 local bookEvents = {
@@ -871,6 +1057,8 @@ Helper.Feature(function()
     if type(db.castCheck) ~= "boolean" then db.castCheck = false end
     if Secret(db.autoPlace) or type(db.autoPlace) ~= "boolean" then db.autoPlace = true end
     if Secret(db.blockGamePush) or type(db.blockGamePush) ~= "boolean" then db.blockGamePush = true end
+    if Secret(db.keepLowerMulti) or type(db.keepLowerMulti) ~= "boolean" then db.keepLowerMulti = true end
+    if type(db.keepRanks) ~= "table" then db.keepRanks = {} end
     -- This character's spells it has had (see `seen`). From the start, everything in its saved bar profiles and
     -- their records counts too, for both specs; the spellbook and the bars are added at every scan.
     local guidOK, guid = pcall(UnitGUID, "player")
