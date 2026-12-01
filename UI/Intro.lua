@@ -13,6 +13,16 @@ local NOTICE_WIDTH = 470
 
 local CHANGELOG = {
   {
+    version = "1.59.2",
+    newModule = false,
+    notes = {
+      "Quest markers now show kill and loot icons side-by-side when a mob needs both, with count badges matching Forever's creature difficulty colors.",
+      "Talk & quests adds 'Auto-accept soulbound quest items' (on by default) for newly looted soulbound drops while skipping tradeable quest items like Craftsman's Writs.",
+      "Frame resizing now stays centered while scrolling, scales Quick destroy and Bar profiles fans with their buttons, and works anytime via Alt + Mouse Wheel.",
+      "Mailbox gold totals wait cleanly for slot shifts, Flight timer tracks Moonglade Druid/gossip flights and Request Stop, Bar profiles auto-update defaults on, and the minimap orb defaults to top-left.",
+    },
+  },
+  {
     version = "1.59.1",
     newModule = false,
     notes = {

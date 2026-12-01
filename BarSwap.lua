@@ -209,9 +209,36 @@ end
 
 -- The swap button and its fan ---------------------------------------------------------------------------------
 
+local function ButtonScale()
+  local s = button and button.GetScale and button:GetScale()
+  if type(s) == "number" and s > 0 then return s end
+  return Helper.Frames and Helper.Frames.Scale and Helper.Frames.Scale("barProfiles") or 1
+end
+
+local function CenterInParent(frame)
+  if not (frame and frame.GetCenter) then return end
+  local x, y = frame:GetCenter()
+  if not (x and y) then return end
+  local fs = frame.GetEffectiveScale and frame:GetEffectiveScale()
+  local ps = UIParent and UIParent.GetEffectiveScale and UIParent:GetEffectiveScale()
+  if type(fs) == "number" and fs > 0 and type(ps) == "number" and ps > 0 then
+    local ratio = fs / ps
+    return x * ratio, y * ratio
+  end
+  local scale = frame.GetScale and frame:GetScale()
+  scale = type(scale) == "number" and scale > 0 and scale or 1
+  return x * scale, y * scale
+end
+
+local function SyncFanScale()
+  if fan and fan.SetScale then
+    fan:SetScale(ButtonScale())
+  end
+end
+
 -- Tiles stack up from a button in the lower half of the screen, down from one in the upper half.
 local function Direction()
-  local _, y = button:GetCenter()
+  local _, y = CenterInParent(button)
   local height = UIParent:GetHeight()
   if y and height and y > height / 2 then
     return -1
@@ -220,10 +247,7 @@ local function Direction()
 end
 
 local function TooltipAnchor(owner, horizontalFan)
-  local x, y
-  if owner and owner.GetCenter then
-    x, y = owner:GetCenter()
-  end
+  local x, y = CenterInParent(owner)
   local w, h = UIParent and UIParent.GetWidth and UIParent:GetWidth(), UIParent and UIParent.GetHeight and UIParent:GetHeight()
   if horizontalFan then
     return (y and h and y > h / 2) and "ANCHOR_BOTTOM" or "ANCHOR_TOP"
@@ -453,6 +477,7 @@ function UI.OpenFan()
   if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(button) then
     GameTooltip:Hide()
   end
+  SyncFanScale()
   fanOpen = true
   openedAt, awaySince = GetTime(), nil
   fanPage = nil
@@ -467,6 +492,11 @@ end
 
 -- Spreads the tiles out, then watches for the mouse to leave.
 local function FanUpdate()
+  local fs = fan and fan.GetScale and fan:GetScale()
+  if type(fs) == "number" and math.abs(fs - ButtonScale()) > 1e-4 then
+    SyncFanScale()
+    fanSettled = false
+  end
   local now = GetTime()
   if not fanSettled then
     fanSettled = not PlaceTiles(now - openedAt)
@@ -509,7 +539,7 @@ local function ShowButtonTooltip(self)
   end
   GameTooltip:AddLine("Click: choose a profile to load.", 1, 1, 1)
   GameTooltip:AddLine("Right-click: bar profile settings.", 0.6, 0.6, 0.6)
-  GameTooltip:AddLine("Alt-drag: move this button.", 0.6, 0.6, 0.6)
+  GameTooltip:AddLine("Alt-drag: move · Alt-scroll: resize.", 0.6, 0.6, 0.6)
   GameTooltip:Show()
 end
 
@@ -573,6 +603,15 @@ local function BuildButton()
   fan = CreateFrame("Frame", nil, UIParent)
   fan:Hide()
   fan:SetScript("OnUpdate", FanUpdate)
+  SyncFanScale()
+  if Helper.Frames and Helper.Frames.OnPlace then
+    Helper.Frames.OnPlace("barProfiles", function()
+      SyncFanScale()
+      if fanOpen then
+        PlaceTiles(GetTime() - openedAt)
+      end
+    end)
+  end
 end
 
 -- Shows or hides the button and names the profile loaded on this spec. A fan opened in another spec closes.
@@ -582,6 +621,7 @@ function UI.Refresh()
   end
   local show = settings.enabled and settings.button
   button:SetShown(show)
+  SyncFanScale()
   if not show then
     UI.CloseFan()
     return

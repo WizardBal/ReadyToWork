@@ -488,7 +488,7 @@ Declare{
         { label = "Included", value = tostring(Count(db.included)) },
         { label = "Free slots", value = tostring(Helper.FreeSlots and Helper.FreeSlots() or 0) },
       },
-      note = "Alt-drag the button to move it, or right-click it for settings.",
+      note = "Alt-drag to move, Alt-scroll to resize, or right-click for settings.",
     }
   end,
   options = {
@@ -796,8 +796,9 @@ Declare{
   description = "Skips NPC chat, accepts quests and hands them in: three switches, each on its own.",
   rowTip = "Three separate switches: Skip talk picks an NPC's only chat line page after page; Auto-accept takes offered quests; Auto-turn in hands in finished ones. A strip of buttons on the dialog and quest windows flips them. Hold Shift while you start talking to do it yourself that time.",
   -- buttons: where the Skip talk / Accept / Turn in strip sits on the dialogue and quest windows.
-  defaults = { enabled = true, skip = false, accept = false, turnIn = false, acceptGrey = true, chat = true, buttons = "top" },
-  prefs = { "enabled", "skip", "accept", "turnIn", "acceptGrey", "chat", "buttons" },
+  defaults = { enabled = true, skip = false, accept = false, turnIn = false, acceptGrey = true, acceptItems = true,
+    chat = true, buttons = "top" },
+  prefs = { "enabled", "skip", "accept", "turnIn", "acceptGrey", "acceptItems", "chat", "buttons" },
   status = function()
     return Helper.Talk and Helper.Talk.Status() or {}
   end,
@@ -815,6 +816,8 @@ Declare{
       sub = true, requires = "Auto-accept quests",
       enabled = function(db) return db.accept == true end,
       tip = "Also takes quests far below your level (gray in the list) when Auto-accept quests is on. Untick it to leave those for you." },
+    { type = "toggle", key = "acceptItems", label = "Auto-accept soulbound quest items", cmd = "items",
+      tip = "Automatically uses and accepts newly looted soulbound items that begin a quest. Non-soulbound or tradeable items (such as Craftsman's Writs) are never auto-accepted." },
     { type = "toggle", key = "chat", label = "Report in chat", cmd = "chat",
       tip = "A chat line for each quest accepted or handed in, and when a window was left open for you (a reward to choose, a cost, PvP)." },
     { type = "choice", key = "buttons", label = "Buttons", card = "appearance", cmd = "buttons",
@@ -897,7 +900,7 @@ Declare{
   description = "One minimap button: it fans out your other addons' minimap buttons and opens ReadyToWork.",
   rowTip = "Gathers your addons' minimap buttons behind ReadyToWork's minimap button, which fans them out.",
   -- enabled: collect the minimap buttons into the fan (UI\Launcher.lua, was the addon Minimap Fan).
-  defaults = { enabled = true, autoClose = true, angle = 225, ignored = {}, order = {}, pageSize = 15, style = "fan" },
+  defaults = { enabled = true, autoClose = true, angle = 135, ignored = {}, order = {}, pageSize = 15, style = "fan" },
   prefs = { "enabled", "autoClose", "angle", "ignored", "order", "pageSize", "style" },
   atomic = { order = true },
   noReset = { angle = true },
@@ -970,7 +973,7 @@ Declare{
     }
   end,
   options = {
-    { type = "note", text = "Unlock frames outlines every RTW frame so you can drag to move, scroll to resize, or right-click to reset. Alt-drag also moves any frame anytime." },
+    { type = "note", text = "Unlock frames outlines every RTW frame so you can drag to move, scroll to resize, or right-click to reset. Alt-drag moves and Alt-scroll resizes any frame anytime." },
     { type = "toggle", key = "updateChat", label = "Announce updates in chat",
       tip = "Prints a short chat notice once when ReadyToWork updates to a new version (off by default)." },
     { type = "action", label = "Unlock frames", run = function() Helper.commands.unlock() end },

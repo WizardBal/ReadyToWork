@@ -20,7 +20,7 @@
 -- (QuestFlagsPVP) and quests with GetQuestMoneyToGet() > 0; and hands in with GetQuestReward(choice), choice 0
 -- when there is none. The chat icon is file 132053 (interface/gossipframe/gossipgossipicon.blp).
 
-local _, Helper = ...
+local ADDON, Helper = ...
 
 local Talk = {}
 Helper.Talk = Talk
@@ -28,6 +28,10 @@ Helper.Talk = Talk
 local CHAT_ICON = 132053
 local MAX_STEPS = 15
 local END_DELAY = 1.5   -- a conversation has ended when no dialogue or quest window comes back within this
+local ITEM_START_DELAY = 0.25
+local ITEM_RESUME_DELAY = 0.15
+local ITEM_USE_TIMEOUT = 2.0
+local WARBOUND_BINDS = { [7] = true, [8] = true, [9] = true }
 local DENY = { "unlearn", "reset", "home", "bind", "teleport", "duel", "buy", "purchase", "cost" }
 local SWITCHES = {
   { key = "skip", word = "skip", label = "Skip talk",
@@ -44,10 +48,19 @@ local steps, paused, seen, tried = 0, false, {}, {}
 local last          -- the last conversation event, to act on at once when a switch is turned on mid-talk
 local strip
 local endToken = 0
+local seenBagQuests, bagSnapshotted = {}, false
+local itemQueue, itemTried, itemBusy = {}, {}, {}
+local pendingItem, itemTimerToken = nil, 0
+local itemBlocked, itemBlockedSaid, lastAcceptItems = false, false, nil
 
 local function Plain(value)
   if issecretvalue and issecretvalue(value) then return nil end
   return value
+end
+
+local function Accessible(tbl)
+  return type(tbl) == "table" and (not issecretvalue or not issecretvalue(tbl))
+    and (not canaccesstable or canaccesstable(tbl))
 end
 
 local function Call(func, ...)
@@ -189,19 +202,437 @@ local function Title()
   return type(title) == "string" and title ~= "" and title or "the quest"
 end
 
-local function OnDetail(startItemID)
-  last = function() OnDetail(startItemID) end
-  if not settings.accept or not Ready() then return end
-  if startItemID and startItemID ~= 0 then return end                         -- the game makes it a pop-up
-  if Call(QuestGetAutoAccept) and Call(QuestIsFromAreaTrigger) then return end -- ditto
-  if Call(QuestFlagsPVP) then
-    Say(("%s flags you for PvP: accept it yourself if you want it."):format(Title()))
+-- Soulbound quest items ------------------------------------------------------------------------------------------
+
+local BLOCKING_FRAMES = {
+  "QuestFrame", "GossipFrame", "MerchantFrame", "MailFrame",
+  "TradeFrame", "AuctionHouseFrame", "LootFrame", "BankFrame",
+}
+
+local ScheduleItemQueue, ProcessItemQueue
+
+local function Bags()
+  if Helper.Bags then return Helper.Bags() end
+  local lastBag = _G.NUM_TOTAL_EQUIPPED_BAG_SLOTS or _G.NUM_BAG_SLOTS or 4
+  local list = {}
+  for bag = 0, lastBag do
+    list[#list + 1] = bag
+  end
+  return list
+end
+
+local function ItemBindType(itemID)
+  local getItemInfo = (type(C_Item) == "table" and rawget(C_Item, "GetItemInfo")) or _G.GetItemInfo
+  if type(getItemInfo) ~= "function" then return nil end
+  local function fourteenth(ok, ...)
+    if ok then return Plain((select(14, ...))) end
+  end
+  return fourteenth(pcall(getItemInfo, itemID))
+end
+
+local function IsSoulboundSlot(bag, slot, info)
+  if not Accessible(info) or Plain(info.hasLoot) == true or Plain(info.isLocked) == true then
+    return false
+  end
+  local itemID = Plain(info.itemID)
+  if type(itemID) ~= "number" or itemID <= 0 or Plain(info.isBound) ~= true then
+    return false
+  end
+  local locMaker = type(_G.ItemLocation) == "table" and rawget(_G.ItemLocation, "CreateFromBagAndSlot")
+  if type(locMaker) == "function" and type(C_Item) == "table" then
+    local loc = Call(locMaker, _G.ItemLocation, bag, slot)
+    if Accessible(loc) then
+      local isBoundFn = rawget(C_Item, "IsBound")
+      if type(isBoundFn) == "function" and Plain(Call(isBoundFn, loc)) == false then
+        return false
+      end
+      local isWueFn = rawget(C_Item, "IsBoundToAccountUntilEquip")
+      if type(isWueFn) == "function" and Plain(Call(isWueFn, loc)) == true then
+        return false
+      end
+    end
+  end
+  local bindType = ItemBindType(itemID)
+  if type(bindType) == "number" and WARBOUND_BINDS[bindType] then
+    return false
+  end
+  return true
+end
+
+local function RawSlotQuest(bag, slot)
+  if type(C_Container) ~= "table" or type(C_Container.GetContainerItemQuestInfo) ~= "function" then
+    return nil
+  end
+  local qinfo = Call(C_Container.GetContainerItemQuestInfo, bag, slot)
+  if not Accessible(qinfo) then return nil end
+  local qID = Plain(qinfo.questID)
+  if type(qID) == "number" and qID > 0 then
+    return qID, Plain(qinfo.isActive) == true
+  end
+end
+
+local function SlotQuestID(bag, slot)
+  local qID, isActive = RawSlotQuest(bag, slot)
+  if not qID or isActive then return nil end
+  if type(C_QuestLog) == "table" then
+    local isOn = rawget(C_QuestLog, "IsOnQuest")
+    if type(isOn) == "function" and Plain(Call(isOn, qID)) == true then return nil end
+    local isDone = rawget(C_QuestLog, "IsQuestFlaggedCompleted")
+    if type(isDone) == "function" and Plain(Call(isDone, qID)) == true then return nil end
+  end
+  return qID
+end
+
+local function SlotKey(bag, slot, itemID, questID)
+  local guid = Helper.BagItemGUID and Helper.BagItemGUID(bag, slot)
+  if type(guid) == "string" and guid ~= "" then
+    return "guid:" .. guid
+  end
+  return tostring(itemID) .. ":" .. tostring(questID)
+end
+
+local function FindBagQuestItem(questID, itemID)
+  if type(C_Container) ~= "table" or type(C_Container.GetContainerNumSlots) ~= "function"
+      or type(C_Container.GetContainerItemInfo) ~= "function" then
+    return nil
+  end
+  for _, bag in ipairs(Bags()) do
+    local slots = Plain(Call(C_Container.GetContainerNumSlots, bag)) or 0
+    for slot = 1, slots do
+      local info = Call(C_Container.GetContainerItemInfo, bag, slot)
+      local slotItemID = Accessible(info) and Plain(info.itemID)
+      if type(slotItemID) == "number" and slotItemID > 0 then
+        local rawQ = RawSlotQuest(bag, slot)
+        local matchItem = itemID and slotItemID == itemID and (not rawQ or not questID or rawQ == questID)
+        local matchQuest = not itemID and questID and rawQ == questID
+        if matchItem or matchQuest then
+          return bag, slot, info, IsSoulboundSlot(bag, slot, info), rawQ or questID
+        end
+      end
+    end
+  end
+end
+
+local function SnapshotBagQuests()
+  seenBagQuests = {}
+  if type(C_Container) ~= "table" or type(C_Container.GetContainerNumSlots) ~= "function"
+      or type(C_Container.GetContainerItemInfo) ~= "function" then
     return
   end
+  local totalSlots = 0
+  for _, bag in ipairs(Bags()) do
+    local slots = Plain(Call(C_Container.GetContainerNumSlots, bag)) or 0
+    totalSlots = totalSlots + slots
+    for slot = 1, slots do
+      local info = Call(C_Container.GetContainerItemInfo, bag, slot)
+      local itemID = Accessible(info) and Plain(info.itemID)
+      if type(itemID) == "number" and itemID > 0 then
+        local qID = RawSlotQuest(bag, slot)
+        if qID then
+          seenBagQuests[SlotKey(bag, slot, itemID, qID)] = true
+        end
+      end
+    end
+  end
+  if totalSlots > 0 then
+    bagSnapshotted = true
+  end
+end
+
+local function ClearItemWork()
+  itemQueue = {}
+  pendingItem = nil
+  itemTimerToken = itemTimerToken + 1
+end
+
+local function SyncAcceptItemsState()
+  local active = settings and settings.enabled == true and settings.acceptItems == true
+  if active == lastAcceptItems then return end
+  lastAcceptItems = active
+  ClearItemWork()
+  if active then
+    SnapshotBagQuests()
+  end
+end
+
+local function IsPanelShown(frame)
+  return Accessible(frame) and not (frame.IsForbidden and Call(frame.IsForbidden, frame))
+    and Call(frame.IsShown, frame) == true
+end
+
+local function ForgetClosedItemWindows()
+  local manager = type(C_PlayerInteractionManager) == "table" and C_PlayerInteractionManager or nil
+  for kind in pairs(itemBusy) do
+    if type(kind) == "number" and manager and type(manager.IsInteractingWithNpcOfType) == "function"
+        and Plain(Call(manager.IsInteractingWithNpcOfType, kind)) == false then
+      itemBusy[kind] = nil
+    end
+  end
+  if itemBusy.loot and not IsPanelShown(_G.LootFrame) and (Plain(Call(GetNumLootItems)) or 0) == 0 then
+    itemBusy.loot = nil
+  end
+  if itemBusy.trade and not IsPanelShown(_G.TradeFrame) then
+    itemBusy.trade = nil
+  end
+end
+
+local function ItemPaused()
+  if not settings or not settings.enabled or not settings.acceptItems or itemBlocked then return true end
+  if Call(IsShiftKeyDown) == true then return true end
+  if Call(_G.InCombatLockdown) == true or Plain(Call(UnitAffectingCombat, "player")) == true then return true end
+  if Plain(Call(UnitIsDeadOrGhost, "player")) == true then return true end
+  if Call(GetCursorInfo) ~= nil then return true end
+  if Plain(Call(UnitCastingInfo, "player")) ~= nil or Plain(Call(UnitChannelInfo, "player")) ~= nil then
+    return true
+  end
+  ForgetClosedItemWindows()
+  if next(itemBusy) then return true end
+  for _, name in ipairs(BLOCKING_FRAMES) do
+    if IsPanelShown(_G[name]) then return true end
+  end
+  return false
+end
+
+local function SlotMatchesEntry(bag, slot, entry)
+  local info = Call(C_Container.GetContainerItemInfo, bag, slot)
+  if not Accessible(info) or Plain(info.itemID) ~= entry.itemID then return nil end
+  local qID = SlotQuestID(bag, slot)
+  if not qID or (entry.questID and qID ~= entry.questID) then return nil end
+  if not IsSoulboundSlot(bag, slot, info) then return nil end
+  local key = SlotKey(bag, slot, info.itemID, qID)
+  if key ~= entry.key or itemTried[key] then return nil end
+  return info, qID, key
+end
+
+local function FindQueuedSlot(entry)
+  local info, qID, key = SlotMatchesEntry(entry.bag, entry.slot, entry)
+  if info then return entry.bag, entry.slot, info, qID, key end
+  for _, bag in ipairs(Bags()) do
+    local slots = Plain(Call(C_Container.GetContainerNumSlots, bag)) or 0
+    for slot = 1, slots do
+      info, qID, key = SlotMatchesEntry(bag, slot, entry)
+      if info then return bag, slot, info, qID, key end
+    end
+  end
+end
+
+function ScheduleItemQueue(delay)
+  if not settings or not settings.enabled or not settings.acceptItems or itemBlocked then return end
+  if #itemQueue == 0 or pendingItem then return end
+  itemTimerToken = itemTimerToken + 1
+  local token = itemTimerToken
+  C_Timer.After(delay or ITEM_START_DELAY, function()
+    if token ~= itemTimerToken then return end
+    ProcessItemQueue()
+  end)
+end
+
+function ProcessItemQueue()
+  if pendingItem or ItemPaused() then return end
+  if type(C_Container) ~= "table" or type(C_Container.UseContainerItem) ~= "function" then return end
+  while #itemQueue > 0 do
+    local entry = table.remove(itemQueue, 1)
+    local bag, slot, info, qID, key = FindQueuedSlot(entry)
+    if bag then
+      itemTried[key] = true
+      seenBagQuests[key] = true
+      local attempt = {
+        key = key,
+        bag = bag,
+        slot = slot,
+        itemID = info.itemID,
+        questID = qID,
+        link = Plain(info.hyperlink) or entry.link,
+        isSoulbound = true,
+        at = Call(GetTime) or 0,
+      }
+      pendingItem = attempt
+      local ok = pcall(C_Container.UseContainerItem, bag, slot)
+      if not ok then
+        if pendingItem == attempt then pendingItem = nil end
+        ScheduleItemQueue(ITEM_RESUME_DELAY)
+        return
+      end
+      if pendingItem == attempt then
+        C_Timer.After(ITEM_USE_TIMEOUT, function()
+          if pendingItem == attempt then
+            pendingItem = nil
+            ScheduleItemQueue(ITEM_RESUME_DELAY)
+          end
+        end)
+      end
+      return
+    end
+  end
+end
+
+local function EnqueueItem(entry)
+  for _, existing in ipairs(itemQueue) do
+    if existing.key == entry.key then return end
+  end
+  itemQueue[#itemQueue + 1] = entry
+end
+
+local function ScanLootedQuestItems()
+  if not settings or not settings.enabled or not settings.acceptItems or itemBlocked then return end
+  if type(C_Container) ~= "table" or type(C_Container.GetContainerNumSlots) ~= "function"
+      or type(C_Container.GetContainerItemInfo) ~= "function" then
+    return
+  end
+  if not bagSnapshotted then
+    SnapshotBagQuests()
+    return
+  end
+  local present = {}
+  local foundNew = false
+  for _, bag in ipairs(Bags()) do
+    local slots = Plain(Call(C_Container.GetContainerNumSlots, bag)) or 0
+    for slot = 1, slots do
+      local info = Call(C_Container.GetContainerItemInfo, bag, slot)
+      local itemID = Accessible(info) and Plain(info.itemID)
+      if type(itemID) == "number" and itemID > 0 then
+        local rawQ = RawSlotQuest(bag, slot)
+        if rawQ then
+          local key = SlotKey(bag, slot, itemID, rawQ)
+          present[key] = true
+          if not seenBagQuests[key] and not itemTried[key] and IsSoulboundSlot(bag, slot, info) then
+            local qID = SlotQuestID(bag, slot)
+            if qID then
+              seenBagQuests[key] = true
+              EnqueueItem({
+                key = key,
+                bag = bag,
+                slot = slot,
+                itemID = itemID,
+                questID = qID,
+                link = Plain(info.hyperlink),
+              })
+              foundNew = true
+            end
+          end
+        end
+      end
+    end
+  end
+  for key in pairs(seenBagQuests) do
+    if not present[key] then seenBagQuests[key] = nil end
+  end
+  for key in pairs(itemTried) do
+    if not present[key] then itemTried[key] = nil end
+  end
+  if foundNew and not ItemPaused() then
+    ScheduleItemQueue(ITEM_START_DELAY)
+  end
+end
+
+local function OnActionBlocked(addon, action)
+  if addon == ADDON and pendingItem and type(action) == "string" and action:find("UseContainerItem", 1, true) then
+    pendingItem = nil
+    itemBlocked = true
+    itemQueue = {}
+    if not itemBlockedSaid then
+      itemBlockedSaid = true
+      Helper.Print("The game wants a click to start a quest item here; right-click it in your bags to auto-accept.")
+    end
+  end
+end
+
+local function AcceptDetailQuest(fromLink, fromPopup, questID)
+  if Call(QuestFlagsPVP) then
+    Say(("%s flags you for PvP: accept it yourself if you want it."):format(Title()))
+    return false
+  end
   local title = Title()
+  last = nil
   Step()
-  if Call(QuestGetAutoAccept) then AcknowledgeAutoAcceptQuest() else AcceptQuest() end
-  Say("Accepted " .. title .. ".")
+  if Call(QuestGetAutoAccept) then
+    AcknowledgeAutoAcceptQuest()
+  else
+    AcceptQuest()
+  end
+  if fromPopup and type(questID) == "number" and questID > 0 and type(_G.RemoveAutoQuestPopUp) == "function" then
+    Call(_G.RemoveAutoQuestPopUp, questID)
+  end
+  if type(fromLink) == "string" and fromLink ~= "" then
+    Say(("Accepted %s (from %s)."):format(title, fromLink))
+  else
+    Say("Accepted " .. title .. ".")
+  end
+  return true
+end
+
+local function OnDetail(startItemID)
+  last = function() OnDetail(startItemID) end
+  local questID = Plain(Call(_G.GetQuestID))
+  if startItemID and startItemID ~= 0 then
+    if settings.enabled and settings.acceptItems and not (paused or Call(IsShiftKeyDown) == true) then
+      local bag, slot, info, isSoulbound = FindBagQuestItem(questID, startItemID)
+      if bag and isSoulbound and type(questID) == "number" and questID > 0
+          and type(_G.ShowQuestOffer) == "function" then
+        local link = Accessible(info) and Plain(info.hyperlink) or nil
+        local key = Accessible(info) and SlotKey(bag, slot, info.itemID, questID) or nil
+        if key then
+          seenBagQuests[key] = true
+          itemTried[key] = true
+        end
+        local offer = {
+          key = key,
+          bag = bag,
+          slot = slot,
+          itemID = startItemID,
+          questID = questID,
+          link = link,
+          isSoulbound = true,
+          fromPopup = true,
+          at = Call(GetTime) or 0,
+        }
+        pendingItem = offer
+        C_Timer.After(0, function()
+          if pendingItem == offer and settings.enabled and settings.acceptItems
+              and not (paused or Call(IsShiftKeyDown) == true) then
+            Call(_G.ShowQuestOffer, questID)
+          elseif pendingItem == offer then
+            pendingItem = nil
+          end
+        end)
+      end
+    end
+    return
+  end
+
+  if pendingItem then
+    local now = Call(GetTime) or 0
+    local fresh = (now - (pendingItem.at or 0)) <= ITEM_USE_TIMEOUT
+    local matches = not questID or not pendingItem.questID or questID == pendingItem.questID
+    if fresh and matches then
+      local current = pendingItem
+      pendingItem = nil
+      if settings.enabled and settings.acceptItems and not (paused or Call(IsShiftKeyDown) == true)
+          and steps < MAX_STEPS then
+        if current.isSoulbound == false then return end
+        AcceptDetailQuest(current.link, current.fromPopup, questID or current.questID)
+        ScheduleItemQueue(ITEM_RESUME_DELAY)
+      end
+      return
+    elseif not fresh then
+      pendingItem = nil
+    end
+  end
+
+  if not Plain(Call(_G.UnitExists, "questnpc")) and type(questID) == "number" and questID > 0 then
+    local bag, _, _, isSoulbound = FindBagQuestItem(questID)
+    if bag then
+      if not isSoulbound then return end
+      if settings.enabled and (settings.accept or settings.acceptItems) and Ready() then
+        AcceptDetailQuest(nil, false, questID)
+      end
+      return
+    end
+  end
+
+  if not settings.accept or not Ready() then return end
+  if Call(QuestGetAutoAccept) and Call(QuestIsFromAreaTrigger) then return end -- ditto
+  AcceptDetailQuest(nil, false, questID)
 end
 
 local function Costs()
@@ -339,6 +770,7 @@ local function Hosted(host)
 end
 
 function Talk.Refresh()
+  SyncAcceptItemsState()
   if not strip then return end
   local host = (GossipFrame and GossipFrame:IsShown() and GossipFrame) or (QuestFrame and QuestFrame:IsShown() and QuestFrame)
   if host then Place(host) else strip:Hide() end
@@ -350,7 +782,11 @@ function Talk.Status()
   for _, switch in ipairs(SWITCHES) do
     parts[#parts + 1] = switch.label .. ": " .. (settings[switch.key] and "on" or "off")
   end
-  return { table.concat(parts, " · ") }
+  local lines = { table.concat(parts, " · ") }
+  if settings.acceptItems then
+    lines[#lines + 1] = "Soulbound quest items: on"
+  end
+  return lines
 end
 
 function Talk.StatusChips()
@@ -359,6 +795,12 @@ function Talk.StatusChips()
     local on = settings and settings[switch.key] == true
     chips[#chips + 1] = { label = switch.label, value = on and "On" or "Off", tone = on and "accent" or "dim" }
   end
+  local itemsOn = settings and settings.acceptItems == true
+  chips[#chips + 1] = {
+    label = "Quest items",
+    value = itemsOn and "Soulbound" or "Off",
+    tone = itemsOn and "accent" or "dim",
+  }
   return chips
 end
 
@@ -367,11 +809,14 @@ Talk.MAX_STEPS = MAX_STEPS
 Helper.Feature(function()
   settings = Helper.db.talk
   if settings.buttons ~= "top" and settings.buttons ~= "bottom" and settings.buttons ~= "hidden" then settings.buttons = "top" end
+  lastAcceptItems = settings.enabled == true and settings.acceptItems == true
+  SnapshotBagQuests()
 
   Helper.On("GOSSIP_SHOW", function() Hosted(GossipFrame); OnGossip() end)
   Helper.On("GOSSIP_CLOSED", function(continuing)
     if not continuing then MaybeEnded() end
     Talk.Refresh()
+    ScheduleItemQueue(ITEM_RESUME_DELAY)
   end)
   Helper.On("QUEST_GREETING", function() Hosted(QuestFrame); OnGreeting() end)
   Helper.On("QUEST_DETAIL", function(startItemID) Hosted(QuestFrame); OnDetail(startItemID) end)
@@ -380,7 +825,56 @@ Helper.Feature(function()
   Helper.On("QUEST_FINISHED", function()
     MaybeEnded()
     Talk.Refresh()
+    ScheduleItemQueue(ITEM_RESUME_DELAY)
   end)
+  Helper.On("BAG_UPDATE_DELAYED", function()
+    ScanLootedQuestItems()
+  end)
+  Helper.On("LOOT_OPENED", function()
+    itemBusy.loot = true
+  end)
+  Helper.On("LOOT_CLOSED", function()
+    itemBusy.loot = nil
+    ScheduleItemQueue(ITEM_RESUME_DELAY)
+  end)
+  Helper.On("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", function(kind)
+    itemBusy[kind or "window"] = true
+  end)
+  Helper.On("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(kind)
+    itemBusy[kind or "window"] = nil
+    ScheduleItemQueue(ITEM_RESUME_DELAY)
+  end)
+  Helper.On("TRADE_SHOW", function()
+    itemBusy.trade = true
+  end)
+  Helper.On("TRADE_CLOSED", function()
+    itemBusy.trade = nil
+    ScheduleItemQueue(ITEM_RESUME_DELAY)
+  end)
+  Helper.On("PLAYER_REGEN_ENABLED", function()
+    ScheduleItemQueue(ITEM_RESUME_DELAY)
+  end)
+  Helper.On("PLAYER_UNGHOST", function()
+    ScheduleItemQueue(ITEM_RESUME_DELAY)
+  end)
+  Helper.On("MODIFIER_STATE_CHANGED", function()
+    if Call(IsShiftKeyDown) ~= true then
+      ScheduleItemQueue(ITEM_RESUME_DELAY)
+    end
+  end)
+  Helper.OnUnit("UNIT_SPELLCAST_STOP", { "player" }, function()
+    ScheduleItemQueue(ITEM_RESUME_DELAY)
+  end)
+  Helper.On("PLAYER_ENTERING_WORLD", function()
+    for kind in pairs(itemBusy) do itemBusy[kind] = nil end
+    pendingItem = nil
+    if not bagSnapshotted then
+      SnapshotBagQuests()
+    end
+    ScheduleItemQueue(2)
+  end)
+  Helper.On("ADDON_ACTION_BLOCKED", OnActionBlocked)
+  Helper.On("ADDON_ACTION_FORBIDDEN", OnActionBlocked)
 
   Helper.commands.talk = function(rest)
     local word, arg = rest:match("^(%S*)%s*(.-)$")
@@ -392,6 +886,12 @@ Helper.Feature(function()
       Helper.Print(("%s %s."):format(switch.label, value and "on" or "off"))
       Paint()
       if value and settings.enabled and last then last() end
+    elseif word == "items" and (arg == "" or arg == "on" or arg == "off") then
+      local value
+      if arg == "on" then value = true elseif arg == "off" then value = false else value = not settings.acceptItems end
+      settings.acceptItems = value
+      SyncAcceptItemsState()
+      Helper.Print("Auto-accepting soulbound quest items " .. (value and "on." or "off."))
     elseif word == "grey" and (arg == "on" or arg == "off") then
       settings.acceptGrey = arg == "on"
       Helper.Print("Accepting grey (low-level) quests " .. arg .. ".")
@@ -407,8 +907,8 @@ Helper.Feature(function()
       Helper.Toggle(settings, word, "Talk & quests")
       Talk.Refresh()
     else
-      Helper.Print("/rtw talk [on|off|skip|accept|turnin [on|off]|grey on|off|chat on|off|buttons top|bottom|hidden]")
+      Helper.Print("/rtw talk [on|off|skip|accept|turnin|items [on|off]|grey on|off|chat on|off|buttons top|bottom|hidden]")
     end
   end
-  Helper.help[#Helper.help + 1] = "/rtw talk skip | accept | turnin [on|off] - skip NPC chat, accept quests, hand in quests (each on its own)"
+  Helper.help[#Helper.help + 1] = "/rtw talk skip | accept | turnin | items [on|off] - skip chat, accept/turn in quests, or accept soulbound quest items"
 end)

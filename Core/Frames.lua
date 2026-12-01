@@ -8,7 +8,7 @@ local Frames = {}
 Helper.Frames = Frames
 
 local registered, order = {}, {}
-local deferred = {}
+local deferred, listeners = {}, {}
 
 local MIN_SCALE, MAX_SCALE = 0.5, 2
 local OWN_HINTS = { destroy = true, barProfiles = true }
@@ -46,6 +46,27 @@ local function Place(key)
   end
   local scale = type(saved) == "table" and tonumber(saved[5]) or 1
   if target.SetScale then target:SetScale(math.max(MIN_SCALE, math.min(MAX_SCALE, scale))) end
+  if listeners[key] then
+    for _, fn in ipairs(listeners[key]) do
+      pcall(fn)
+    end
+  end
+end
+
+-- Offset from a frame's anchor point to its center, in that frame's own units.
+function Frames.CenterOffset(point, w, h)
+  w, h = w or 0, h or 0
+  local dx = (point == "LEFT" or point == "TOPLEFT" or point == "BOTTOMLEFT") and (w / 2)
+    or (point == "RIGHT" or point == "TOPRIGHT" or point == "BOTTOMRIGHT") and (-w / 2) or 0
+  local dy = (point == "BOTTOM" or point == "BOTTOMLEFT" or point == "BOTTOMRIGHT") and (h / 2)
+    or (point == "TOP" or point == "TOPLEFT" or point == "TOPRIGHT") and (-h / 2) or 0
+  return dx, dy
+end
+
+function Frames.OnPlace(key, fn)
+  if type(key) ~= "string" or type(fn) ~= "function" then return end
+  listeners[key] = listeners[key] or {}
+  listeners[key][#listeners[key] + 1] = fn
 end
 
 Helper.positionSetters = setmetatable({}, { __index = function(_, key) return registered[key] and function() Place(key) end end })
@@ -88,11 +109,13 @@ function Frames.Reset(key)
   Place(key)
 end
 
--- Sets a frame's size, 0.5 to 2 times its normal size.
+-- Sets a frame's size, 0.5 to 2 times its normal size, keeping its visual center fixed.
 function Frames.SetScale(key, scale)
   local entry = registered[key]
   if not entry then return end
+  local oldScale = Frames.Scale(key)
   scale = math.floor(math.max(MIN_SCALE, math.min(MAX_SCALE, scale)) * 20 + 0.5) / 20
+  if scale == oldScale then return end
   local saved = Helper.db.positions[key]
   local point, relativePoint, x, y
   if type(saved) == "table" and saved[1] then
@@ -100,6 +123,12 @@ function Frames.SetScale(key, scale)
   else
     point, relativePoint, x, y = entry.default[1], entry.default[2], entry.default[3], entry.default[4]
   end
+  local w = entry.frame.GetWidth and entry.frame:GetWidth() or 0
+  local h = entry.frame.GetHeight and entry.frame:GetHeight() or 0
+  local dx, dy = Frames.CenterOffset(point, w, h)
+  local ratio = oldScale / scale
+  x = (x + dx) * ratio - dx
+  y = (y + dy) * ratio - dy
   Frames.Save(key, point, relativePoint, x, y, scale)
   Place(key)
 end
@@ -133,9 +162,24 @@ function Frames.CanChange(key)
   return entry ~= nil and not (InCombat() and Protected(entry.frame))
 end
 
+local function SyncWheel(entry)
+  if not entry or not entry.title or not entry.frame or not entry.frame.EnableMouseWheel then return end
+  if not Frames.CanChange(entry.key) then return end
+  local over = entry.hovered == true or (entry.frame.IsMouseOver and entry.frame:IsMouseOver() == true)
+  local shown = not entry.frame.IsShown or entry.frame:IsShown() == true
+  local alt = type(IsAltKeyDown) == "function" and IsAltKeyDown() == true
+  entry.frame:EnableMouseWheel(over and shown and alt)
+end
+
+Helper.On("MODIFIER_STATE_CHANGED", function()
+  for _, key in ipairs(order) do
+    SyncWheel(registered[key])
+  end
+end)
+
 -- Makes a frame draggable and remembers where it was left. With `needsAlt` it only moves while Alt is held,
 -- for frames that also take clicks. `...` is its first place: point, relativePoint, x, y.
--- Frames with a title in a feature's `frames` (or `options.title`) show in unlock mode.
+-- Frames with a title in a feature's `frames` (or `options.title`) show in unlock mode and resize on Alt-scroll.
 function Helper.MakeMovable(target, key, needsAlt, ...)
   local title
   for _, name in ipairs(Helper.featureOrder) do
@@ -143,7 +187,8 @@ function Helper.MakeMovable(target, key, needsAlt, ...)
     if frames and frames[key] then title = frames[key] end
   end
   if not registered[key] then order[#order + 1] = key end
-  registered[key] = { frame = target, title = title, default = { ... }, needsAlt = needsAlt, key = key }
+  local entry = { frame = target, title = title, default = { ... }, needsAlt = needsAlt, key = key }
+  registered[key] = entry
   target:SetMovable(true)
   target:SetClampedToScreen(true)
   target:EnableMouse(true)
@@ -163,10 +208,24 @@ function Helper.MakeMovable(target, key, needsAlt, ...)
     end
   end)
   target.ResetPosition = function() Frames.Reset(key) end
+  if title then
+    if target.EnableMouseWheel then target:EnableMouseWheel(false) end
+    local hook = target.HookScript or target.SetScript
+    if hook then
+      hook(target, "OnEnter", function() entry.hovered = true; SyncWheel(entry) end)
+      hook(target, "OnLeave", function() entry.hovered = false; SyncWheel(entry) end)
+      hook(target, "OnHide", function() entry.hovered = false; SyncWheel(entry) end)
+      hook(target, "OnMouseWheel", function(_, delta)
+        if type(IsAltKeyDown) ~= "function" or not IsAltKeyDown() then return end
+        if not Frames.CanChange(key) then return end
+        Frames.SetScale(key, Frames.Scale(key) + delta * 0.05)
+      end)
+    end
+  end
   -- (the destroy button and the swap button say how to move them in their own first-use tips)
   if title and not OWN_HINTS[key] and target.HookScript then
     target:HookScript("OnShow", function()
-      Frames.Hint(key, ("%s: %s to move it. /rtw unlock moves, resizes or resets any ReadyToWork frame.")
+      Frames.Hint(key, ("%s: %s to move it, Alt-scroll to resize it. /rtw unlock moves, resizes or resets any ReadyToWork frame.")
         :format(title, needsAlt and "Alt-drag" or "drag"))
     end)
   end

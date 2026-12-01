@@ -1,6 +1,6 @@
 # ReadyToWork
 
-Quality-of-life helpers for **World of Warcraft: Forever** (`v1.59.1`).
+Quality-of-life helpers for **World of Warcraft: Forever** (`v1.59.2`).
 
 Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over automatically, and `/bh`, `/balhelper`, `/minifan`, and `/mmfan` still work alongside `/rtw` and `/readytowork`.
 
@@ -21,8 +21,8 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
   - **Per-character vs. account-wide settings:** **Sell & repair**, **Auto-open**, **Quick destroy**, **Spell ranks**, and **Talk & quests** are saved per character (existing characters keep their lists; new alts start clean). Copy settings between characters via **General > Character settings**, a page's **···** menu, or `/rtw copy [character] [helper]`.
 - **Unlock mode (`/rtw unlock`, General > Unlock frames, or key binding):**
   - Outlines ReadyToWork's movable frames (**Destroy button**, **Bar profile swap button**, **Flight timer**), even while hidden.
-  - Drag to move, mouse wheel to resize, right-click to reset. **Done**, Escape, or `/rtw unlock` ends it.
-  - Alt-drag (**Destroy button**, **Bar profile swap button**) or plain drag (**Flight timer**) also works at any time.
+  - Drag to move, mouse wheel to resize (in place around the center), right-click to reset. **Done**, Escape, or `/rtw unlock` ends it.
+  - Alt-drag (**Destroy button**, **Bar profile swap button**) or plain drag (**Flight timer**) moves frames anytime, and **Alt + Mouse Wheel** resizes any HUD frame directly.
 - **Key bindings & AddOns entry:**
   - Listed under **Options > AddOns > ReadyToWork**.
   - Bindings under **Options > Keybindings > ReadyToWork**: Settings window, Quick menu, Unlock frames, Skip talk, Accept quests, Turn in quests.
@@ -77,14 +77,15 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 - **Commands:** `/rtw spells [scan|on|off|place [on|off]|casts [on|off]|multi [on|off]|keep [id|clear]|unkeep <id>|gamepush [on|off]|status]`.
 
 ### Quest markers (`/rtw questkills`)
-- Marks living, attackable quest mobs on nameplates (and distant hovered creatures above your cursor) with customizable icons for kill and loot objectives.
+- Marks living, attackable quest mobs on nameplates (and distant hovered creatures above your cursor) with customizable icons for kill and loot objectives, showing both side-by-side when a mob satisfies both.
+- Remaining kill and loot counts are color-coded to match WoW Forever creature difficulty (gray / green / yellow / orange / red).
 - In groups, defaults to marking only mobs confirmed for your own quests; enable **Party guesses** if you also want unattributed group quest mobs marked.
 - **Commands:** `/rtw questkills [on|off|preview|check|log|party on|off]`.
 
 ### Talk & quests (`/rtw talk`)
-- Three independent switches — **Skip talk**, **Auto-accept quests**, and **Auto-turn in quests** — controlled via a 3-button strip on dialog/quest frames, the quick menu, key bindings, or `/rtw talk`.
-- Leaves reward choices, gold-cost turn-ins, PvP-flag quests, and item/area-started popups to you. Hold **Shift** when starting a conversation to pause all three for that NPC.
-- **Commands:** `/rtw talk [on|off|skip|accept|turnin [on|off]|grey on|off|chat on|off|buttons top|bottom|hidden]`.
+- Three independent NPC switches — **Skip talk**, **Auto-accept quests**, and **Auto-turn in quests** — controlled via a 3-button strip on dialog/quest frames, the quick menu, key bindings, or `/rtw talk`, plus an **Auto-accept soulbound quest items** toggle (on by default) for newly looted soulbound quest-starters while leaving non-soulbound/tradeable items (such as Craftsman's Writs) untouched.
+- Leaves reward choices, gold-cost turn-ins, PvP-flag quests, and area popups to you. Hold **Shift** when starting a conversation to pause all automation for that NPC.
+- **Commands:** `/rtw talk [on|off|skip|accept|turnin|items [on|off]|grey on|off|chat on|off|buttons top|bottom|hidden]`.
 
 ### Gather tooltips (`/rtw gather`)
 - Adds required skill vs. your current skill (with gear/racial bonuses) to tooltips of herbs, ore veins, locked chests, fishing pools, and skinnable/gatherable corpses, colored by recipe difficulty (`red` / `orange` / `yellow` / `green` / `gray`).
@@ -93,6 +94,7 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 
 ### Flight timer (`/rtw flight`)
 - Displays a countdown bar while on a flight path, using your own timed flights first, then ForeverDungeonJournal / InFlight Classic Era estimates (`FlightTimes.lua`), then continent-pace distance estimates, adjusting for the Frequent Flier perk.
+- Tracks gossip flights such as Moonglade Druid routes and shows **Stopping early** cleanly when you press Request Stop on a multi-hop flight without overwriting saved route times.
 - Includes an **ETA button** to post your remaining time to party or instance chat, and adds known/estimated flight times to flight-map tooltips.
 - **Commands:** `/rtw flight [on|off|test|reset|forget|party [on|off]]`.
 

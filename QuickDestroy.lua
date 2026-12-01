@@ -341,11 +341,35 @@ local function ShortMoney(copper)
   return math.floor(copper / 10000) .. "g" .. (silver > 0 and (" " .. silver .. "s") or "")
 end
 
-local function TooltipAnchor(owner, horizontalFan)
-  local x, y
-  if owner and owner.GetCenter then
-    x, y = owner:GetCenter()
+local function ButtonScale()
+  local s = button and button.GetScale and button:GetScale()
+  if type(s) == "number" and s > 0 then return s end
+  return Helper.Frames and Helper.Frames.Scale and Helper.Frames.Scale("destroy") or 1
+end
+
+local function CenterInParent(frame)
+  if not (frame and frame.GetCenter) then return end
+  local x, y = frame:GetCenter()
+  if not (x and y) then return end
+  local fs = frame.GetEffectiveScale and frame:GetEffectiveScale()
+  local ps = UIParent and UIParent.GetEffectiveScale and UIParent:GetEffectiveScale()
+  if type(fs) == "number" and fs > 0 and type(ps) == "number" and ps > 0 then
+    local ratio = fs / ps
+    return x * ratio, y * ratio
   end
+  local scale = frame.GetScale and frame:GetScale()
+  scale = type(scale) == "number" and scale > 0 and scale or 1
+  return x * scale, y * scale
+end
+
+local function SyncFanScale()
+  if fan and fan.SetScale then
+    fan:SetScale(ButtonScale())
+  end
+end
+
+local function TooltipAnchor(owner, horizontalFan)
+  local x, y = CenterInParent(owner)
   local w, h = UIParent and UIParent.GetWidth and UIParent:GetWidth(), UIParent and UIParent.GetHeight and UIParent:GetHeight()
   if horizontalFan then
     return (y and h and y > h / 2) and "ANCHOR_BOTTOM" or "ANCHOR_TOP"
@@ -472,14 +496,14 @@ end
 FanStep = function(count)
   local dir=settings.direction
   if dir=="left" then return -PITCH_ACROSS,0 elseif dir=="right" then return PITCH_ACROSS,0 elseif dir=="up" then return 0,PITCH_UP elseif dir=="down" then return 0,-PITCH_UP end
-  local x, y = button:GetCenter()
+  local x, y = CenterInParent(button)
   local width, height = UIParent:GetWidth(), UIParent:GetHeight()
   if not (x and y and width and height) then
     return -PITCH_ACROSS, 0
   end
   local toLeft = x > width / 2
   local room = toLeft and x or (width - x)
-  if room >= (count + 0.5) * PITCH_ACROSS then
+  if room >= (count + 0.5) * PITCH_ACROSS * ButtonScale() then
     return toLeft and -PITCH_ACROSS or PITCH_ACROSS, 0
   end
   return 0, y < height / 2 and PITCH_UP or -PITCH_UP
@@ -563,6 +587,7 @@ function Destroy.OpenFan()
   if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(button) then
     GameTooltip:Hide()
   end
+  SyncFanScale()
   fanOpen = true
   openedAt, awaySince = GetTime(), nil
   if FillFan() == 0 then
@@ -579,6 +604,11 @@ end
 
 -- Spreads the row out, then watches for the mouse to leave.
 local function FanUpdate()
+  local fs = fan and fan.GetScale and fan:GetScale()
+  if type(fs) == "number" and math.abs(fs - ButtonScale()) > 1e-4 then
+    SyncFanScale()
+    fanSettled = false
+  end
   local now = GetTime()
   if not fanSettled then
     fanSettled = not PlaceSlots(now - openedAt)
@@ -642,6 +672,7 @@ function Destroy.Refresh()
   button.Icon:SetTexture(dragging and DROP_ICON or found.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
   button.Count:SetText(found and (found.total or (found.count > 1 and found.count or "")) or "")
   button:Show()
+  SyncFanScale()
   if fanOpen and not dragging then
     FillFan()
     PlaceSlots(GetTime() - openedAt)
@@ -786,7 +817,7 @@ local function BuildButton()
         { ("The least valuable junk in your bags: %s for the stack."):format(Helper.Money(target.value)), 1, 1, 1 },
         { DROP_HINT, 0.6, 0.6, 0.6 },
         { "Right-click: settings.", 0.6, 0.6, 0.6 },
-        { "Alt-drag: move this button.", 0.6, 0.6, 0.6 },
+        { "Alt-drag: move · Alt-scroll: resize.", 0.6, 0.6, 0.6 },
       }, TooltipAnchor(self, false))
     else
       GameTooltip:SetOwner(self, TooltipAnchor(self, false))
@@ -796,7 +827,7 @@ local function BuildButton()
         GameTooltip:AddLine("Click: choose a stack to destroy.", 1, 1, 1, true)
       end
       GameTooltip:AddLine("Right-click: settings.", 0.6, 0.6, 0.6)
-      GameTooltip:AddLine("Alt-drag: move this button.", 0.6, 0.6, 0.6)
+      GameTooltip:AddLine("Alt-drag: move · Alt-scroll: resize.", 0.6, 0.6, 0.6)
       GameTooltip:Show()
     end
   end)
@@ -807,6 +838,15 @@ local function BuildButton()
   fan = CreateFrame("Frame", nil, UIParent)
   fan:Hide()
   fan:SetScript("OnUpdate", FanUpdate)
+  SyncFanScale()
+  if Helper.Frames and Helper.Frames.OnPlace then
+    Helper.Frames.OnPlace("destroy", function()
+      SyncFanScale()
+      if fanOpen then
+        PlaceSlots(GetTime() - openedAt)
+      end
+    end)
+  end
 end
 
 Helper.Feature(function()

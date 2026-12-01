@@ -1,5 +1,14 @@
 # ReadyToWork Changelog
 
+## 1.59.2 (2026-11-30): Quest markers, soulbound quest items, frame resizing & fixes
+- **Quest markers (`QuestKills.lua`):** Show kill and loot icons side-by-side with independent counts when a mob satisfies both objectives, and match badge count/border colors to WoW Forever creature difficulty (`C_PlayerInfo.GetContentDifficultyCreatureForPlayer` and Forever nameplate bands).
+- **Talk & quests (`Talk.lua`, `Core/Features.lua`):** Added **Auto-accept soulbound quest items** (`/rtw talk items [on|off]`, on by default) to auto-use and accept newly looted soulbound quest-starting items when safe while keeping pre-existing items and non-soulbound/tradeable items (such as Craftsman's Writs) untouched.
+- **Quick destroy, Bar profiles & Unlock resizing (`Core/Frames.lua`, `UI/Unlock.lua`, `QuickDestroy.lua`, `BarSwap.lua`, `FlightTimer.lua`):**
+  - Resizing now stays pinned around a frame's visual center without drifting while scrolling, Unlock mode keeps overlays steady with a scaled footprint indicator, **Quick destroy** and **Bar profiles** fans scale proportionally with their buttons, and **Alt + Mouse Wheel** resizes any HUD frame directly anytime without leaving camera scroll blocked.
+- **Mailbox (`Mailbox.lua`):** Fixed batch gold summaries double-counting when mail slots shifted during async deletion, waiting for `PLAYER_MONEY` settlement before reporting.
+- **Flight timer (`FlightTimer.lua`, `FlightTimes.lua`):** Added Alliance/Horde Moonglade Druid gossip flights and generic gossip-flight learning, plus clean **Stopping early** handling for multi-hop Request Stop without overwriting full-route times.
+- **Defaults & Minimap layout (`BarLayouts.lua`, `Core/Features.lua`, `UI/Launcher.lua`):** Turned **Auto-update current spec profile** on by default for Bar profiles, and moved the default minimap button position to the top-left (`135°`) so fresh profiles clear the LFG eye.
+
 ## 1.59.1 (2026-11-28): Keep lower-rank spells
 - **Automatic multi-rank preservation (Spell ranks & Bar profiles):** Lower-rank spells on your action bars and saved Bar profiles are now left untouched whenever a higher rank of the same spell is also present (controlled by **Keep lower ranks when higher rank is on bars** / `/rtw spells multi [on|off]`, on by default).
 - **Per-character kept-rank pins:** Added a **Kept lower-rank spells** drop zone and spellbook picker under **Settings > Spell ranks** (`/rtw spells keep [id|clear]`, `/rtw spells unkeep <id>`) to pin exact spell ranks even when no max-rank copy is on your bars.

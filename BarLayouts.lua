@@ -568,6 +568,10 @@ local function SpecState(character, spec)
   return character.specs[spec]
 end
 
+local function AutoUpdateOn(state)
+  return not state or state.autoUpdate ~= false
+end
+
 local applying = false   -- a load or undo is changing the slots (see Apply)
 
 -- "Undo the last load", per character and spec, for this session only: { layout = the bars before the load,
@@ -1219,7 +1223,7 @@ local function scheduleAutoUpdate()
     autoTimer = nil
     local job = pendingUpdate
     if not job then return end
-    if not Helper.db.barProfiles.enabled or not job.state.autoUpdate or Bars.ActiveSpec() ~= job.spec
+    if not Helper.db.barProfiles.enabled or not AutoUpdateOn(job.state) or Bars.ActiveSpec() ~= job.spec
         or job.character.active[job.spec] ~= job.key then
       pendingUpdate = nil
       return
@@ -1254,8 +1258,9 @@ SyncAutoUpdate = function(quiet)
   local spec = Bars.ActiveSpec()
   local character = spec and Character(false)
   local key = character and character.active[spec]
-  local state = key and character.specs[spec]
-  if not (state and state.autoUpdate) then return end
+  if not key then return end
+  local state = character.specs[spec]
+  if not AutoUpdateOn(state) then return end
   if CursorKind() ~= nil or ReadBlocker() then return end
   local profile, _, count, _, replaceCount = Changes(character, spec, false)
   if profile and (count + replaceCount) > 0 then
@@ -1269,8 +1274,9 @@ function Bars.NoteAutoPlace(slot)
   local character = spec and Character(false)
   local key = character and character.active[spec]
   local profile = key and character.profiles[key]
-  local state = profile and character.specs[spec]
-  if not (state and state.autoUpdate and type(profile.layout) == "table" and type(profile.layout.slots) == "table") then return end
+  if not (profile and type(profile.layout) == "table" and type(profile.layout.slots) == "table") then return end
+  local state = SpecState(character, spec)
+  if not AutoUpdateOn(state) then return end
   if not pendingUpdate or pendingUpdate.state ~= state or pendingUpdate.key ~= key then
     pendingUpdate = { character = character, state = state, key = key, spec = spec, name = profile.name, slots = {} }
   end
@@ -1307,7 +1313,7 @@ local function SlotChanged(slot)
       local recordMax = LayoutMaxRanks(state.base.slots)
       Refresh(state.base, profile.layout, slot, now, layoutMax, recordMax)
       -- Travel can refresh slots without changing the buttons saved in them.
-      if state.autoUpdate and Helper.db.barProfiles.enabled and
+      if AutoUpdateOn(state) and Helper.db.barProfiles.enabled and
           SlotDiffers(profile.layout.slots[slot], state.base.slots[slot], now, layoutMax, recordMax) then
         if not pendingUpdate or pendingUpdate.state ~= state or pendingUpdate.key ~= key then
           pendingUpdate = {character=character, state=state, key=key, spec=spec, name=profile.name, slots={}}
@@ -1316,7 +1322,8 @@ local function SlotChanged(slot)
         scheduleAutoUpdate()
       end
     end
-  elseif state and state.autoUpdate and Helper.db.barProfiles.enabled then
+  elseif AutoUpdateOn(state) and Helper.db.barProfiles.enabled then
+    state = SpecState(character, spec)
     if not pendingUpdate or pendingUpdate.state ~= state or pendingUpdate.key ~= key then
       pendingUpdate = {character=character, state=state, key=key, spec=spec, name=profile.name, slots={}}
     end
@@ -1471,12 +1478,16 @@ end
 
 -- The profile loaded or saved last on `spec` (its display name), or nil.
 function Bars.AutoUpdate(value)
-  local spec=Bars.ActiveSpec()
-  local char=spec and Character(value~=nil)
+  local spec = Bars.ActiveSpec()
+  if not spec then return false end
+  if value == nil then
+    local char = Character(false)
+    return AutoUpdateOn(char and char.specs[spec])
+  end
+  local char = Character(true)
   if not char then return false end
-  if value==nil then return char.specs[spec] and char.specs[spec].autoUpdate==true or false end
-  local state=SpecState(char,spec)
-  state.autoUpdate=value==true
+  local state = SpecState(char, spec)
+  state.autoUpdate = value == true
   ClearAutoWarning(spec, char.active[spec])
   if state.autoUpdate then
     if Settled() and not ReadBlocker() and CursorKind() == nil then
@@ -1490,7 +1501,7 @@ function Bars.AutoUpdate(value)
     end
   end
   Changed()
-  return state.autoUpdate==true
+  return state.autoUpdate == true
 end
 
 -- Read-only reason why auto-update has paused with unsaved changes on `spec`, or nil.
@@ -1498,8 +1509,9 @@ function Bars.AutoUpdateHoldReason(spec)
   if not settings or not settings.enabled or not spec then return nil end
   local character = Character(false)
   local key = character and character.active[spec]
-  local state = key and character.specs[spec]
-  if not (state and state.autoUpdate) then return nil end
+  if not key then return nil end
+  local state = character.specs[spec]
+  if not AutoUpdateOn(state) then return nil end
   local profile, _, count, _, replaceCount = Changes(character, spec, false)
   if not profile or (count + replaceCount) == 0 then return nil end
   if CursorKind() ~= nil then

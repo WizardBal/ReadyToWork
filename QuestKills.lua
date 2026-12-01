@@ -22,6 +22,8 @@ local PLACEMENTS = {
   right = { "LEFT", "RIGHT", 5, 0 },
   above = { "BOTTOM", "TOP", 0, 5 },
 }
+local DUAL_GAP = 6
+local DEFAULT_BADGE_COLOR = { 0.95, 0.95, 0.95 }
 local settings, lineTypes, refreshTimer
 local questByID, idByTitle = {}, {}
 local questRevision=0
@@ -221,10 +223,15 @@ local function KindOfQuests(quests)
       end
     end
   end
-  if itemCount > 0 and settings.loot then
+  local wantKill = monsterCount > 0 and settings.kills
+  local wantLoot = itemCount > 0 and settings.loot
+  if wantKill and wantLoot then
+    return "both", monsterRem, itemRem
+  end
+  if wantLoot then
     return "item", itemRem
   end
-  if monsterCount > 0 and settings.kills then
+  if wantKill then
     return "monster", monsterRem
   end
 end
@@ -316,6 +323,9 @@ local function MatchTooltip(data)
       end
     end
   end
+  if sawKill and sawLoot then
+    return "both", nil, nil, killRemaining, lootRemaining
+  end
   if sawKill then
     return "monster", nil, nil, killRemaining
   end
@@ -326,9 +336,9 @@ local function MatchTooltip(data)
   if hidden or unnamedQuest then
     -- A quest of yours the game named, with what it says under it hidden: that quest's own unfinished
     -- objectives decide.
-    local kind, rem = KindOfQuests(named)
+    local kind, rem, rem2 = KindOfQuests(named)
     if kind then
-      return kind, "hidden", nil, rem
+      return kind, "hidden", nil, rem, rem2
     end
     -- A quest line nobody can identify and nothing readable under it: still a quest mob.
     if unnamedQuest and not readableObjective then
@@ -432,15 +442,15 @@ local function NeededObjective(unit, tooltipData)
 
   -- The tooltip identifies the exact active quest and objective. The generic
   -- quest-unit flag is not required, since some quest loot sources lack it.
-  local kind, reason, detail, remaining = MatchUnitTooltip(unit, tooltipData)
+  local kind, reason, detail, remaining, extra = MatchUnitTooltip(unit, tooltipData)
   if kind then
-    return kind, reason, nil, remaining
+    return kind, reason, nil, remaining, extra
   end
   for _, alias in ipairs(ALIASES) do
     if unit ~= alias and SameUnit(unit, alias) then
-      local match, matchReason, matchDetail, matchRem = MatchUnitTooltip(alias)
+      local match, matchReason, matchDetail, matchRem, matchExtra = MatchUnitTooltip(alias)
       if match then
-        return match, matchReason, matchDetail, matchRem
+        return match, matchReason, matchDetail, matchRem, matchExtra
       end
     end
   end
@@ -483,6 +493,85 @@ local function PlateUnit(plate)
   end
 end
 
+local function ColorTable(tbl, r, g, b)
+  if type(tbl) == "table" and type(tbl.r) == "number" and type(tbl.g) == "number" and type(tbl.b) == "number" then
+    return tbl.r, tbl.g, tbl.b
+  end
+  return r, g, b
+end
+
+local DIFFICULTY_TIERS = {
+  [0] = { "TRIVIAL_DIFFICULTY_COLOR", 0.502, 0.502, 0.502 },
+  [1] = { "EASY_DIFFICULTY_COLOR", 0.251, 0.753, 0.251 },
+  [2] = { "FAIR_DIFFICULTY_COLOR", 1.000, 1.000, 0.000 },
+  [3] = { "DIFFICULT_DIFFICULTY_COLOR", 1.000, 0.502, 0.251 },
+  [4] = { "IMPOSSIBLE_DIFFICULTY_COLOR", 1.000, 0.125, 0.125 },
+}
+
+local function EffectiveLevel(unit)
+  local effFn = _G.UnitEffectiveLevel
+  if type(effFn) == "function" then
+    local lvl = Read(effFn, unit)
+    if type(lvl) == "number" then
+      return lvl
+    end
+  end
+  return Read(UnitLevel, unit)
+end
+
+local function DifficultyBucketColor(bucket)
+  if type(bucket) ~= "number" then
+    return nil
+  end
+  local spec = DIFFICULTY_TIERS[bucket]
+  local enumTbl = type(Enum) == "table" and rawget(Enum, "RelativeContentDifficulty") or nil
+  if type(enumTbl) == "table" then
+    if bucket == rawget(enumTbl, "Trivial") then spec = DIFFICULTY_TIERS[0]
+    elseif bucket == rawget(enumTbl, "Easy") then spec = DIFFICULTY_TIERS[1]
+    elseif bucket == rawget(enumTbl, "Fair") then spec = DIFFICULTY_TIERS[2]
+    elseif bucket == rawget(enumTbl, "Difficult") then spec = DIFFICULTY_TIERS[3]
+    elseif bucket == rawget(enumTbl, "Impossible") then spec = DIFFICULTY_TIERS[4]
+    end
+  end
+  if spec then
+    return ColorTable(_G[spec[1]], spec[2], spec[3], spec[4])
+  end
+end
+
+local function DifficultyColor(unit)
+  if not unit then return nil end
+  local level = EffectiveLevel(unit)
+  if type(level) ~= "number" then return nil end
+  if level <= 0 then
+    return ColorTable(_G.IMPOSSIBLE_DIFFICULTY_COLOR, 1.000, 0.125, 0.125)
+  end
+  local getContentDiff = type(C_PlayerInfo) == "table" and rawget(C_PlayerInfo, "GetContentDifficultyCreatureForPlayer")
+  if type(getContentDiff) == "function" then
+    local r, g, b = DifficultyBucketColor(Read(getContentDiff, unit))
+    if r then
+      return r, g, b
+    end
+  end
+  local playerLevel = EffectiveLevel("player")
+  if type(playerLevel) ~= "number" or playerLevel <= 0 then
+    return nil
+  end
+  local diff = level - playerLevel
+  local getTrivial = type(C_QuestLog) == "table" and rawget(C_QuestLog, "GetTrivialRange")
+  local trivial = (type(getTrivial) == "function" and Read(getTrivial))
+    or (playerLevel <= 5 and 4 or playerLevel <= 39 and (math.floor(playerLevel / 10) + 5) or math.min(12, math.floor(playerLevel / 5) + 1))
+  if diff < -trivial then
+    return DifficultyBucketColor(0)
+  elseif diff <= -3 then
+    return DifficultyBucketColor(1)
+  elseif diff <= 2 then
+    return DifficultyBucketColor(2)
+  elseif diff <= 4 then
+    return DifficultyBucketColor(3)
+  end
+  return DifficultyBucketColor(4)
+end
+
 -- High-contrast remaining count pill layered on top of a marker or preview icon.
 local function AttachBadge(frame, anchor)
   local W = Helper.Widgets
@@ -492,7 +581,7 @@ local function AttachBadge(frame, anchor)
     W.SetColor(frame.countBg, 0.04, 0.05, 0.07, 0.94)
     frame.countBorder = frame:CreateTexture(nil, "OVERLAY", nil, 2)
     W.Slice(frame.countBorder, "pill_border.png", 12, 6, 12, 6)
-    W.SetColor(frame.countBorder, 0.28, 0.95, 0.56, 0.80)
+    W.SetColor(frame.countBorder, DEFAULT_BADGE_COLOR[1], DEFAULT_BADGE_COLOR[2], DEFAULT_BADGE_COLOR[3], 0.85)
     frame.countBorder:SetAllPoints(frame.countBg)
     frame.countBorder:Hide()
   else
@@ -505,16 +594,17 @@ local function AttachBadge(frame, anchor)
   if frame.countText.SetDrawLayer then frame.countText:SetDrawLayer("OVERLAY", 3) end
   frame.countText:SetPoint("CENTER", frame.countBg, "CENTER", 0, 0)
   frame.countText:SetJustifyH("CENTER")
-  frame.countText:SetTextColor(0.35, 1.0, 0.55, 1)
+  frame.countText:SetTextColor(DEFAULT_BADGE_COLOR[1], DEFAULT_BADGE_COLOR[2], DEFAULT_BADGE_COLOR[3], 1)
   frame.countText:SetShadowOffset(1, -1)
   frame.countText:SetShadowColor(0, 0, 0, 0.95)
   frame.countText:Hide()
 end
 
-local function UpdateBadge(frame, count, iconSize, show)
+local function UpdateBadge(frame, count, iconSize, show, r, g, b)
   local visible = show ~= false and type(count) == "number" and count > 0
   if not visible then
     frame.count = nil
+    frame.countColor = nil
     if frame.countBg then frame.countBg:Hide() end
     if frame.countBorder then frame.countBorder:Hide() end
     if frame.countText then frame.countText:Hide() end
@@ -528,6 +618,14 @@ local function UpdateBadge(frame, count, iconSize, show)
     pcall(frame.countText.SetFont, frame.countText, face, fontSize, "OUTLINE")
     frame.countFontSize = fontSize
   end
+  r = type(r) == "number" and r or DEFAULT_BADGE_COLOR[1]
+  g = type(g) == "number" and g or DEFAULT_BADGE_COLOR[2]
+  b = type(b) == "number" and b or DEFAULT_BADGE_COLOR[3]
+  frame.countText:SetTextColor(r, g, b, 1)
+  if frame.countBorder and Helper.Widgets then
+    Helper.Widgets.SetColor(frame.countBorder, r, g, b, 0.85)
+  end
+  frame.countColor = { r, g, b }
   frame.countText:SetText(label)
   local pillH = math.max(13, fontSize + 4)
   local textW = (frame.countText.GetStringWidth and frame.countText:GetStringWidth()) or 0
@@ -542,29 +640,70 @@ end
 local function NewMarker(parent)
   local marker = CreateFrame("Frame", nil, parent)
   marker.icon = marker:CreateTexture(nil, "ARTWORK")
-  marker.icon:SetAllPoints()
-  AttachBadge(marker, marker)
+  marker.icon:SetPoint("LEFT", marker, "LEFT", 0, 0)
+  AttachBadge(marker, marker.icon)
+  local second = CreateFrame("Frame", nil, marker)
+  second.icon = second:CreateTexture(nil, "ARTWORK")
+  second.icon:SetAllPoints()
+  AttachBadge(second, second.icon)
+  second:Hide()
+  marker.second = second
   return marker
 end
 
-local function SetMarkerArt(marker, kind, remaining)
-  local key = kind == "item" and settings.lootIcon or settings.killIcon
-  local art = iconsByKey[key]
+local function SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
+  local size = settings.size
+  local dual = kind == "both"
+  local art = iconsByKey[kind == "item" and settings.lootIcon or settings.killIcon]
   if marker.art ~= art then
     marker.icon:SetTexture(art.texture)
     marker.icon:SetTexCoord(0, 1, 0, 1)
     marker.art = art
   end
-  if marker.size ~= settings.size then
-    marker:SetSize(settings.size, settings.size)
-    marker.size = settings.size
+  if marker.iconSize ~= size then
+    marker.icon:SetSize(size, size)
+    marker.iconSize = size
   end
-  UpdateBadge(marker, remaining, settings.size, settings.showCount ~= false)
+  UpdateBadge(marker, remaining, size, settings.showCount ~= false, r, g, b)
+  if dual then
+    local second = marker.second
+    local lootArt = iconsByKey[settings.lootIcon]
+    if second.art ~= lootArt then
+      second.icon:SetTexture(lootArt.texture)
+      second.icon:SetTexCoord(0, 1, 0, 1)
+      second.art = lootArt
+    end
+    if second.size ~= size then
+      second:SetSize(size, size)
+      second.size = size
+    end
+    if not second.anchored or second.gap ~= DUAL_GAP then
+      second:ClearAllPoints()
+      second:SetPoint("LEFT", marker.icon, "RIGHT", DUAL_GAP, 0)
+      second.anchored, second.gap = true, DUAL_GAP
+    end
+    UpdateBadge(second, extraRemaining, size, settings.showCount ~= false, r, g, b)
+    second:Show()
+    if marker.width ~= size * 2 + DUAL_GAP or marker.size ~= size then
+      marker:SetSize(size * 2 + DUAL_GAP, size)
+      marker.width, marker.size = size * 2 + DUAL_GAP, size
+    end
+  else
+    if marker.second then
+      marker.second:Hide()
+      marker.second.count = nil
+      marker.second.countColor = nil
+    end
+    if marker.width ~= size or marker.size ~= size then
+      marker:SetSize(size, size)
+      marker.width, marker.size = size, size
+    end
+  end
 end
 
-local function PaintMarker(marker, anchor, kind, placement, remaining)
+local function PaintMarker(marker, anchor, kind, placement, remaining, extraRemaining, r, g, b)
   placement=placement or settings.placement
-  SetMarkerArt(marker, kind, remaining)
+  SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
   if marker.anchor ~= anchor or marker.placement ~= placement then
     local position = PLACEMENTS[placement]
     marker:ClearAllPoints()
@@ -581,7 +720,12 @@ local function HideMarker(unit)
     marker:Hide()
     marker:ClearAllPoints()
     marker:SetParent(UIParent)
-    marker.anchor, marker.count = nil, nil
+    marker.anchor, marker.count, marker.extraCount = nil, nil, nil
+    if marker.second then
+      marker.second:Hide()
+      marker.second.count = nil
+      marker.second.countColor = nil
+    end
     markers[unit] = nil
     spareMarkers[#spareMarkers + 1] = marker
   end
@@ -634,7 +778,12 @@ end
 local function HideCursorMarker()
   if cursorMarker then
     cursorMarker:Hide()
-    cursorMarker.guid,cursorMarker.plate=nil,nil
+    cursorMarker.guid, cursorMarker.plate, cursorMarker.extraCount = nil, nil, nil
+    if cursorMarker.second then
+      cursorMarker.second:Hide()
+      cursorMarker.second.count = nil
+      cursorMarker.second.countColor = nil
+    end
   end
 end
 
@@ -664,7 +813,7 @@ local function FollowCursor(marker,elapsed)
   if not PositionAtCursor(marker) then HideCursorMarker() end
 end
 
-local function ShowMarker(unit, plate, kind, remaining)
+local function ShowMarker(unit, plate, kind, remaining, extraRemaining)
   local marker = markers[unit]
   if not marker or marker:GetParent() ~= plate then
     HideMarker(unit)
@@ -677,8 +826,9 @@ local function ShowMarker(unit, plate, kind, remaining)
   local bar = HealthBar(plate)
   local level = Read((frame or plate).GetFrameLevel, frame or plate)
   if type(level) == "number" then marker:SetFrameLevel(level + 2) end
-  PaintMarker(marker, bar or plate, kind, not bar and "above" or nil, remaining)
-  marker.kind,marker.guid,marker.revision=kind,Read(UnitGUID,unit),questRevision
+  local r, g, b = DifficultyColor(unit)
+  PaintMarker(marker, bar or plate, kind, not bar and "above" or nil, remaining, extraRemaining, r, g, b)
+  marker.kind, marker.guid, marker.revision, marker.extraCount = kind, Read(UnitGUID, unit), questRevision, extraRemaining
   marker:Show()
 end
 
@@ -721,11 +871,14 @@ end
 
 local function UpdateCursor(plate,data)
   if not WantsCursor(plate) then HideCursorMarker(); return false end
-  local kind, _, _, remaining = NeededObjective("mouseover", data)
+  local kind, _, _, remaining, extra = NeededObjective("mouseover", data)
   local guid=Read(UnitGUID,"mouseover")
   if not kind then
-    if kind~=nil or not guid or not cursorMarker or cursorMarker.guid~=guid or cursorMarker.revision~=questRevision
-        or not settings[cursorMarker.kind=="item" and "loot" or "kills"] then
+    local active = cursorMarker and (
+      (cursorMarker.kind == "both" and settings.kills and settings.loot)
+      or (cursorMarker.kind ~= "both" and settings[cursorMarker.kind == "item" and "loot" or "kills"])
+    )
+    if kind~=nil or not guid or not active or cursorMarker.guid~=guid or cursorMarker.revision~=questRevision then
       HideCursorMarker()
     end
     return kind
@@ -738,13 +891,16 @@ local function UpdateCursor(plate,data)
     cursorMarker:SetScript("OnUpdate",FollowCursor)
   end
   local newlyMarked=not cursorMarker:IsShown() or cursorMarker.guid~=guid or cursorMarker.kind~=kind
-  cursorMarker.kind,cursorMarker.guid,cursorMarker.plate,cursorMarker.revision=kind,guid,plate,questRevision
+  cursorMarker.kind,cursorMarker.guid,cursorMarker.plate,cursorMarker.revision,cursorMarker.extraCount=kind,guid,plate,questRevision,extra
   cursorMarker.checkIn=0
-  SetMarkerArt(cursorMarker, kind, remaining)
+  local r, g, b = DifficultyColor("mouseover")
+  SetMarkerArt(cursorMarker, kind, remaining, extra, r, g, b)
   if PositionAtCursor(cursorMarker) then
     cursorMarker:Show()
     if newlyMarked and settings.recordLog~=false then
-      Log(UnitLabel("mouseover"),kind=="item" and "loot icon shown above cursor" or "kill icon shown above cursor")
+      local what = kind == "both" and "kill and loot icons shown above cursor"
+        or (kind == "item" and "loot icon shown above cursor" or "kill icon shown above cursor")
+      Log(UnitLabel("mouseover"), what)
     end
   else HideCursorMarker() end
   return true
@@ -756,10 +912,12 @@ local function UpdateUnit(unit,plate,data)
   if not NeedsPlateMarker(unit,plate) then HideMarker(unit); return false end
   local previous=unitsByPlate[plate]
   if previous and previous ~= unit then HideMarker(previous) end
-  local needed, reason, detail, remaining = NeededObjective(unit, data)
+  local needed, reason, detail, remaining, extra = NeededObjective(unit, data)
   if needed then
-    ShowMarker(unit, plate, needed, remaining)
-    Log(UnitLabel(unit), (needed == "item" and "marked as a loot source" or "marked as a kill objective")
+    ShowMarker(unit, plate, needed, remaining, extra)
+    local label = needed == "both" and "marked as a kill and loot objective"
+      or (needed == "item" and "marked as a loot source" or "marked as a kill objective")
+    Log(UnitLabel(unit), label
       .. (reason == "related" and " (the game links it to your quest; its tooltip named none)" or "")
       .. (reason == "hidden" and " (the game hid its objective lines; decided by the quest its tooltip names)" or "")
       .. (reason == "listed" and " (its tooltip lists a quest the game won't name; decided by your log)" or ""))
@@ -771,7 +929,7 @@ local function UpdateUnit(unit,plate,data)
   local marker=markers[unit]
   if needed==nil and marker and marker:GetParent()==plate and marker.revision==questRevision
       and marker.guid and marker.guid==Read(UnitGUID,unit) then
-    ShowMarker(unit, plate, marker.kind, marker.count)
+    ShowMarker(unit, plate, marker.kind, marker.count, marker.extraCount)
   else HideMarker(unit) end
   return needed
 end
@@ -992,7 +1150,8 @@ local function CheckTarget()
   UpdateFocus("target")
   for unit, marker in pairs(markers) do
     if SameUnit(unit, "target") then
-      Helper.Print(marker.kind == "item" and "Matched an unfinished loot objective." or "Matched an unfinished kill objective.")
+      Helper.Print(marker.kind == "both" and "Matched unfinished kill and loot objectives."
+        or (marker.kind == "item" and "Matched an unfinished loot objective." or "Matched an unfinished kill objective."))
       return
     end
   end
@@ -1071,6 +1230,7 @@ Helper.Feature(function()
     Helper.On(event, function() ScheduleRefresh(true) end)
   end
   Helper.On("GROUP_ROSTER_UPDATE", function() ScheduleRefresh() end)   -- (joining or leaving a group changes what is sure)
+  Helper.On("PLAYER_LEVEL_UP", function() ScheduleRefresh() end)
   -- An enemy's nameplate the game keeps from addons (forbidden): nothing can be drawn on it. Said once a
   -- zone in the log, so a dungeon without markers can be told apart from a quest that wasn't recognised.
   local forbiddenNoted

@@ -1,7 +1,7 @@
 -- Numeric taxi node IDs and baseline seconds imported from InFlight 12.1.004.
 -- https://github.com/LudiusMaximus/InFlight/blob/12.1.004/Defaults.lua
 -- Classic Era is the fallback. Forever's observations take precedence.
--- Gossip flights keyed by name are outside ReadyToWork's taxi-node lookup.
+-- Gossip flights (e.g. Moonglade Druid routes) are keyed by "From>To" under gossip[faction].
 -- Mount Hyjal and Riverglades baselines come from WoW Forever 1.60.1.71139 TaxiPath/TaxiPathNode
 -- DB2 geometry with player-measured Forever timings layered on top.
 --[[
@@ -401,6 +401,14 @@ Helper.FlightTimes = {
         [42] = 414, [44] = 160, [48] = 196, [53] = 79, [55] = 361, [58] = 312, [61] = 216,
         [69] = 159, [72] = 492, [77] = 317, [79] = 494, [80] = 293, [559] = 37,
       },
+    },
+  },
+  gossip = {
+    Alliance = {
+      ["Nighthaven>Rut'theran Village"] = 152,
+    },
+    Horde = {
+      ["Nighthaven>Thunder Bluff"] = 543,
     },
   },
 }

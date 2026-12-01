@@ -13,6 +13,7 @@ Helper.Mailbox = Mail
 local MAX_ATTACHMENTS = 16
 local STEP_DELAY = 0.15
 local COMMAND_TIMEOUT = 2.5
+local MONEY_SETTLE_DELAY = 1.5
 local MAX_RECENT = 10
 
 local settings
@@ -22,6 +23,8 @@ local mailIndex, attachIndex = 1, MAX_ATTACHMENTS
 local lastInboxCount, waitUntil = 0, 0
 local failedItems, failedSlots = {}, {}
 local startMoney, itemsTaken = 0, 0
+local startInboxGold, moneyBeforeLastTake, settleMoneyUntil = 0, 0, nil
+local tookMoney, moneyUpdatedSinceLastTake, lastMoneyTakeFailed = false, false, false
 local pendingTake, stoppedForSpace, disabledBlizzBtn = nil, false, false
 local lastAttemptedRecipient = nil
 
@@ -111,20 +114,67 @@ function Mail.IsRunning()
   return running
 end
 
-local function SettlePending()
-  if not pendingTake then return end
+local function PendingState(take, now)
+  if take.failed then return "failed" end
+  if C_Mail and type(C_Mail.IsCommandPending) == "function" and Read(C_Mail.IsCommandPending) == true then
+    if (now - (take.at or now)) < COMMAND_TIMEOUT then return "wait" end
+    return "failed"
+  end
+  local nowCount = Read(GetInboxNumItems) or 0
+  if take.kind == "money" then
+    if nowCount ~= take.inboxCount then
+      return "done", take.copper or 0
+    end
+    if type(GetInboxHeaderInfo) == "function" then
+      local ok, _, _, _, _, money = pcall(GetInboxHeaderInfo, take.mailIndex)
+      if ok then
+        local curCopper = math.max(0, tonumber(Plain(money)) or 0)
+        local stillHasMoney = curCopper > 0
+          or (C_Mail and type(C_Mail.HasInboxMoney) == "function" and Read(C_Mail.HasInboxMoney, take.mailIndex) == true)
+        if (take.copper or 0) > 0 and curCopper < take.copper then
+          return "done", take.copper - curCopper
+        end
+        if not stillHasMoney then
+          return "done", take.copper or 0
+        end
+      end
+    end
+    if (now - (take.at or now)) < COMMAND_TIMEOUT then return "wait" end
+    return "failed"
+  end
+  if take.kind == "item" then
+    if nowCount ~= take.inboxCount then
+      return "done", take.count or 1
+    end
+    local has, curID = HasAttachment(take.mailIndex, take.slot)
+    if not has or (take.itemID and curID ~= take.itemID) then
+      return "done", take.count or 1
+    end
+    if (now - (take.at or now)) < COMMAND_TIMEOUT then return "wait" end
+    return "failed"
+  end
+  return "done", 0
+end
+
+local function SettlePending(now, force)
+  if not pendingTake then return true end
+  local state, amount = PendingState(pendingTake, now)
+  if state == "wait" and not force then return false end
   local done = pendingTake
   pendingTake = nil
-  if done.kind == "item" and not done.failed then
-    local nowCount = Read(GetInboxNumItems) or 0
-    local has, curID = false, nil
-    if nowCount == done.inboxCount then
-      has, curID = HasAttachment(done.mailIndex, done.slot)
+  if state == "done" then
+    if done.kind == "item" then
+      itemsTaken = itemsTaken + (amount or 1)
     end
-    if nowCount ~= done.inboxCount or not has or (done.itemID and curID ~= done.itemID) then
-      itemsTaken = itemsTaken + (done.count or 1)
+  else
+    if done.kind == "money" then
+      lastMoneyTakeFailed = true
+    end
+    if done.slotKey then
+      failedSlots[done.slotKey] = true
     end
   end
+  return true
 end
 
 local function CurrentPlayerNameAndRealm()
@@ -433,7 +483,7 @@ end
 
 function Mail.Stop(cancelled)
   if not running then return end
-  SettlePending()
+  SettlePending(Read(GetTime) or 0, true)
   local finishedMode = running
   local spacePaused = stoppedForSpace
   running = nil
@@ -451,12 +501,15 @@ function Mail.Stop(cancelled)
     end
   end
   local curMoney = Read(GetMoney) or startMoney
-  local goldTaken = math.max(0, curMoney - startMoney)
+  local reportedGold = math.max(0, curMoney - startMoney)
+  local reportedItems = itemsTaken
+  startInboxGold, moneyBeforeLastTake, settleMoneyUntil, itemsTaken = 0, 0, nil, 0
+  tookMoney, moneyUpdatedSinceLastTake, lastMoneyTakeFailed = false, false, false
   if settings and settings.reportChat ~= false then
     local parts = {}
-    if goldTaken > 0 then parts[#parts + 1] = Helper.Money(goldTaken) end
-    if itemsTaken > 0 then
-      parts[#parts + 1] = ("%d %s"):format(itemsTaken, itemsTaken == 1 and "item" or "items")
+    if reportedGold > 0 then parts[#parts + 1] = Helper.Money(reportedGold) end
+    if reportedItems > 0 then
+      parts[#parts + 1] = ("%d %s"):format(reportedItems, reportedItems == 1 and "item" or "items")
     end
     local suffix = ""
     if finishedMode == "all" and spacePaused then
@@ -482,15 +535,10 @@ local function Step()
   end
   local now = Read(GetTime) or 0
   if now < waitUntil then return end
-  if C_Mail and type(C_Mail.IsCommandPending) == "function" and Read(C_Mail.IsCommandPending) == true then
-    if pendingTake and (now - (pendingTake.at or now)) < COMMAND_TIMEOUT then
-      waitUntil = now + 0.05
-      return
-    elseif pendingTake then
-      pendingTake.failed = true
-    end
+  if pendingTake and not SettlePending(now, false) then
+    waitUntil = now + 0.05
+    return
   end
-  SettlePending()
   local total = Read(GetInboxNumItems) or 0
   if total ~= lastInboxCount then
     lastInboxCount = total
@@ -510,8 +558,15 @@ local function Step()
         or (C_Mail and type(C_Mail.HasInboxMoney) == "function" and Read(C_Mail.HasInboxMoney, mailIndex) == true)
       local moneyKey = mailIndex .. ":money"
       if hasMoney and not failedSlots[moneyKey] and type(TakeInboxMoney) == "function" then
-        failedSlots[moneyKey] = true
-        pendingTake = { kind = "money", mailIndex = mailIndex, inboxCount = total, at = now }
+        settleMoneyUntil = nil
+        tookMoney = true
+        moneyUpdatedSinceLastTake = false
+        lastMoneyTakeFailed = false
+        moneyBeforeLastTake = Read(GetMoney) or startMoney
+        pendingTake = {
+          kind = "money", mailIndex = mailIndex, slotKey = moneyKey,
+          copper = copper, inboxCount = total, at = now,
+        }
         waitUntil = now + STEP_DELAY
         pcall(TakeInboxMoney, mailIndex)
         UpdateUI()
@@ -526,9 +581,9 @@ local function Step()
             local has, itemID, qty, isCur = HasAttachment(mailIndex, slot)
             if has and not (not isCur and itemID and failedItems[itemID]) then
               if isCur or FreeSlots() > (settings.keepFree or 0) then
-                failedSlots[slotKey] = true
+                settleMoneyUntil = nil
                 pendingTake = {
-                  kind = "item", mailIndex = mailIndex, slot = slot,
+                  kind = "item", mailIndex = mailIndex, slot = slot, slotKey = slotKey,
                   itemID = itemID, count = qty or 1, inboxCount = total, at = now,
                 }
                 waitUntil = now + STEP_DELAY
@@ -545,6 +600,23 @@ local function Step()
       end
       mailIndex = mailIndex + 1
       attachIndex = MAX_ATTACHMENTS
+    end
+  end
+  local endSummary = Mail.Summary()
+  local expectedDelta = math.max(0, startInboxGold - endSummary.gold)
+  local curMoney = Read(GetMoney) or startMoney
+  local walletDelta = math.max(0, curMoney - startMoney)
+  local waitingForMoney = tookMoney and not lastMoneyTakeFailed and (
+    (expectedDelta > 0 and walletDelta < expectedDelta)
+    or (not moneyUpdatedSinceLastTake and curMoney <= moneyBeforeLastTake)
+  )
+  if waitingForMoney then
+    if not settleMoneyUntil then
+      settleMoneyUntil = now + MONEY_SETTLE_DELAY
+    end
+    if now < settleMoneyUntil then
+      waitUntil = now + 0.05
+      return
     end
   end
   Mail.Stop(false)
@@ -585,7 +657,10 @@ function Mail.Collect(mode)
   Wipe(failedItems)
   Wipe(failedSlots)
   startMoney = Read(GetMoney) or 0
-  itemsTaken = 0
+  startInboxGold = sum.gold
+  moneyBeforeLastTake = startMoney
+  settleMoneyUntil, itemsTaken = nil, 0
+  tookMoney, moneyUpdatedSinceLastTake, lastMoneyTakeFailed = false, false, false
   pendingTake = nil
   stoppedForSpace = false
   driver:SetScript("OnUpdate", function() Step() end)
@@ -623,6 +698,16 @@ Helper.Feature(function()
 
   Helper.On("MAIL_INBOX_UPDATE", function()
     if open then UpdateUI() end
+  end)
+
+  Helper.On("PLAYER_MONEY", function()
+    if running then
+      moneyUpdatedSinceLastTake = true
+      if settleMoneyUntil then
+        waitUntil = 0
+        Step()
+      end
+    end
   end)
 
   Helper.On("BAG_UPDATE_DELAYED", function()

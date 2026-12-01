@@ -10,16 +10,38 @@ local Flight = {}
 Helper.Flight = Flight
 
 local TAKEOFF_WAIT = 20   -- seconds for a picked flight to leave the ground
+local GOSSIP_TAKEOFF_WAIT = 5
 local MIN_FLIGHT = 5      -- anything shorter is not a flight worth keeping
 local MIN_PACE_FLIGHTS = 2
 local FREQUENT_FLIER_NODE = 110300
+
+local KNOWN_GOSSIP_FLIGHTS = {
+  {
+    faction = "Alliance",
+    from = "Nighthaven",
+    to = "Rut'theran Village",
+    npcIDs = { [11767] = true, [11800] = true },
+    npcName = "silvafilnaveth",
+    textMatch = "ruttheran",
+    zones = { nighthaven = true, moonglade = true },
+  },
+  {
+    faction = "Horde",
+    from = "Nighthaven",
+    to = "Thunder Bluff",
+    npcIDs = { [11798] = true },
+    npcName = "bunthenplainswind",
+    textMatch = "thunderbluff",
+    zones = { nighthaven = true, moonglade = true },
+  },
+}
 
 local settings
 local display, watcher, previewTimer
 local pending   -- picked on the flight map, not in the air yet
 local flight    -- in the air
 local joinedMidway   -- a flight already under way at login or /reload: its take-off time is unknown
-local taxiMap
+local taxiMap, gossipState, gossipPending
 
 -- A value addons may read; some values are hidden from them in places.
 local function Plain(value)
@@ -141,7 +163,17 @@ local function RouteDetails(from, to, originSlot, destSlot)
 end
 
 local function ImportedTime(route)
-  if not (Helper.FlightTimes and route and route.faction and route.originID and route.destID) then
+  if not (Helper.FlightTimes and route and route.faction) then
+    return
+  end
+  if route.gossipKey and Helper.FlightTimes.gossip then
+    local factionGossip = Helper.FlightTimes.gossip[route.faction]
+    local seconds = factionGossip and factionGossip[route.gossipKey]
+    if seconds then
+      return seconds * (route.speed or 1)
+    end
+  end
+  if not (route.originID and route.destID) then
     return
   end
   for _, source in ipairs({ Helper.FlightTimes.forever, Helper.FlightTimes.classic }) do
@@ -197,6 +229,179 @@ local function Continent()
   return 0
 end
 
+local function NormalizeText(text)
+  if type(text) ~= "string" then
+    return ""
+  end
+  return text:lower():gsub("[^%a%d]+", "")
+end
+
+local function NpcCreatureID()
+  local guid = Call(UnitGUID, "npc")
+  if type(guid) ~= "string" then
+    return nil
+  end
+  local id = guid:match("^Creature%-%d+%-%d+%-%d+%-%d+%-(%d+)%-")
+  return id and tonumber(id) or nil
+end
+
+local function CurrentOriginName()
+  local sub = Call(GetSubZoneText)
+  if type(sub) == "string" and sub ~= "" then
+    return sub
+  end
+  local zone = Call(GetRealZoneText)
+  if type(zone) == "string" and zone ~= "" then
+    return zone
+  end
+end
+
+local DEST_PATTERNS = {
+  "fly to ([^%.%!%?]+)",
+  "flight to ([^%.%!%?]+)",
+  "take me to ([^%.%!%?]+)",
+  "passage to ([^%.%!%?]+)",
+  "send me to ([^%.%!%?]+)",
+}
+
+local function ExtractDestination(text)
+  if type(text) ~= "string" then
+    return nil
+  end
+  local lower = text:lower()
+  for _, pattern in ipairs(DEST_PATTERNS) do
+    local _, finish, cap = lower:find(pattern)
+    if cap then
+      local dest = text:sub(finish - #cap + 1, finish):match("^%s*(.-)%s*$")
+      if dest and #dest > 0 and #dest <= 48 then
+        return dest
+      end
+    end
+  end
+end
+
+local function ReadGossipOptions()
+  local raw = C_GossipInfo and Call(C_GossipInfo.GetOptions)
+  if type(raw) ~= "table" or #raw == 0 then
+    local gf = _G.GossipFrame
+    raw = gf and Plain(gf.gossipOptions)
+  end
+  if type(raw) ~= "table" then
+    return nil
+  end
+  local options = {}
+  for _, option in ipairs(raw) do
+    if type(option) == "table" then
+      options[#options + 1] = {
+        orderIndex = Plain(option.orderIndex),
+        gossipOptionID = Plain(option.gossipOptionID),
+        name = Plain(option.name),
+      }
+    end
+  end
+  return #options > 0 and options or nil
+end
+
+local function CaptureGossip()
+  gossipState = {
+    npcID = NpcCreatureID(),
+    npcName = Call(UnitName, "npc"),
+    origin = CurrentOriginName(),
+    zone = Call(GetRealZoneText),
+    options = ReadGossipOptions(),
+  }
+  return gossipState
+end
+
+local function FindGossipOption(options, selector, byID)
+  if type(options) ~= "table" or selector == nil then
+    return nil
+  end
+  for _, opt in ipairs(options) do
+    if byID and opt.gossipOptionID == selector then
+      return opt
+    elseif not byID and opt.orderIndex == selector then
+      return opt
+    end
+  end
+  if not byID and type(selector) == "number" then
+    return options[selector]
+  end
+end
+
+local function MatchKnownGossip(faction, state, option)
+  if type(faction) ~= "string" or type(state) ~= "table" then
+    return nil
+  end
+  local npcNorm = NormalizeText(state.npcName)
+  local originNorm = NormalizeText(state.origin)
+  local zoneNorm = NormalizeText(state.zone)
+  local optNorm = option and NormalizeText(option.name) or ""
+  for _, entry in ipairs(KNOWN_GOSSIP_FLIGHTS) do
+    if entry.faction == faction and (
+      (state.npcID and entry.npcIDs[state.npcID])
+      or (npcNorm ~= "" and npcNorm == entry.npcName)
+      or ((entry.zones[originNorm] or entry.zones[zoneNorm]) and optNorm ~= "" and optNorm:find(entry.textMatch, 1, true))
+    ) then
+      return entry
+    end
+  end
+end
+
+local function BuildGossipPending(selector, byID)
+  local state = gossipState
+  local opt = state and FindGossipOption(state.options, selector, byID)
+  if not state or not opt then
+    local fresh = CaptureGossip()
+    local freshOpt = fresh and FindGossipOption(fresh.options, selector, byID)
+    if not state or freshOpt then
+      state, opt = fresh, freshOpt
+    end
+  end
+  local faction = Call(UnitFactionGroup, "player")
+  local known = MatchKnownGossip(faction, state, opt)
+  local speed = FlightSpeedFactor()
+  if known then
+    local gossipKey = known.from .. ">" .. known.to
+    return {
+      from = known.from,
+      to = known.to,
+      at = GetTime(),
+      continent = Continent(),
+      gossip = true,
+      direct = true,
+      route = {
+        key = faction .. ":gossip:" .. gossipKey,
+        faction = faction,
+        gossipKey = gossipKey,
+        speed = speed,
+      },
+    }
+  end
+  local from = state and (state.origin or state.zone)
+  local to = ExtractDestination(opt and opt.name)
+  local optID = opt and (opt.gossipOptionID or opt.orderIndex) or selector
+  local routeKey
+  if faction and state and state.npcID and optID ~= nil then
+    routeKey = ("%s:gossip:%d:%s"):format(faction, state.npcID, tostring(optID))
+  elseif faction and from and to then
+    routeKey = faction .. ":gossip:" .. from .. ">" .. to
+  elseif faction and from and optID ~= nil then
+    routeKey = ("%s:gossip:%s:%s"):format(faction, from, tostring(optID))
+  end
+  if not routeKey and not (from and to) then
+    return nil
+  end
+  return {
+    from = from,
+    to = to,
+    at = GetTime(),
+    continent = Continent(),
+    gossip = true,
+    route = { key = routeKey, faction = faction, speed = speed },
+  }
+end
+
 -- Seconds the route is expected to take, and whether that is a timed fact
 -- (true) or an estimate (false). nil when nothing is known.
 function Flight.Expected(from, to, length, continent, route)
@@ -205,6 +410,12 @@ function Flight.Expected(from, to, length, continent, route)
     return baseline * route.speed, true
   end
   if not from or not to then
+    if route and route.key then
+      local saved = settings.times[route.key]
+      if type(saved) == "number" and saved > 0 then
+        return saved, true
+      end
+    end
     return ImportedTime(route), false
   end
   local key = from .. ">" .. to
@@ -230,11 +441,16 @@ end
 
 -- Remembers a finished flight.
 function Flight.Record(from, to, seconds, length, continent, route)
-  if not from or not to or type(seconds) ~= "number" or not (seconds >= MIN_FLIGHT and seconds < math.huge) then
+  local hasRouteKey = route and route.key
+  if (not (from and to) and not hasRouteKey) or type(seconds) ~= "number" or not (seconds >= MIN_FLIGHT and seconds < math.huge) then
     return false
   end
-  settings.times[from .. ">" .. to] = math.floor(seconds + 0.5)
-  if route and route.key and route.speed then
+  if from and to then
+    settings.times[from .. ">" .. to] = math.floor(seconds + 0.5)
+  elseif hasRouteKey then
+    settings.times[route.key] = math.floor(seconds + 0.5)
+  end
+  if hasRouteKey and route.speed then
     settings.baseTimes[route.key] = seconds / route.speed
   end
   if length then
@@ -318,26 +534,28 @@ local function BuildDisplay()
     display.Bar:SetMinMaxValues(0, 1)
   end
 
-  Helper.MakeMovable(display, "flight", false, "TOP", "TOP", 0, -150)
   display:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
     GameTooltip:SetText("Flight timer")
-    GameTooltip:AddLine("Drag to move.", 1, 1, 1)
+    GameTooltip:AddLine("Drag to move · Alt-scroll to resize.", 1, 1, 1)
     if settings.partyButton ~= false then
       GameTooltip:AddLine("The chat button sends your flight ETA to party chat.", 1, 1, 1, true)
     end
     GameTooltip:Show()
   end)
   display:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  Helper.MakeMovable(display, "flight", false, "TOP", "TOP", 0, -150)
 end
 
 -- What the timer should read `elapsed` seconds into a flight.
 -- Returns the title, the time text and how full the bar is (nil: no bar).
 function Flight.Describe(current, elapsed)
-  local title = current.to and ("To " .. current.to) or "In flight"
+  local title = current.stoppingEarly and "Stopping early"
+    or (current.to and ("To " .. current.to) or "In flight")
   if not current.expected then
     -- Nothing to count down from yet: show how long it has been.
-    return title, Helper.Clock(elapsed), nil, current.to and "learning route" or nil
+    local learning = not current.partial and (current.to or (current.route and current.route.key))
+    return title, Helper.Clock(elapsed), nil, learning and "learning route" or nil
   end
   local left = current.expected - elapsed
   local text
@@ -380,6 +598,9 @@ end
 -- and "about" when it shows them. A flight already under way when ReadyToWork loaded (`midway`) has no
 -- known take-off time, so it gives no air time either.
 function Flight.EtaMessage(current, elapsed)
+  if current.stoppingEarly then
+    return ("Stopping early: landing at the next stop (in the air %s)."):format(Flight.Duration(elapsed))
+  end
   local where = current.to and ("Flying to " .. current.to) or "On a flight"
   if not current.expected then
     if current.midway then
@@ -621,6 +842,7 @@ Helper.Feature(function()
     end
   end
   Helper.On("TAXIMAP_OPENED", function()
+    gossipPending = nil
     C_Timer.After(0,attachPins)
     local mapID, slots, current = TaxiMapID(), {}, nil
     for _, node in ipairs(TaxiNodes(mapID) or {}) do
@@ -634,12 +856,36 @@ Helper.Feature(function()
     taxiMap = { id = mapID, slots = slots, current = current }
   end)
 
+  Helper.On("GOSSIP_SHOW", CaptureGossip)
+  Helper.On("GOSSIP_OPTIONS_REFRESHED", CaptureGossip)
+  Helper.On("GOSSIP_CLOSED", function() gossipState = nil end)
+
+  local function OnGossipSelected(selector, byID)
+    if flight or pending then return end
+    gossipPending = BuildGossipPending(selector, byID)
+  end
+  if type(hooksecurefunc) == "function" and type(C_GossipInfo) == "table" then
+    if type(C_GossipInfo.SelectOptionByIndex) == "function" then
+      hooksecurefunc(C_GossipInfo, "SelectOptionByIndex", function(orderIndex)
+        OnGossipSelected(orderIndex, false)
+      end)
+    end
+    if type(C_GossipInfo.SelectOption) == "function" then
+      hooksecurefunc(C_GossipInfo, "SelectOption", function(optionID)
+        OnGossipSelected(optionID, true)
+      end)
+    end
+  end
+
   -- Picking a destination on the flight map.
   if type(hooksecurefunc) == "function" and type(TakeTaxiNode) == "function" then
     hooksecurefunc("TakeTaxiNode", function(slot)
+      gossipPending = nil
       local from, to, originSlot = RouteEndpoints(slot)
+      local hops = tonumber(Call(GetNumRoutes, slot))
       pending = {
         from = from, to = to, at = GetTime(), length = RouteLength(slot), continent = Continent(),
+        direct = hops == 1,
         route = RouteDetails(from, to, originSlot, slot),
       }
       taxiMap = nil
@@ -647,21 +893,28 @@ Helper.Feature(function()
       watcher:Show()
     end)
   end
-  local function MarkPartial()
+  local function MarkPartial(earlyStop)
     local current = flight or pending
-    if current then
-      current.partial, current.to, current.expected = true, nil, nil
+    if not current then return end
+    if earlyStop and current.direct then return end
+    current.partial, current.to, current.expected = true, nil, nil
+    if earlyStop then
+      current.stoppingEarly = true
     end
   end
   if type(hooksecurefunc) == "function" and type(TaxiRequestEarlyLanding) == "function" then
-    hooksecurefunc("TaxiRequestEarlyLanding", MarkPartial)
+    hooksecurefunc("TaxiRequestEarlyLanding", function() MarkPartial(true) end)
   end
-  Helper.On("PLAYER_DEAD", MarkPartial)
+  Helper.On("PLAYER_DEAD", function() MarkPartial(false) end)
 
   -- A flight that was not picked on the flight map (a quest ride, or one
   -- already under way at login) is shown counting up and not remembered.
   local function Check()
     if not flight and not pending and OnTaxi() then
+      if gossipPending and (GetTime() - gossipPending.at) <= GOSSIP_TAKEOFF_WAIT then
+        pending = gossipPending
+        gossipPending = nil
+      end
       watcher.wait = 0
       watcher:Show()
     end
@@ -687,6 +940,8 @@ Helper.Feature(function()
     C_Timer.After(2, function() restoreFlight(true) end)
   end)
   Helper.On("PLAYER_CONTROL_LOST", function()
+    Check()
+    C_Timer.After(0.15, Check)
     C_Timer.After(1, Check)
   end)
 

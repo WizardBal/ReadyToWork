@@ -821,7 +821,7 @@ local function fanCommand(message)
             say("'" .. argument .. "' is not on the ignore list. /minifan list shows it.")
         end
     elseif command == "reset" then
-        close(true); db.angle = 225; page = 1; positionLauncher(); refresh()
+        close(true); db.angle = 135; page = 1; positionLauncher(); refresh()
     elseif command == "" then
         toggle()
     else
@@ -937,7 +937,7 @@ Helper.Feature(function()
         SLASH_MINIMAPFAN1, SLASH_MINIMAPFAN2 = "/minifan", "/mmfan"
         SlashCmdList.MINIMAPFAN = fanCommand
     end
-    if type(db.angle) ~= "number" or db.angle ~= db.angle or math.abs(db.angle) == math.huge then db.angle = 225 end
+    if type(db.angle) ~= "number" or db.angle ~= db.angle or math.abs(db.angle) == math.huge then db.angle = 135 end
     db.angle = db.angle % 360
     if type(db.enabled) ~= "boolean" then db.enabled = true end
     if type(db.autoClose) ~= "boolean" then db.autoClose = true end
