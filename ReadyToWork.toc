@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: ReadyToWork
-## Notes: Private quest markers, automatic junk selling, instant fast looting, safe mailbox gold & item collection, opening clams and other containers, flight timers, the skill herbs, ore, chests and fishing pools need on their tooltips, skipping NPC chat and accepting or handing in quests (each on its own switch), quick bag cleanup, action bars kept on your highest spell ranks, and named action bar profiles you can swap between, plus one minimap button that fans out your other addons' buttons. Formerly BalHelper and Minimap Fan.
+## Notes: Private quest markers, automatic junk selling, instant fast looting, safe mailbox gold & item collection, opening clams and other containers, one-click training at class and profession trainers, flight timers, the skill herbs, ore, chests and fishing pools need on their tooltips, skipping NPC chat and accepting or handing in quests (each on its own switch), quick bag cleanup, action bars kept on your highest spell ranks, and named action bar profiles you can swap between, plus one minimap button that fans out your other addons' buttons. Formerly BalHelper and Minimap Fan.
 ## Author: Bal
-## Version: 1.59.2
+## Version: 2.0.0
 ## SavedVariables: ReadyToWorkDB
 ## SavedVariablesPerCharacter: ReadyToWorkTravel
 ## IconTexture: Interface\AddOns\ReadyToWork\Media\icon_rtw.png
@@ -23,6 +23,7 @@ FlightTimer.lua
 GatherData.lua
 GatherTips.lua
 Talk.lua
+TrainAll.lua
 QuickDestroy.lua
 QuestKills.lua
 MaxSpells.lua
@@ -33,7 +34,6 @@ MinimapFanArt.lua
 UI\Widgets.lua
 UI\Options.lua
 UI\Launcher.lua
-UI\Menu.lua
 UI\Window.lua
 UI\Unlock.lua
 UI\Intro.lua

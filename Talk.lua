@@ -1,18 +1,18 @@
--- Talk & quests: three separate switches for talking to NPCs.
+-- Talk & quests: separate switches for NPC dialogue/quests, party shares, and soulbound quest items.
 --   Skip talk  picks an NPC's only chat option (the speech-bubble icon), page after page, while nothing on
 --              the page waits on you: no quest to take and no finished quest to hand in.
---   Accept     takes the quests an NPC offers.
+--   Accept     takes the quests an NPC or world object offers (party-shared quests have their own switch).
 --   Turn in    hands in finished quests and takes the reward when there is no choice to make.
--- A strip of three buttons on the dialogue and quest windows flips them; so do the quick menu, the settings
--- page, key bindings and /rtw talk. Holding Shift while you start talking pauses all three until that
+-- A strip of three buttons on the dialogue and quest windows flips them; so do Settings,
+-- key bindings and /rtw talk. Holding Shift while you start talking pauses all three until that
 -- conversation ends.
 --
 -- Never done for you, because the game asks first or it costs something: choosing between rewards, a quest
--- that costs gold to hand in, a PvP-flag quest, a quest from an item or an area (the game turns those into a
--- pop-up), and any option that isn't a plain chat line (vendor, trainer, flight master, innkeeper, bank) or
--- that reads like unlearning, resetting, binding or teleporting. Gold confirmations the game pops up are
--- never answered. At most MAX_STEPS automatic steps happen per conversation, and the same page is never
--- answered twice, so an NPC that loops can't keep it busy.
+-- that costs gold to hand in, a PvP-flag quest, non-soulbound quest-starting items, shared party quests
+-- unless Auto-accept shared party quests is turned on, and any option that isn't a plain chat line (vendor,
+-- trainer, flight master, innkeeper, bank) or that reads like unlearning, resetting, binding or teleporting.
+-- Gold confirmations the game pops up are never answered. At most MAX_STEPS automatic steps happen per
+-- conversation, and the same page is never answered twice, so an NPC that loops can't keep it busy.
 --
 -- From Blizzard's own code (build 70938): GossipFrameShared.lua selects with SelectOptionByIndex(orderIndex)
 -- and itself picks a lone option flagged selectOptionWhenOnlyOption; the Mainline QuestFrame.lua accepts with
@@ -36,7 +36,8 @@ local DENY = { "unlearn", "reset", "home", "bind", "teleport", "duel", "buy", "p
 local SWITCHES = {
   { key = "skip", word = "skip", label = "Skip talk",
     tip = "Picks an NPC's only chat line for you, page after page, while nothing on the page waits on you." },
-  { key = "accept", word = "accept", label = "Accept", tip = "Takes the quests an NPC offers." },
+  { key = "accept", word = "accept", label = "Accept",
+    tip = "Takes the quests an NPC or world object offers. Party-shared quests have their own switch in Talk & quests settings." },
   { key = "turnIn", word = "turnin", label = "Turn in",
     tip = "Hands in finished quests, and takes the reward when there is no choice to make." },
 }
@@ -52,6 +53,9 @@ local seenBagQuests, bagSnapshotted = {}, false
 local itemQueue, itemTried, itemBusy = {}, {}, {}
 local pendingItem, itemTimerToken = nil, 0
 local itemBlocked, itemBlockedSaid, lastAcceptItems = false, false, nil
+local rewardBadges = {}
+local pendingRewardItems = {}
+local displayHooked, showRewardsHooked = false, false
 
 local function Plain(value)
   if issecretvalue and issecretvalue(value) then return nil end
@@ -70,7 +74,7 @@ local function Call(func, ...)
 end
 
 local function Say(text)
-  if settings.chat then Helper.Print(text) end
+  if settings.chat and not (Helper.ChatMuted and Helper.ChatMuted()) then Helper.Print(text) end
 end
 
 -- Whether automation may act now. Shift at any point of a conversation pauses it until the conversation ends.
@@ -537,7 +541,55 @@ local function OnActionBlocked(addon, action)
   end
 end
 
-local function AcceptDetailQuest(fromLink, fromPopup, questID)
+local function IsPlayerUnit(unit)
+  if Plain(Call(_G.UnitIsPlayer, unit)) == true then return true end
+  if Plain(Call(_G.UnitInParty, unit)) == true then return true end
+  local inRaid = Plain(Call(_G.UnitInRaid, unit))
+  if inRaid == true or (type(inRaid) == "number" and inRaid > 0) then return true end
+  local guid = Plain(Call(_G.UnitGUID, unit))
+  return type(guid) == "string" and guid:sub(1, 7) == "Player-"
+end
+
+local function GroupMemberNamed(name)
+  if type(name) ~= "string" or name == "" then return false end
+  local inRaid = Plain(Call(_G.IsInRaid)) == true
+  local inGroup = inRaid or Plain(Call(_G.IsInGroup)) == true
+  if not inGroup then return false end
+  local count = inRaid and Plain(Call(_G.GetNumGroupMembers)) or Plain(Call(_G.GetNumSubgroupMembers))
+  if type(count) ~= "number" or count <= 0 then count = inRaid and 40 or 4 end
+  local prefix = inRaid and "raid" or "party"
+  local shortTarget = name:match("^([^%-]+)") or name
+  for i = 1, count do
+    local unit = prefix .. i
+    if Plain(Call(_G.UnitIsUnit, unit, "player")) ~= true then
+      local member = Plain(Call(_G.UnitName, unit))
+      if type(member) == "string" and member ~= "" then
+        local shortMember = member:match("^([^%-]+)") or member
+        if member == name or shortMember == shortTarget then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function SharedQuestGiver()
+  local name = Plain(Call(_G.UnitName, "questnpc"))
+  local validName = type(name) == "string" and name ~= "" and name or nil
+  if IsPlayerUnit("questnpc") then
+    return true, validName
+  end
+  if Plain(Call(_G.UnitExists, "questnpc")) == true then
+    return false, nil
+  end
+  if GroupMemberNamed(validName) then
+    return true, validName
+  end
+  return false, nil
+end
+
+local function AcceptDetailQuest(fromLink, fromPopup, questID, sharedBy)
   if Call(QuestFlagsPVP) then
     Say(("%s flags you for PvP: accept it yourself if you want it."):format(Title()))
     return false
@@ -555,6 +607,8 @@ local function AcceptDetailQuest(fromLink, fromPopup, questID)
   end
   if type(fromLink) == "string" and fromLink ~= "" then
     Say(("Accepted %s (from %s)."):format(title, fromLink))
+  elseif type(sharedBy) == "string" and sharedBy ~= "" then
+    Say(("Accepted %s (shared by %s)."):format(title, sharedBy))
   else
     Say("Accepted " .. title .. ".")
   end
@@ -619,6 +673,14 @@ local function OnDetail(startItemID)
     end
   end
 
+  local isShared, sharer = SharedQuestGiver()
+  if isShared then
+    if not settings.acceptShared or not Ready() then return end
+    if Call(QuestGetAutoAccept) and Call(QuestIsFromAreaTrigger) then return end
+    AcceptDetailQuest(nil, false, questID, sharer)
+    return
+  end
+
   if not Plain(Call(_G.UnitExists, "questnpc")) and type(questID) == "number" and questID > 0 then
     local bag, _, _, isSoulbound = FindBagQuestItem(questID)
     if bag then
@@ -633,6 +695,45 @@ local function OnDetail(startItemID)
   if not settings.accept or not Ready() then return end
   if Call(QuestGetAutoAccept) and Call(QuestIsFromAreaTrigger) then return end -- ditto
   AcceptDetailQuest(nil, false, questID)
+end
+
+local function QuestLogFull()
+  if Plain(Call(_G.StaticPopup_Visible, "QUEST_ACCEPT_LOG_FULL")) then
+    return true
+  end
+  if type(C_QuestLog) == "table" then
+    local getNum = rawget(C_QuestLog, "GetNumQuestLogEntries")
+    local getMax = rawget(C_QuestLog, "GetMaxNumQuestsCanAccept")
+    if type(getNum) == "function" and type(getMax) == "function" then
+      local _, numQuests = Call(getNum)
+      local maxQuests = Plain(Call(getMax))
+      numQuests = Plain(numQuests)
+      if type(numQuests) == "number" and type(maxQuests) == "number" and maxQuests > 0 and numQuests >= maxQuests then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function OnAcceptConfirm(senderName, questTitle)
+  if not settings.enabled or not settings.acceptShared or paused or Call(IsShiftKeyDown) == true
+      or steps >= MAX_STEPS then
+    return
+  end
+  if QuestLogFull() then return end
+  Step()
+  MaybeEnded()
+  Call(_G.ConfirmAcceptQuest)
+  Call(_G.StaticPopup_Hide, "QUEST_ACCEPT")
+  local sender = Plain(senderName)
+  local rawTitle = Plain(questTitle)
+  local title = type(rawTitle) == "string" and rawTitle ~= "" and rawTitle or "a shared quest"
+  if type(sender) == "string" and sender ~= "" then
+    Say(("Accepted %s (shared by %s)."):format(title, sender))
+  else
+    Say("Accepted " .. title .. ".")
+  end
 end
 
 local function Costs()
@@ -664,6 +765,237 @@ local function OnComplete()
   GetQuestReward(choices == 1 and 1 or 0)
   Say("Turned in " .. title .. ".")
 end
+
+-- Quest reward vendor-price badges ------------------------------------------------------------------------------
+
+local function CompactMoney(copper)
+  if type(copper) ~= "number" or copper <= 0 then return nil end
+  copper = math.floor(copper)
+  local g = math.floor(copper / 10000)
+  local s = math.floor((copper % 10000) / 100)
+  local c = copper % 100
+  if g > 0 then
+    return s > 0 and ("%dg %ds"):format(g, s) or ("%dg"):format(g)
+  end
+  if s > 0 then
+    return (s < 10 and c > 0) and ("%ds %dc"):format(s, c) or ("%ds"):format(s)
+  end
+  return ("%dc"):format(c)
+end
+
+local function CoinTexture(copper)
+  if copper >= 10000 then return "Interface\\MoneyFrame\\UI-GoldIcon" end
+  if copper >= 100 then return "Interface\\MoneyFrame\\UI-SilverIcon" end
+  return "Interface\\MoneyFrame\\UI-CopperIcon"
+end
+
+local function ItemSellPrice(query)
+  if not query then return nil end
+  local getItemInfo = (type(C_Item) == "table" and rawget(C_Item, "GetItemInfo")) or _G.GetItemInfo
+  if type(getItemInfo) ~= "function" then return nil end
+  local function extract(ok, ...)
+    if not ok then return nil end
+    if Plain((select(1, ...))) == nil then return nil end
+    local price = Plain((select(11, ...)))
+    return type(price) == "number" and price or 0
+  end
+  return extract(pcall(getItemInfo, query))
+end
+
+local function ChoiceItemInfo(choiceIndex, isQuestLog)
+  local numItems, itemID, link
+  if isQuestLog then
+    if type(_G.GetQuestLogChoiceInfo) == "function" then
+      local _, _, count, _, _, id = Call(_G.GetQuestLogChoiceInfo, choiceIndex)
+      numItems, itemID = count, id
+    end
+    if type(_G.GetQuestLogItemLink) == "function" then
+      link = Call(_G.GetQuestLogItemLink, "choice", choiceIndex)
+    end
+  else
+    if type(_G.GetQuestItemInfo) == "function" then
+      local _, _, count, _, _, id = Call(_G.GetQuestItemInfo, "choice", choiceIndex)
+      numItems, itemID = count, id
+    end
+    if type(_G.GetQuestItemLink) == "function" then
+      link = Call(_G.GetQuestItemLink, "choice", choiceIndex)
+    end
+  end
+  numItems = Plain(numItems)
+  itemID = Plain(itemID)
+  link = Plain(link)
+  if (type(itemID) ~= "number" or itemID <= 0) and type(link) == "string" then
+    itemID = tonumber(link:match("item:(%d+)"))
+  end
+  local count = type(numItems) == "number" and numItems > 0 and numItems or 1
+  return itemID, link, count
+end
+
+local function SolidTexture(parent, layer, r, g, b, a)
+  local W = Helper.Widgets
+  if W and W.Solid then return W.Solid(parent, layer, r, g, b, a) end
+  local tex = parent:CreateTexture(nil, layer)
+  if tex and tex.SetColorTexture then tex:SetColorTexture(r, g, b, a) end
+  return tex
+end
+
+local function AddBorder(parent, layer, thickness, r, g, b, a, target)
+  local function edge(p1, p2, x1, y1, x2, y2, dimMethod)
+    local tex = SolidTexture(parent, layer, r, g, b, a)
+    if target then
+      tex:SetPoint(p1, target, p1, x1, y1)
+      tex:SetPoint(p2, target, p2, x2, y2)
+    else
+      tex:SetPoint(p1)
+      tex:SetPoint(p2)
+    end
+    tex[dimMethod](tex, thickness)
+  end
+  local pad = target and 1 or 0
+  edge("TOPLEFT", "TOPRIGHT", -pad, pad, pad, pad, "SetHeight")
+  edge("BOTTOMLEFT", "BOTTOMRIGHT", -pad, -pad, pad, -pad, "SetHeight")
+  edge("TOPLEFT", "BOTTOMLEFT", -pad, pad, -pad, -pad, "SetWidth")
+  edge("TOPRIGHT", "BOTTOMRIGHT", pad, pad, pad, -pad, "SetWidth")
+end
+
+local function EnsureRewardBadge(button)
+  local existing = rewardBadges[button]
+  if existing then return existing end
+  local W = Helper.Widgets
+  local badge = CreateFrame("Frame", nil, button)
+  badge:SetAllPoints(button)
+  badge:EnableMouse(false)
+  local level = Call(button.GetFrameLevel, button)
+  badge:SetFrameLevel((type(level) == "number" and level or 1) + 6)
+
+  local anchor = Accessible(button.Icon) and button.Icon or button
+  AddBorder(badge, "OVERLAY", 1.5, .96, .78, .22, .92, anchor)
+
+  local pill = CreateFrame("Frame", nil, badge)
+  pill:EnableMouse(false)
+  pill:SetPoint("TOPLEFT", anchor, "TOPLEFT", -1, 1)
+  pill:SetHeight(14)
+  local pillLevel = Call(badge.GetFrameLevel, badge)
+  pill:SetFrameLevel((type(pillLevel) == "number" and pillLevel or 1) + 1)
+  local bg = SolidTexture(pill, "BACKGROUND", .06, .07, .09, .92)
+  bg:SetAllPoints()
+  AddBorder(pill, "BORDER", 1, .95, .78, .22, .88)
+
+  local coin = pill:CreateTexture(nil, "ARTWORK")
+  coin:SetSize(10, 10)
+  coin:SetPoint("LEFT", pill, "LEFT", 3, 0)
+
+  local label = W and W.Font and W.Font(pill, "micro") or pill:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  if label.SetFont and _G.STANDARD_TEXT_FONT then label:SetFont(_G.STANDARD_TEXT_FONT, 10, "OUTLINE") end
+  label:SetPoint("LEFT", coin, "RIGHT", 2, 0)
+  label:SetTextColor(1, .88, .32)
+
+  function badge:ShowPrice(copper)
+    local text = CompactMoney(copper)
+    if not text then self:Hide(); return end
+    coin:SetTexture(CoinTexture(copper))
+    label:SetText(text)
+    self.copper = copper
+    self.text = text
+    local w = Call(label.GetStringWidth, label)
+    pill:SetWidth(math.max(28, (type(w) == "number" and w > 0 and w or (#text * 6)) + 18))
+    self:Show()
+  end
+
+  badge:Hide()
+  rewardBadges[button] = badge
+  return badge
+end
+
+local function HideRewardBadges(onlyFrame)
+  for _, badge in pairs(rewardBadges) do
+    if not onlyFrame or badge.ownerFrame == onlyFrame then
+      badge:Hide()
+    end
+  end
+  if not onlyFrame then
+    pendingRewardItems = {}
+  end
+end
+
+local function IsRewardsVisible(rewardsFrame)
+  if not IsPanelShown(rewardsFrame) then return false end
+  if rewardsFrame.IsVisible and Plain(Call(rewardsFrame.IsVisible, rewardsFrame)) == false then
+    return false
+  end
+  local isQuestLog = Accessible(_G.QuestInfoFrame) and Plain(_G.QuestInfoFrame.questLog) == true
+  if rewardsFrame == _G.QuestInfoRewardsFrame and not isQuestLog
+      and Accessible(_G.QuestFrame) and not IsPanelShown(_G.QuestFrame) then
+    return false
+  end
+  return true
+end
+
+local function RefreshRewardBadges(targetFrame, fromDisplay)
+  local rewardsFrame = targetFrame
+    or (Accessible(_G.QuestInfoFrame) and Plain(_G.QuestInfoFrame.rewardsFrame))
+    or _G.QuestInfoRewardsFrame
+  if not settings or not settings.enabled or not settings.rewardValue then
+    HideRewardBadges()
+    return
+  end
+  local ready = Accessible(rewardsFrame)
+    and (fromDisplay and IsPanelShown(rewardsFrame) or IsRewardsVisible(rewardsFrame))
+  if not ready then
+    HideRewardBadges(rewardsFrame)
+    return
+  end
+  HideRewardBadges(rewardsFrame)
+  local buttons = rewardsFrame.RewardButtons
+  if not Accessible(buttons) then return end
+
+  local entries = {}
+  for _, button in ipairs(buttons) do
+    if Accessible(button) and Call(button.IsShown, button) == true
+        and Plain(button.type) == "choice" and Plain(button.objectType) ~= "currency" then
+      local choiceIndex = Plain(Call(button.GetID, button))
+      if type(choiceIndex) == "number" and choiceIndex > 0 then
+        entries[#entries + 1] = { button = button, index = choiceIndex }
+      end
+    end
+  end
+  if #entries < 2 then return end
+
+  local isQuestLog = (rewardsFrame == _G.MapQuestInfoRewardsFrame)
+    or (Accessible(_G.QuestInfoFrame) and Plain(_G.QuestInfoFrame.questLog) == true)
+  local missing = false
+  local best = 0
+  for _, entry in ipairs(entries) do
+    local itemID, link, count = ChoiceItemInfo(entry.index, isQuestLog)
+    local unitPrice = ItemSellPrice(itemID or link)
+    if unitPrice == nil then
+      missing = true
+      if itemID then
+        pendingRewardItems[itemID] = true
+        if type(C_Item) == "table" and type(rawget(C_Item, "RequestLoadItemDataByID")) == "function" then
+          Call(C_Item.RequestLoadItemDataByID, itemID)
+        end
+      end
+    else
+      local total = unitPrice * count
+      entry.copper = total
+      if total > best then best = total end
+    end
+  end
+  if missing or best <= 0 then return end
+
+  for _, entry in ipairs(entries) do
+    if entry.copper == best then
+      local badge = EnsureRewardBadge(entry.button)
+      badge.ownerFrame = rewardsFrame
+      badge:ShowPrice(best)
+    end
+  end
+end
+
+Talk.CompactMoney = CompactMoney
+Talk.RefreshRewardBadges = RefreshRewardBadges
+function Talk.RewardBadge(button) return rewardBadges[button] end
 
 -- The buttons ----------------------------------------------------------------------------------------------------
 
@@ -771,6 +1103,7 @@ end
 
 function Talk.Refresh()
   SyncAcceptItemsState()
+  RefreshRewardBadges()
   if not strip then return end
   local host = (GossipFrame and GossipFrame:IsShown() and GossipFrame) or (QuestFrame and QuestFrame:IsShown() and QuestFrame)
   if host then Place(host) else strip:Hide() end
@@ -786,6 +1119,9 @@ function Talk.Status()
   if settings.acceptItems then
     lines[#lines + 1] = "Soulbound quest items: on"
   end
+  if settings.acceptShared then
+    lines[#lines + 1] = "Shared party quests: on"
+  end
   return lines
 end
 
@@ -800,6 +1136,12 @@ function Talk.StatusChips()
     label = "Quest items",
     value = itemsOn and "Soulbound" or "Off",
     tone = itemsOn and "accent" or "dim",
+  }
+  local sharedOn = settings and settings.acceptShared == true
+  chips[#chips + 1] = {
+    label = "Party shares",
+    value = sharedOn and "On" or "Off",
+    tone = sharedOn and "accent" or "dim",
   }
   return chips
 end
@@ -819,14 +1161,32 @@ Helper.Feature(function()
     ScheduleItemQueue(ITEM_RESUME_DELAY)
   end)
   Helper.On("QUEST_GREETING", function() Hosted(QuestFrame); OnGreeting() end)
-  Helper.On("QUEST_DETAIL", function(startItemID) Hosted(QuestFrame); OnDetail(startItemID) end)
+  Helper.On("QUEST_DETAIL", function(startItemID) Hosted(QuestFrame); OnDetail(startItemID); RefreshRewardBadges() end)
   Helper.On("QUEST_PROGRESS", function() Hosted(QuestFrame); OnProgress() end)
-  Helper.On("QUEST_COMPLETE", function() Hosted(QuestFrame); OnComplete() end)
+  Helper.On("QUEST_COMPLETE", function() Hosted(QuestFrame); OnComplete(); RefreshRewardBadges() end)
+  Helper.On("QUEST_ACCEPT_CONFIRM", function(senderName, questTitle) OnAcceptConfirm(senderName, questTitle) end)
   Helper.On("QUEST_FINISHED", function()
+    HideRewardBadges()
     MaybeEnded()
     Talk.Refresh()
     ScheduleItemQueue(ITEM_RESUME_DELAY)
   end)
+  Helper.On("GET_ITEM_INFO_RECEIVED", function(itemID)
+    if type(itemID) == "number" and pendingRewardItems[itemID] then
+      pendingRewardItems[itemID] = nil
+      RefreshRewardBadges()
+    end
+  end)
+  if type(hooksecurefunc) == "function" then
+    if not displayHooked and type(_G.QuestInfo_Display) == "function" then
+      displayHooked = true
+      hooksecurefunc("QuestInfo_Display", function() RefreshRewardBadges(nil, true) end)
+    end
+    if not showRewardsHooked and type(_G.QuestInfo_ShowRewards) == "function" then
+      showRewardsHooked = true
+      hooksecurefunc("QuestInfo_ShowRewards", function() RefreshRewardBadges(nil, true) end)
+    end
+  end
   Helper.On("BAG_UPDATE_DELAYED", function()
     ScanLootedQuestItems()
   end)
@@ -886,12 +1246,26 @@ Helper.Feature(function()
       Helper.Print(("%s %s."):format(switch.label, value and "on" or "off"))
       Paint()
       if value and settings.enabled and last then last() end
+    elseif word == "shared" and (arg == "" or arg == "on" or arg == "off") then
+      local value
+      if arg == "on" then value = true elseif arg == "off" then value = false else value = not settings.acceptShared end
+      settings.acceptShared = value
+      Helper.Print("Auto-accepting shared party quests " .. (value and "on." or "off."))
+      if value and settings.enabled and QuestFrame and QuestFrame:IsShown() and SharedQuestGiver() and last then
+        last()
+      end
     elseif word == "items" and (arg == "" or arg == "on" or arg == "off") then
       local value
       if arg == "on" then value = true elseif arg == "off" then value = false else value = not settings.acceptItems end
       settings.acceptItems = value
       SyncAcceptItemsState()
       Helper.Print("Auto-accepting soulbound quest items " .. (value and "on." or "off."))
+    elseif word == "reward" and (arg == "" or arg == "on" or arg == "off") then
+      local value
+      if arg == "on" then value = true elseif arg == "off" then value = false else value = not settings.rewardValue end
+      settings.rewardValue = value
+      RefreshRewardBadges()
+      Helper.Print("Highlighting the highest vendor-price quest reward " .. (value and "on." or "off."))
     elseif word == "grey" and (arg == "on" or arg == "off") then
       settings.acceptGrey = arg == "on"
       Helper.Print("Accepting grey (low-level) quests " .. arg .. ".")
@@ -900,15 +1274,15 @@ Helper.Feature(function()
       Helper.Print("Chat lines for accepted and handed-in quests " .. arg .. ".")
     elseif word == "buttons" and (arg == "top" or arg == "bottom" or arg == "hidden") then
       settings.buttons = arg
-      Helper.Print(arg == "hidden" and "The Skip talk, Accept and Turn in buttons are hidden; the quick menu, key bindings and /rtw talk still switch them."
+      Helper.Print(arg == "hidden" and "The Skip talk, Accept and Turn in buttons are hidden; Settings, key bindings and /rtw talk still switch them."
         or ("The Skip talk, Accept and Turn in buttons sit %s the dialogue window."):format(arg == "top" and "above" or "below"))
       Talk.Refresh()
     elseif word == "on" or word == "off" or word == "" then
       Helper.Toggle(settings, word, "Talk & quests")
       Talk.Refresh()
     else
-      Helper.Print("/rtw talk [on|off|skip|accept|turnin|items [on|off]|grey on|off|chat on|off|buttons top|bottom|hidden]")
+      Helper.Print("/rtw talk [on|off|skip|accept|turnin|shared [on|off]|items [on|off]|reward [on|off]|grey on|off|chat on|off|buttons top|bottom|hidden]")
     end
   end
-  Helper.help[#Helper.help + 1] = "/rtw talk skip | accept | turnin | items [on|off] - skip chat, accept/turn in quests, or accept soulbound quest items"
+  Helper.help[#Helper.help + 1] = "/rtw talk skip | accept | turnin | shared | items - skip chat, accept NPC/shared/item quests, or turn in"
 end)

@@ -3,28 +3,28 @@
 -- Left: a search box, Home, and every page by group, each with its icon and an on/off dot. Home shows one
 -- live status card per helper. A helper's page has a header (icon, name, one line about it, its switch and a
 -- ... menu) and cards in a fixed order: Status, Behaviour, Appearance & position, Lists. Every entry comes
--- from the declarations in Core\Features.lua, so the window, the quick menu and the README use the same names
--- in the same order. Every change is an undoable settings edit (Core\Store.lua); the footer's Undo takes back
+-- from the declarations in Core\Features.lua, so the window and the README use the same names in the same
+-- order. Every change is an undoable settings edit (Core\Store.lua); the footer's Undo takes back the newest
 -- the newest change wherever it was made. Moving or resizing the window is not an edit.
 
 local _, Helper = ...
 local W, Options, Store = Helper.Widgets, Helper.Options, Helper.Store
 
 local window, scroll, content, heading, subheading, enabled, sidebar, ghost, headerIcon, headerLine, scrollbar
-local headerBadge, railDivider, footerBg, footerLine, updatesTab
-local moreButton, showAllButton, searchBox, confirmBar
-local current, focused, searchText = "home", false, ""
+local headerBadge, scopeBadge, railDivider, footerBg, footerLine, updatesTab
+local moreButton, moveFramesButton, showAllButton, closeButton, searchBox, confirmBar
+local current, focused, searchText, lastDrawnPage = "home", false, "", nil
 local minHeight = 540   -- raised to fit the rail when it holds more pages
-local tabs, pools, used = {}, {}, {}
+local tabs, pools, used, cardExpanded = {}, {}, {}, {}
 local WIDTH, GAP, RAIL = 620, 10, 214
 local y, X, CW = 0, 0, 620          -- the layout cursor, and the current card's inner left edge and width
-local drag, draw
+local drag, draw, open
 local undoButton, revertButton, editStatus, resize, sliderEdit
-local inWindowEdit, bagDrawPending = false, false
+local inWindowEdit, bagDrawPending, pageDimmed = false, false, false
 local questSampleIcons
 local questionMark = "Interface\\Icons\\INV_Misc_Bag_10"
 local CARD_TITLES = { status = "Status", behaviour = "Behavior", appearance = "Appearance & position", lists = "Lists" }
-local CARD_ORDER = { "status", "behaviour", "appearance", "lists" }
+local CARD_ORDER = { "behaviour", "lists", "appearance" }
 
 local function Spec() return Helper.features[current] end
 local rtwIcon = W.MEDIA .. "icon_rtw.png"
@@ -50,6 +50,48 @@ local function edit(label, action, owner, profiles)
   return a, b
 end
 
+local function toggleFeature(key)
+  local s = key and Helper.features[key]
+  local db = s and Helper.db[s.key]
+  if not (s and db and s.defaults and s.defaults.enabled ~= nil) then return end
+  local command = s.command and Helper.commands[s.command]
+  if key == "minimapFan" and Helper.fanStandsDown then
+    if command then
+      edit(s.title, function() command("on") end, s.key)
+      draw()
+    end
+    return
+  end
+  local nextOn = db.enabled ~= true
+  edit(s.title .. (nextOn and " on" or " off"), function()
+    if command then
+      command(nextOn and "on" or "off")
+    else
+      db.enabled = nextOn
+      if s.apply then s.apply({ enabled = true }, db, nil) end
+    end
+  end, s.key)
+  draw()
+end
+
+local function startMoveFrames(onlyKey)
+  if not (Helper.Unlock and Helper.Unlock.Start) then
+    if Helper.commands.unlock then Helper.commands.unlock() end
+    return
+  end
+  local returnPage, returnFocused = current, focused
+  local savedExpanded = cardExpanded
+  local restoreOpen = window and window:IsShown()
+  local ok = Helper.Unlock.Start(onlyKey, restoreOpen and function()
+    cardExpanded = savedExpanded
+    open(returnPage, returnFocused)
+  end or nil)
+  if ok and restoreOpen then
+    window:Hide()
+  end
+end
+Helper.OpenMoveFrames = function(onlyKey) startMoveFrames(onlyKey) end
+
 local function footer()
   if not editStatus then return end
   local count, label, feature, since = Store.Count()
@@ -73,6 +115,7 @@ local function widget(kind, factory, x, offset, w, h)
   part:ClearAllPoints()
   part:SetPoint("TOPLEFT", content, "TOPLEFT", x, -offset)
   part:SetSize(w, h)
+  part:SetAlpha(pageDimmed and .65 or 1)
   part:Show()
   return part
 end
@@ -160,26 +203,52 @@ local function note(label, style)
   y = y + height + 6
 end
 
--- A card: an elevated rounded panel with a header title and hairline separator.
-local function CardStart(title)
+-- A card: an elevated rounded panel with a header title, optional collapse chevron/summary badge, and hairline separator.
+local function CardStart(title, opts)
+  local collapsible = opts and opts.collapsible == true
+  local expanded = not collapsible or opts.expanded == true
   local bg = widget("card", function()
     local card = CreateFrame("Frame", nil, content)
     card:SetFrameLevel(content:GetFrameLevel())
     card:EnableMouse(false)
     card.bg, card.border = W.Surface(card, "md", W.colors.card, W.colors.border)
     W.TopSheen(card, .025)
+    card.chevron = W.Glyph(card, "icon_chevron.png", 11, W.colors.dim)
+    card.chevron:SetPoint("TOPLEFT", 14, -14)
     card.title = W.Font(card, "heading")
     card.title:SetPoint("TOPLEFT", 16, -13)
+    card.badge = W.Font(card, "dim")
+    card.badge:SetPoint("TOPRIGHT", -16, -13)
+    card.badge:SetJustifyH("RIGHT")
+    card.headerBtn = CreateFrame("Button", nil, card)
+    card.headerBtn:SetPoint("TOPLEFT", 0, 0)
+    card.headerBtn:SetPoint("TOPRIGHT", 0, 0)
+    card.headerBtn:SetHeight(38)
+    card.headerBtn:SetFrameLevel(card:GetFrameLevel() + 1)
+    W.Highlight(card.headerBtn, "md")
     local c = W.colors.divider
     card.divider = W.Solid(card, "BORDER", c[1], c[2], c[3], c[4] or .065)
     card.divider:SetPoint("TOPLEFT", 16, -36)
     card.divider:SetPoint("TOPRIGHT", -16, -36)
     card.divider:SetHeight(1)
     return card
-  end, 0, y, WIDTH, 48)
+  end, 0, y, WIDTH, expanded and 48 or 38)
+  bg.title:ClearAllPoints()
+  bg.title:SetPoint("TOPLEFT", bg, "TOPLEFT", collapsible and 32 or 16, -13)
   bg.title:SetText(title)
-  local card = { bg = bg, top = y, actions = {}, headerActions = {} }
-  y = y + 46
+  bg.chevron:SetShown(collapsible)
+  if collapsible and bg.chevron.SetRotation then
+    bg.chevron:SetRotation(expanded and 0 or (math.pi / 2))
+  end
+  local badgeText = opts and opts.badge
+  bg.badge:SetText(badgeText or "")
+  bg.badge:SetShown(type(badgeText) == "string" and badgeText ~= "")
+  bg.divider:SetShown(expanded)
+  bg.collapsed = not expanded
+  bg.headerBtn:SetShown(collapsible)
+  bg.headerBtn:SetScript("OnClick", collapsible and opts.onToggle or nil)
+  local card = { bg = bg, titleText = title, top = y, collapsed = not expanded, actions = {}, headerActions = {} }
+  y = y + (expanded and 46 or 38)
   X, CW = 16, WIDTH - 32
   return card
 end
@@ -221,7 +290,7 @@ local function renderActionButtons(actions, rowY, height, rightEdge, compact)
     b:ClearAllPoints(); b:SetPoint("TOPLEFT", content, "TOPLEFT", right, -rowY); b:SetSize(width, height or 26)
     b:SetFrameLevel(content:GetFrameLevel() + 2)
     right = right - 8
-    b:SetEnabled(a.enabled ~= false); b:SetAlpha(a.enabled == false and .42 or 1)
+    b:SetEnabled(a.enabled ~= false); b:SetAlpha((a.enabled == false and .42 or 1) * (pageDimmed and .65 or 1))
   end
 end
 
@@ -232,7 +301,14 @@ local function actionRow(actions)
 end
 
 local function CardFinish(card)
+  if card.collapsed then
+    card.bg:SetHeight(38)
+    y = card.top + 48
+    X, CW = 0, WIDTH
+    return
+  end
   if #card.headerActions > 0 then
+    card.bg.badge:Hide()
     renderActionButtons(card.headerActions, card.top + 7, 22, WIDTH - 16, true)
   end
   if #card.actions > 0 then
@@ -243,6 +319,41 @@ local function CardFinish(card)
   card.bg:SetHeight(y - card.top)
   y = y + 12
   X, CW = 0, WIDTH
+end
+
+local BANNER_TONES = {
+  warn = { bg = { .28, .20, .07, .65 }, border = { .95, .74, .30, .48 }, text = { .98, .88, .66, 1 } },
+  accent = { bg = W.colors.accentBg, border = W.colors.accentBorder, text = W.colors.text },
+  muted = { bg = { .11, .12, .14, .82 }, border = W.colors.borderStrong, text = W.colors.label },
+}
+
+local function drawBanner(tone, text, action)
+  local style = BANNER_TONES[tone] or BANNER_TONES.muted
+  local rightInset = action and -178 or -14
+  local banner = widget("banner", function()
+    local f = CreateFrame("Frame", nil, content)
+    f:SetFrameLevel(content:GetFrameLevel() + 1)
+    f.bg, f.border = W.Surface(f, "md", style.bg, style.border)
+    f.text = W.Font(f, "small")
+    f.text:SetPoint("LEFT", 14, 0)
+    if f.text.SetWordWrap then f.text:SetWordWrap(true) end
+    return f
+  end, 0, y, WIDTH, 40)
+  banner.text:ClearAllPoints()
+  banner.text:SetPoint("LEFT", 14, 0)
+  banner.text:SetPoint("RIGHT", rightInset, 0)
+  banner.text:SetTextColor(unpack(style.text))
+  banner.text:SetWidth(WIDTH - 14 + rightInset)
+  banner.text:SetHeight(0)
+  banner.text:SetText(text or "")
+  W.SetColor(banner.bg, unpack(style.bg))
+  W.SetColor(banner.border, unpack(style.border))
+  local h = math.max(38, math.ceil((banner.text:GetStringHeight() or 16) + 18))
+  banner:SetHeight(h)
+  if action then
+    renderActionButtons({ action }, y + math.floor((h - 24) / 2), 24, WIDTH - 10, true)
+  end
+  y = y + h + 10
 end
 
 local function branchFactory()
@@ -309,7 +420,7 @@ local function placeTile(row, tileX, tileY, tileW)
     part.label:SetTextColor(unpack(isDisabled and W.colors.dim or W.colors.link))
   end
   part:SetEnabled(not isDisabled)
-  part:SetAlpha(isDisabled and .45 or 1)
+  part:SetAlpha((isDisabled and .45 or 1) * (pageDimmed and .65 or 1))
   part.tooltip = row.tooltip or function(tip) tip:SetText(row.label) end
   part.action = not isDisabled and function() if row.action then row.action(); draw() end end or nil
   tint(part, radio and checked == true)
@@ -466,13 +577,12 @@ local function range(title, low, high, initial, change, owner, tip, isEnabled)
   slider.label:SetText(title); slider.number:SetText(tostring(slider.lastValue))
   local active = isEnabled ~= false
   slider:SetEnabled(active)
-  slider:SetAlpha(active and 1 or .42)
+  slider:SetAlpha((active and 1 or .42) * (pageDimmed and .65 or 1))
   slider.change = change
   y = y + 58
 end
 
--- The settings window's stand-in for a menu description, so a `build` option (made for the quick menu) can
--- show its entries here as tiles.
+-- The settings window's stand-in for a root builder so a `build` option can show its entries here as tiles.
 local Node = {}
 Node.__index = Node
 local function node(label, action, check, kind)
@@ -750,8 +860,8 @@ editors.fanEditor = function(spec)
 end
 
 -- Every button the fan found: ticked ones go in the fan, unticked ones stay on the minimap.
-editors.fanButtons = function(_, option)
-  subtitle(option.label)
+editors.fanButtons = function(_, option, _, card)
+  if not card or card.titleText ~= option.label then subtitle(option.label) end
   local list = Helper.FanEntries and Helper.FanEntries() or {}
   if #list == 0 then note("No minimap buttons found yet.") return end
   local rows = {}
@@ -764,10 +874,79 @@ editors.fanButtons = function(_, option)
   tiles(rows)
 end
 
+editors.mailRecipients = function(_, option, _, card)
+  local db = Helper.db.mailbox
+  if not card or card.titleText ~= option.label then subtitle(option.label) end
+  local alts, recent
+  if Helper.Mailbox and Helper.Mailbox.Recipients then
+    alts, recent = Helper.Mailbox.Recipients()
+  else
+    alts, recent = {}, db and db.recent or {}
+  end
+  subtitle(("Recent recipients (%d)"):format(#recent))
+  if #recent == 0 then
+    note("No recent recipients saved. Anyone you mail (other than your own alts) appears here.")
+  else
+    for _, name in ipairs(recent) do
+      local target = name
+      local row = widget("mailRecipient", function()
+        local part = CreateFrame("Frame", nil, content)
+        local c = W.colors.divider
+        local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
+        line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+        part.name = W.Font(part, "body")
+        part.name:SetPoint("LEFT", 4, 0); part.name:SetPoint("RIGHT", -84, 0)
+        if part.name.SetWordWrap then part.name:SetWordWrap(false) end
+        part.remove = W.Button(part, "Remove"); part.remove:SetSize(74, 24); part.remove:SetPoint("RIGHT")
+        return part
+      end, X, y, CW, 34)
+      row.name:SetText(target)
+      row.remove:SetScript("OnClick", function()
+        edit("Remove recent recipient", function()
+          if Helper.Mailbox and Helper.Mailbox.RemoveRecent then
+            Helper.Mailbox.RemoveRecent(target)
+          elseif type(db and db.recent) == "table" then
+            local lower = target:lower()
+            for i = #db.recent, 1, -1 do
+              if type(db.recent[i]) ~= "string" or db.recent[i]:lower() == lower then
+                table.remove(db.recent, i)
+              end
+            end
+          end
+        end, "mailbox")
+        draw()
+      end)
+      y = y + 34
+    end
+  end
+  y = y + 6
+  subtitle(("Account alts (%d)"):format(#alts))
+  if #alts == 0 then
+    note("Log in on another character on this account to add them to the Send Mail picker.")
+  else
+    for _, alt in ipairs(alts) do
+      local row = widget("mailAlt", function()
+        local part = CreateFrame("Frame", nil, content)
+        local c = W.colors.divider
+        local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
+        line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+        part.name = W.Font(part, "small")
+        part.name:SetPoint("LEFT", 4, 0); part.name:SetPoint("RIGHT", -8, 0)
+        if part.name.SetWordWrap then part.name:SetWordWrap(false) end
+        return part
+      end, X, y, CW, 26)
+      row.name:SetText(type(alt) == "table" and (alt.label or alt.target or "") or tostring(alt))
+      y = y + 26
+    end
+    y = y + 4
+    note("Account characters are detected automatically and always stay in the Send Mail picker.")
+  end
+end
+
 local bagPickerOpen = false
-editors.vendorItems = function(_, option)
+editors.vendorItems = function(_, option, _, card)
   local db = Helper.db.vendor
-  subtitle(option.label)
+  if not card or card.titleText ~= option.label then subtitle(option.label) end
   local drop = widget("drop", function()
     local zone = button()
     zone.restFill = { .068, .074, .088, 1 }
@@ -976,10 +1155,10 @@ editors.protection = function(_, option)
   note("Protected items stay in your bags. Removing protection lets eligible items appear again.")
 end
 
-editors.profiles = function(_, option, ctx)
+editors.profiles = function(_, option, ctx, card)
   local bars, ui = Helper.BarLayouts, Helper.BarUI
   local spec = ctx.spec
-  subtitle(option.label)
+  if not card or card.titleText ~= option.label then subtitle(option.label) end
   if not spec then note("Can't tell which spec is active."); return end
   local own, other = bars.Profiles(spec)
   if #own + #other == 0 then note("Save your current bars to create a profile."); return end
@@ -1178,10 +1357,30 @@ local function renderOptions(spec, list, ctx, card, cardName)
 end
 
 local function hasCard(spec, ctx, cardName)
+  local db = Helper.db[spec.key]
   for _, option in ipairs(spec.options) do
     if Options.Card(option) == cardName and Options.Shown(spec, option, ctx) then return true end
   end
-  return cardName == "appearance" and spec.frames ~= nil
+  if cardName == "appearance" and spec.frames ~= nil then
+    if not spec.frameWhen then return true end
+    local ok, shown = pcall(spec.frameWhen, db, ctx)
+    return ok and shown == true
+  end
+  return false
+end
+
+local function isCardExpanded(spec, ctx, cardName)
+  if cardName == "behaviour" then return true end
+  local stateKey = spec.key .. ":" .. cardName
+  if cardExpanded[stateKey] ~= nil then return cardExpanded[stateKey] end
+  local rule = spec.openCards and spec.openCards[cardName]
+  if type(rule) == "function" then
+    local ok, openState = pcall(rule, Helper.db[spec.key], ctx)
+    return ok and openState == true
+  elseif type(rule) == "boolean" then
+    return rule
+  end
+  return cardName ~= "appearance"
 end
 
 local CHIP_TONES = {
@@ -1190,9 +1389,13 @@ local CHIP_TONES = {
   dim = W.colors.dim,
 }
 
-local function statChips(spec, db, ctx)
-  local ok, raw = pcall(spec.statusChips, db, ctx)
-  if not ok or type(raw) ~= "table" then return end
+local function statChips(spec, db, ctx, raw)
+  if raw == nil then
+    local ok, computed = pcall(spec.statusChips, db, ctx)
+    if not ok then return end
+    raw = computed
+  end
+  if type(raw) ~= "table" then return end
   local chips = raw.chips or raw
   local noteText = raw.note
   if #chips > 0 then
@@ -1257,28 +1460,114 @@ end
 
 -- Pages ---------------------------------------------------------------------------------------------------
 
-local function setHeader(iconName, title, description)
+local function leftEdge() return focused and 18 or (RAIL + 18) end
+
+local function placeHeaderButtons()
+  if not window then return end
+  local rightAnchor = (enabled and enabled:IsShown() and enabled)
+    or (moreButton and moreButton:IsShown() and moreButton)
+    or closeButton
+  if showAllButton then
+    showAllButton:ClearAllPoints()
+    if rightAnchor then showAllButton:SetPoint("RIGHT", rightAnchor, "LEFT", -6, 0) end
+  end
+  local showMove = moveFramesButton ~= nil and current ~= "updates" and searchText == ""
+  if not moveFramesButton then return end
+  moveFramesButton:SetShown(showMove)
+  if not showMove then return end
+
+  local left = leftEdge()
+  local panelW = WIDTH + 42
+  local btnW = (moveFramesButton.GetWidth and moveFramesButton:GetWidth()) or 116
+  local titleW = (heading and heading.GetStringWidth and heading:GetStringWidth()) or 0
+  if titleW <= 0 then titleW = math.max(48, #((heading and heading:GetText()) or "") * 9) end
+  local scopeW = (scopeBadge and scopeBadge:IsShown()) and (10 + ((scopeBadge.GetWidth and scopeBadge:GetWidth()) or 84)) or 0
+  local rightW = 38
+  if enabled and enabled:IsShown() then
+    rightW = rightW + 30 + 110
+  elseif moreButton and moreButton:IsShown() then
+    rightW = rightW + 30
+  end
+  if showAllButton and showAllButton:IsShown() then
+    rightW = rightW + 80
+  end
+
+  local minLeft = left + 50 + titleW + scopeW + 12
+  local maxRight = left + panelW - rightW - 10
+  if focused and (maxRight - minLeft) < btnW and scopeBadge and scopeBadge:IsShown() then
+    scopeBadge:Hide()
+    minLeft = left + 50 + titleW + 12
+  end
+  local idealLeft = left + math.floor((panelW - btnW) / 2)
+  local upperLeft = math.max(minLeft, maxRight - btnW)
+  local x = math.max(minLeft, math.min(idealLeft, upperLeft))
+  moveFramesButton:ClearAllPoints()
+  moveFramesButton:SetPoint("TOPLEFT", window, "TOPLEFT", math.floor(x + 0.5), -13)
+end
+
+local function setHeader(iconName, title, description, scope)
   headerIcon:SetTexture(iconPath(iconName))
   heading:SetText(title)
+  if scope == "perChar" then
+    scopeBadge.text:SetText("Per-character")
+    scopeBadge.text:SetTextColor(.74, .88, 1, 1)
+    W.SetColor(scopeBadge.bg, .12, .22, .36, .65)
+    W.SetColor(scopeBadge.border, .35, .62, .95, .45)
+    scopeBadge.tipTitle = "Per-character setting"
+    scopeBadge.tipBody = "Saved separately for this character."
+    scopeBadge:SetWidth(math.max(78, math.ceil((scopeBadge.text.GetStringWidth and scopeBadge.text:GetStringWidth() or 72) + 18)))
+    scopeBadge:Show()
+  elseif scope == "account" then
+    scopeBadge.text:SetText("Account-wide")
+    scopeBadge.text:SetTextColor(.76, .95, .86, 1)
+    W.SetColor(scopeBadge.bg, unpack(W.colors.accentBg))
+    W.SetColor(scopeBadge.border, unpack(W.colors.accentBorder))
+    scopeBadge.tipTitle = "Account-wide setting"
+    scopeBadge.tipBody = "Shared across all characters on your account."
+    scopeBadge:SetWidth(math.max(78, math.ceil((scopeBadge.text.GetStringWidth and scopeBadge.text:GetStringWidth() or 72) + 18)))
+    scopeBadge:Show()
+  else
+    scopeBadge:Hide()
+  end
+  placeHeaderButtons()
+  subheading:ClearAllPoints()
+  subheading:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -8)
+  subheading:SetPoint("RIGHT", window, "RIGHT", -18, 0)
   subheading:SetText(description or "")
+end
+
+local function findBannerAction(spec, db, ctx, alert)
+  if alert.action then return alert.action end
+  if not alert.actionOption then return nil end
+  for _, option in ipairs(spec.options) do
+    if option.type == "action" and (option.label == alert.actionOption or option.name == alert.actionOption)
+        and Options.Shown(spec, option, ctx) then
+      local label = Options.Label(spec, option, ctx)
+      local owner = Options.Owner(spec, option)
+      return {
+        label = label,
+        tip = option.tip,
+        danger = option.danger,
+        active = true,
+        enabled = Options.Enabled(spec, option, ctx),
+        run = function() edit(label, function() Options.Run(spec, option, ctx) end, owner); draw() end,
+      }
+    end
+  end
 end
 
 local function drawFeature(spec)
   local db = Helper.db[spec.key]
   local ctx = Options.Context(spec, true)
-  local desc = spec.description or ""
-  if spec.key ~= "general" then
-    desc = desc .. (spec.perChar and "  ·  Per-character" or "  ·  Account-wide")
-  end
-  setHeader(spec.icon, spec.title, desc)
   local command = spec.command and Helper.commands[spec.command]
   local switchable = db and db.enabled ~= nil and command ~= nil and spec.defaults and spec.defaults.enabled ~= nil
   enabled:SetShown(switchable)
+  local active = true
   if switchable then
-    local on = isFeatureActive(spec.key, db)
-    enabled.label:SetText(on and "Enabled" or "Disabled")
-    enabled.setSwitch(on)
-    if on then
+    active = isFeatureActive(spec.key, db)
+    enabled.label:SetText(active and "Enabled" or "Disabled")
+    enabled.setSwitch(active)
+    if active then
       W.SetColor(enabled.bg, unpack(W.colors.accentBg))
       W.SetColor(enabled.border, unpack(W.colors.accentBorder))
       enabled.label:SetTextColor(unpack(W.colors.on))
@@ -1289,41 +1578,74 @@ local function drawFeature(spec)
     end
   end
   moreButton:SetShown(spec.prefs[1] ~= nil)
+  local scope = spec.key ~= "general" and (spec.perChar and "perChar" or "account") or nil
+  setHeader(spec.icon, spec.title, spec.description, scope)
   if not command and spec.defaults and spec.defaults.enabled ~= nil then
     note("This helper is unavailable on this client.")
     return
   end
+  if switchable and not active then
+    drawBanner("muted", "This helper is turned off. Turn it on to activate it.", {
+      label = "Turn on",
+      active = true,
+      tip = "Switches " .. spec.title .. " back on.",
+      run = function() toggleFeature(spec.key) end,
+    })
+    pageDimmed = true
+  end
+  if spec.alert then
+    local ok, alert = pcall(spec.alert, db, ctx)
+    if ok and type(alert) == "table" and type(alert.text) == "string" and alert.text ~= "" then
+      drawBanner(alert.tone or "warn", alert.text, findBannerAction(spec, db, ctx, alert))
+    end
+  end
+  if spec.strip then
+    local ok, raw = pcall(spec.strip, db, ctx)
+    if ok and type(raw) == "table" and #(raw.chips or raw) > 0 then
+      statChips(spec, db, ctx, raw)
+      y = y + 4
+    end
+  end
   if spec.singleCard then
     local card = CardStart(spec.cardTitle or spec.title)
-    if spec.statusChips then statChips(spec, db, ctx) end
     renderOptions(spec, spec.options, ctx, card)
     CardFinish(card)
+    pageDimmed = false
     return
   end
-  for _, cardName in ipairs(CARD_ORDER) do
-    if cardName == "status" then
-      local card = CardStart(CARD_TITLES.status)
-      if spec.statusChips then
-        statChips(spec, db, ctx)
-      elseif spec.status then
-        local ok, lines = pcall(spec.status, db, ctx)
-        if ok and type(lines) == "table" then for _, line in ipairs(lines) do note(line, "status") end end
+  for _, cardName in ipairs(spec.cardOrder or CARD_ORDER) do
+    if hasCard(spec, ctx, cardName) then
+      local title = (spec.cardTitles and spec.cardTitles[cardName]) or CARD_TITLES[cardName]
+      local collapsible = (cardName == "appearance" or cardName == "lists")
+      local expanded = isCardExpanded(spec, ctx, cardName)
+      local badge
+      if collapsible and spec.cardSummary and type(spec.cardSummary[cardName]) == "function" then
+        local ok, text = pcall(spec.cardSummary[cardName], db, ctx)
+        if ok and type(text) == "string" then badge = text end
       end
-      renderOptions(spec, spec.options, ctx, card, "status")
-      CardFinish(card)
-    elseif hasCard(spec, ctx, cardName) then
-      local card = CardStart(CARD_TITLES[cardName])
-      renderOptions(spec, spec.options, ctx, card, cardName)
-      if cardName == "appearance" and spec.frames then
-        for key, title in pairs(spec.frames) do
-          card.actions[#card.actions + 1] = { label = "Move " .. title:lower(),
-            tip = "Outlines the " .. title:lower() .. " so you can drag it, resize it with the mouse wheel, or right-click to reset it.",
-            run = function() if Helper.Unlock then Helper.Unlock.Start(key) end end }
+      local card = CardStart(title, collapsible and {
+        collapsible = true,
+        expanded = expanded,
+        badge = badge,
+        onToggle = function()
+          cardExpanded[spec.key .. ":" .. cardName] = not expanded
+          draw()
+        end,
+      } or nil)
+      if expanded then
+        renderOptions(spec, spec.options, ctx, card, cardName)
+        if cardName == "appearance" and spec.frames and (not spec.frameWhen or spec.frameWhen(db, ctx)) then
+          for key, frameTitle in pairs(spec.frames) do
+            card.actions[#card.actions + 1] = { label = "Move " .. frameTitle:lower(),
+              tip = "Outlines the " .. frameTitle:lower() .. " so you can drag it, resize it with the mouse wheel, or right-click to reset it.",
+              run = function() startMoveFrames(key) end }
+          end
         end
       end
       CardFinish(card)
     end
   end
+  pageDimmed = false
 end
 
 local function drawHome()
@@ -1335,14 +1657,14 @@ local function drawHome()
       if Helper.db[key].enabled and not (key == "minimapFan" and Helper.fanStandsDown) then on = on + 1 end
     end
   end
-  setHeader(rtwIcon, "ReadyToWork", ("Version %s  ·  %d of %d helpers active"):format(Helper.version, on, total))
   enabled:Hide(); moreButton:Hide()
+  setHeader(rtwIcon, "ReadyToWork", ("Version %s  ·  %d of %d helpers active"):format(Helper.version, on, total))
   local columns = WIDTH >= 640 and 3 or 2
   local width = math.floor((WIDTH - (columns - 1) * GAP) / columns)
   local index = 0
   for _, key in ipairs(Helper.featureOrder) do
     local spec = Helper.features[key]
-    if spec.section then
+    if spec.section and key ~= "general" then
       local col = index % columns
       local top = y + math.floor(index / columns) * 108
       local cardFrame = widget("homeCard", function()
@@ -1364,28 +1686,7 @@ local function drawHome()
         toggle.rail:SetPoint("CENTER")
         W.Highlight(toggle, "pill")
         toggle:SetScript("OnClick", function(self)
-          local k = self.key
-          local s = k and Helper.features[k]
-          local db = s and Helper.db[s.key]
-          if not (s and db and s.defaults and s.defaults.enabled ~= nil) then return end
-          local command = s.command and Helper.commands[s.command]
-          if k == "minimapFan" and Helper.fanStandsDown then
-            if command then
-              edit(s.title, function() command("on") end, s.key)
-              draw()
-            end
-            return
-          end
-          local nextOn = db.enabled ~= true
-          edit(s.title .. (nextOn and " on" or " off"), function()
-            if command then
-              command(nextOn and "on" or "off")
-            else
-              db.enabled = nextOn
-              if s.apply then s.apply({ enabled = true }, db, nil) end
-            end
-          end, s.key)
-          draw()
+          toggleFeature(self.key)
         end)
         W.Tooltip(toggle, function()
           local s = toggle.key and Helper.features[toggle.key]
@@ -1439,8 +1740,8 @@ end
 
 local function drawUpdates()
   if Helper.Intro and Helper.Intro.MarkSeen then Helper.Intro.MarkSeen() end
-  setHeader(rtwIcon, "What's new", "Recent ReadyToWork updates and fixes")
   enabled:Hide(); moreButton:Hide()
+  setHeader(rtwIcon, "What's new", "Recent ReadyToWork updates and fixes")
   local changelog = Helper.Intro and Helper.Intro.Changelog or {}
   if #changelog == 0 then
     note("No release notes available.")
@@ -1464,8 +1765,8 @@ local function drawUpdates()
 end
 
 local function drawSearch()
-  setHeader("INV_Misc_Spyglass_02", "Search", ('Settings matching "%s"'):format(searchText))
   enabled:Hide(); moreButton:Hide()
+  setHeader("INV_Misc_Spyglass_02", "Search", ('Settings matching "%s"'):format(searchText))
   local results = Options.Search(searchText)
   if #results == 0 then note("No settings match. Try a shorter word."); return end
   for _, result in ipairs(results) do
@@ -1474,10 +1775,20 @@ local function drawSearch()
     local card = CardStart(spec.title)
     local plain, deep = {}, {}
     for _, option in ipairs(result.options) do
-      if option.type == "custom" or option.type == "build" then deep[#deep + 1] = option else plain[#plain + 1] = option end
+      if option.type == "custom" or option.type == "build" or not Options.Shown(spec, option, ctx) then
+        deep[#deep + 1] = option
+      else
+        plain[#plain + 1] = option
+      end
     end
     renderOptions(spec, plain, ctx, card)
-    for _, option in ipairs(deep) do note(("%s: on the %s page."):format(option.label, spec.title)) end
+    for _, option in ipairs(deep) do
+      if not Options.Shown(spec, option, ctx) and option.requires then
+        note(("%s: on the %s page (requires %s)."):format(option.label, spec.title, option.requires))
+      else
+        note(("%s: on the %s page."):format(option.label, spec.title))
+      end
+    end
     card.actions[#card.actions + 1] = { label = "Open " .. spec.title, run = function() Helper.OpenSettings(spec.key) end }
     CardFinish(card)
   end
@@ -1500,7 +1811,16 @@ end
 
 draw = function()
   bagDrawPending = false
+  pageDimmed = false
   if not window or not window:IsShown() or drag then return end
+  local activePage = searchText ~= "" and "search" or current
+  if lastDrawnPage == "flight" and activePage ~= "flight" and Helper.Flight and Helper.Flight.HidePreview then
+    Helper.Flight.HidePreview()
+  end
+  if lastDrawnPage == "questKills" and activePage ~= "questKills" and Helper.QuestMarkers and Helper.QuestMarkers.hidePreview then
+    Helper.QuestMarkers.hidePreview()
+  end
+  lastDrawnPage = activePage
   orderCanvas, refreshFaces, questSampleIcons = nil, nil, nil
   used = {}; y = 4
   X, CW = 0, WIDTH
@@ -1512,6 +1832,7 @@ draw = function()
   else current = "home"; drawHome() end
   updateRail()
   showAllButton:SetShown(focused)
+  placeHeaderButtons()
   footer()
   for kind, pool in pairs(pools) do
     for i = (used[kind] or 0) + 1, #pool do pool[i]:Hide() end
@@ -1539,8 +1860,6 @@ local function updateDrag(elapsed)
     end
   end
 end
-
-local function leftEdge() return focused and 18 or (RAIL + 18) end
 
 local function updateResize()
   local x, rawY = GetCursorPosition()
@@ -1598,8 +1917,14 @@ local function railEntry(key, title, iconName, navY, hasDot, height)
     local setDot, dot = W.Dot(tab)
     dot:SetPoint("RIGHT", -10, 0)
     tab.setDot = setDot
+    if tab.RegisterForClicks then tab:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
+    W.Tooltip(tab, title, "Left-click to open settings · Right-click to turn on or off.", "ANCHOR_RIGHT")
   end
-  tab:SetScript("OnClick", function()
+  tab:SetScript("OnClick", function(_, btn)
+    if btn == "RightButton" and hasDot then
+      toggleFeature(key)
+      return
+    end
     stopDrag()
     if searchBox and searchBox:GetText() ~= "" then searchBox:SetText(""); searchText = "" end
     current = key; scroll:SetVerticalScroll(0); draw()
@@ -1680,11 +2005,15 @@ local function build()
 
   tabs = {}
   local navY = 98
-  railEntry("home", "Home", rtwIcon, navY, false, 30); navY = navY + 34
+  railEntry("home", "Home", rtwIcon, navY, false, 30); navY = navY + 32
+  local generalSpec = Helper.features.general
+  if generalSpec and generalSpec.section then
+    railEntry("general", generalSpec.title, generalSpec.icon, navY, false, 28); navY = navY + 34
+  end
   local lastGroup
   for _, key in ipairs(Helper.featureOrder) do
     local spec = Helper.features[key]
-    if spec.section then
+    if spec.section and key ~= "general" then
       if spec.group and spec.group ~= lastGroup then
         lastGroup = spec.group
         local group = W.Font(sidebar, "micro")
@@ -1735,7 +2064,8 @@ local function build()
 
   -- Header.
   local close = W.Button(window, "", "ghost")
-  close:SetSize(28, 28); close:SetPoint("TOPRIGHT", -14, -18)
+  closeButton = close
+  close:SetSize(24, 24); close:SetPoint("TOPRIGHT", -14, -14)
   close.glyph = W.Glyph(close, "icon_close.png", 12, W.colors.dim)
   close.glyph:SetPoint("CENTER")
   close:SetScript("OnEnter", function(self) W.SetColor(self.glyph, unpack(W.colors.text)) end)
@@ -1745,15 +2075,24 @@ local function build()
   headerBadge, headerIcon = W.IconBadge(window, questionMark, 26, 38)
   heading = W.Font(window, "title")
   heading:SetPoint("TOPLEFT", headerBadge, "TOPRIGHT", 12, -1)
+  scopeBadge = CreateFrame("Frame", nil, window)
+  scopeBadge:SetSize(84, 18)
+  scopeBadge:SetPoint("LEFT", heading, "RIGHT", 10, 0)
+  scopeBadge.bg, scopeBadge.border = W.Surface(scopeBadge, "pill", W.colors.surface, W.colors.border)
+  scopeBadge.text = W.Font(scopeBadge, "micro")
+  scopeBadge.text:SetPoint("CENTER")
+  scopeBadge.text:SetJustifyH("CENTER")
+  W.Tooltip(scopeBadge, function() return scopeBadge.tipTitle or "" end, function() return scopeBadge.tipBody end, "ANCHOR_BOTTOM")
+  scopeBadge:Hide()
   subheading = W.Font(window, "dim")
-  subheading:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -4)
-  subheading:SetPoint("RIGHT", window, "RIGHT", -195, 0)
+  subheading:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -8)
+  subheading:SetPoint("RIGHT", window, "RIGHT", -18, 0)
   if subheading.SetWordWrap then subheading:SetWordWrap(false) end
   headerLine = W.Solid(window, "BORDER", cDiv[1], cDiv[2], cDiv[3], cDiv[4] or .065)
   headerLine:SetHeight(1)
 
   moreButton = W.Button(window, "")
-  moreButton:SetSize(28, 28); moreButton:SetPoint("RIGHT", close, "LEFT", -6, 0)
+  moreButton:SetSize(24, 24); moreButton:SetPoint("RIGHT", close, "LEFT", -6, 0)
   moreButton.glyph = W.Glyph(moreButton, "icon_more.png", 14, W.colors.label)
   moreButton.glyph:SetPoint("CENTER")
   W.Tooltip(moreButton, "More", "Restore defaults, copy from another character, or undo this page's changes.", "ANCHOR_BOTTOM")
@@ -1790,30 +2129,40 @@ local function build()
   enabled = CreateFrame("Button", nil, window)
   enabled.bg, enabled.border = W.Surface(enabled, "pill", W.colors.surface, W.colors.border)
   W.Highlight(enabled, "pill")
-  enabled:SetSize(108, 28); enabled:SetPoint("RIGHT", moreButton, "LEFT", -6, 0)
+  enabled:SetSize(104, 24); enabled:SetPoint("RIGHT", moreButton, "LEFT", -6, 0)
   enabled.label = W.Font(enabled, "small")
   enabled.setSwitch, enabled.rail = W.Switch(enabled)
   enabled.rail:SetPoint("RIGHT", -6, 0)
   enabled.label:SetPoint("RIGHT", enabled.rail, "LEFT", -8, 0)
   enabled:SetScript("OnClick", function()
-    local spec = Spec()
-    if not spec then return end
-    local command = Helper.commands[spec.command]
-    if spec.key == "minimapFan" and Helper.fanStandsDown then
-      if command then
-        edit(spec.title, function() command("on") end, spec.key)
-        draw()
-      end
-      return
+    toggleFeature(current)
+  end)
+
+  moveFramesButton = W.Button(window, "Move frames", "primary")
+  moveFramesButton:SetSize(116, 22)
+  moveFramesButton:SetScript("OnClick", function() startMoveFrames(nil) end)
+  moveFramesButton:SetScript("OnEnter", function(self)
+    W.SetColor(self.bg, .15, .54, .39, .88)
+    if self.border then W.SetColor(self.border, .32, .96, .70, .90) end
+    if Helper.Unlock and Helper.Unlock.ShowPreviewTooltip then
+      Helper.Unlock.ShowPreviewTooltip(self, "ANCHOR_BOTTOM")
+    elseif Helper.Unlock and Helper.Unlock.Preview then
+      Helper.Unlock.Preview(true)
+    else
+      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      GameTooltip:SetText("Move frames", 1, 1, 1)
+      GameTooltip:AddLine("Click to drag, scroll to resize, or right-click ReadyToWork frames to reset them.", nil, nil, nil, true)
+      GameTooltip:Show()
     end
-    edit(spec.title .. (Helper.db[spec.key].enabled and " off" or " on"), function()
-      command(Helper.db[spec.key].enabled and "off" or "on")
-    end, spec.key)
-    draw()
+  end)
+  moveFramesButton:SetScript("OnLeave", function(self)
+    W.Style(self, "primary")
+    if GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+    if Helper.Unlock and Helper.Unlock.Preview then Helper.Unlock.Preview(false) end
   end)
 
   showAllButton = W.Button(window, "Show all")
-  showAllButton:SetSize(78, 28); showAllButton:SetPoint("RIGHT", enabled, "LEFT", -6, 0)
+  showAllButton:SetSize(74, 24); showAllButton:SetPoint("RIGHT", enabled, "LEFT", -6, 0)
   showAllButton:SetScript("OnClick", function() Helper.OpenSettings(current) end)
   W.Tooltip(showAllButton, "Show all", "Opens the whole settings window, with every page.", "ANCHOR_BOTTOM")
 
@@ -1916,7 +2265,12 @@ local function build()
   ghost.label = W.Font(ghost, "body"); ghost.label:SetPoint("LEFT", ghost.icon, "RIGHT", 8, 0); ghost.label:SetPoint("RIGHT", -6, 0); ghost:Hide()
 
   window:SetScript("OnHide", function()
+    if Helper.Unlock and Helper.Unlock.Preview then Helper.Unlock.Preview(false) end
+    if Helper.Flight and Helper.Flight.HidePreview then Helper.Flight.HidePreview() end
+    if Helper.QuestMarkers and Helper.QuestMarkers.hidePreview then Helper.QuestMarkers.hidePreview() end
+    lastDrawnPage = nil
     bagDrawPending = false
+    cardExpanded = {}
     finishResize(); stopDrag()
     if sliderEdit then Store.Finish(sliderEdit); sliderEdit = nil end
     orderCanvas, refreshFaces = nil, nil
@@ -1940,7 +2294,8 @@ local function build()
     end
   end)
   for _, event in ipairs({ "PLAYER_REGEN_ENABLED", "ACTIVE_TALENT_GROUP_CHANGED", "BAG_UPDATE_DELAYED", "MERCHANT_SHOW",
-      "MERCHANT_CLOSED", "MAIL_SHOW", "MAIL_CLOSED", "MAIL_INBOX_UPDATE", "GET_ITEM_INFO_RECEIVED" }) do
+      "MERCHANT_CLOSED", "MAIL_SHOW", "MAIL_CLOSED", "MAIL_INBOX_UPDATE", "TRAINER_SHOW", "TRAINER_UPDATE",
+      "TRAINER_CLOSED", "GET_ITEM_INFO_RECEIVED" }) do
     pcall(window.RegisterEvent, window, event)
   end
   window:SetScript("OnEvent", function(self, event, itemID, success)
@@ -1949,8 +2304,9 @@ local function build()
     if event == "PLAYER_REGEN_ENABLED" or (event == "ACTIVE_TALENT_GROUP_CHANGED" and (key == "barProfiles" or key == "home")) then draw()
     elseif (event == "MERCHANT_SHOW" or event == "MERCHANT_CLOSED") and (key == "vendor" or key == "home") then draw()
     elseif (event == "MAIL_SHOW" or event == "MAIL_CLOSED" or event == "MAIL_INBOX_UPDATE") and (key == "mailbox" or key == "home") then draw()
+    elseif (event == "TRAINER_SHOW" or event == "TRAINER_UPDATE" or event == "TRAINER_CLOSED") and (key == "trainAll" or key == "home") then draw()
     elseif event == "GET_ITEM_INFO_RECEIVED" and success and key == "destroy" and Helper.db.destroy.keep and Helper.db.destroy.keep[itemID] == true then draw()
-    elseif event == "BAG_UPDATE_DELAYED" and (key == "open" or key == "fastLoot" or key == "mailbox" or key == "destroy" or key == "home" or (key == "vendor" and bagPickerOpen)) then
+    elseif event == "BAG_UPDATE_DELAYED" and (key == "open" or key == "destroy" or key == "home" or (key == "vendor" and bagPickerOpen)) then
       if not bagDrawPending then
         bagDrawPending = true
         C_Timer.After(0.25, function()
@@ -1978,9 +2334,10 @@ local function layout()
   headerLine:ClearAllPoints(); headerLine:SetPoint("TOPLEFT", left, -68); headerLine:SetPoint("TOPRIGHT", window, "TOPRIGHT", -18, -68)
   confirmBar:ClearAllPoints(); confirmBar:SetPoint("TOPLEFT", left, -72); confirmBar:SetPoint("TOPRIGHT", window, "TOPRIGHT", -18, -72)
   scroll:ClearAllPoints(); scroll:SetPoint("TOPLEFT", left, -78); scroll:SetPoint("BOTTOMRIGHT", -38, 48)
+  placeHeaderButtons()
 end
 
-local function open(name, oneFeature)
+open = function(name, oneFeature)
   local spec = Helper.FeatureByName(name)
   if name == "updates" or name == "changelog" then current = "updates"
   elseif spec and spec.section then current = spec.key

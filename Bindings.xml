@@ -1,6 +1,5 @@
 <Bindings>
 	<Binding name="READYTOWORK_SETTINGS" category="ReadyToWork">ReadyToWork_Binding("settings")</Binding>
-	<Binding name="READYTOWORK_MENU" category="ReadyToWork">ReadyToWork_Binding("menu")</Binding>
 	<Binding name="READYTOWORK_UNLOCK" category="ReadyToWork">ReadyToWork_Binding("unlock")</Binding>
 	<Binding name="READYTOWORK_TALK_SKIP" category="ReadyToWork">ReadyToWork_Binding("talk skip")</Binding>
 	<Binding name="READYTOWORK_TALK_ACCEPT" category="ReadyToWork">ReadyToWork_Binding("talk accept")</Binding>

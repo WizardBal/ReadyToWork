@@ -283,7 +283,7 @@ end
 
 local function SayBatch()
   if not next(batch) then return end
-  if settings.chat then
+  if settings.chat and not (Helper.ChatMuted and Helper.ChatMuted()) then
     local parts = {}
     for link, count in pairs(batch) do
       parts[#parts + 1] = count > 1 and (link .. " x" .. count) or link

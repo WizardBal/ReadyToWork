@@ -1134,6 +1134,16 @@ local function Preview()
   previewTimer = C_Timer.NewTimer(6, function() preview:Hide() end)
 end
 
+local function HidePreview()
+  if previewTimer then
+    if previewTimer.Cancel then previewTimer:Cancel() end
+    previewTimer = nil
+  end
+  if preview and preview:IsShown() then
+    preview:Hide()
+  end
+end
+
 local function CheckTarget()
   if not settings.enabled then
     Helper.Print("Quest markers are off.")
@@ -1190,6 +1200,7 @@ Helper.Feature(function()
     icons = ICONS,
     refresh = ScheduleRefresh,
     preview = Preview,
+    hidePreview = HidePreview,
     check = CheckTarget,
     attachBadge = AttachBadge,
     updateBadge = UpdateBadge,

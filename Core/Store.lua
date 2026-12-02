@@ -1,7 +1,7 @@
 -- Settings edits and the one undo history.
 --
--- Every change to a feature's settings runs as an edit: the settings window, the quick menu, /rtw commands
--- and frame drags all go through Store.Edit. An edit snapshots the feature's declared prefs (and its frame
+-- Every change to a feature's settings runs as an edit: the settings window, /rtw commands and frame drags
+-- all go through Store.Edit. An edit snapshots the feature's declared prefs (and its frame position) before
 -- position) before and after; an edit that changed nothing leaves no trace. Undo puts a recorded edit's
 -- values back without touching later, unrelated changes, then lets the feature apply them.
 --

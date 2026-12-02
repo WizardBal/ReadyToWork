@@ -31,6 +31,7 @@ local lastAttemptedRecipient = nil
 local driver = CreateFrame("Frame")
 local mailBar, altButton
 local hookedSendMail, hookedFrames = false, {}
+local UpdateUI
 
 local function Plain(value)
   if issecretvalue and issecretvalue(value) then return nil end
@@ -273,6 +274,24 @@ local function RecordRecent(target)
   end
 end
 
+function Mail.RemoveRecent(target)
+  if not settings or type(settings.recent) ~= "table" or type(target) ~= "string" then
+    return false
+  end
+  local lower = target:match("^%s*(.-)%s*$"):lower()
+  if lower == "" then return false end
+  local removed = false
+  for i = #settings.recent, 1, -1 do
+    local entry = settings.recent[i]
+    if type(entry) ~= "string" or entry:lower() == lower then
+      table.remove(settings.recent, i)
+      removed = true
+    end
+  end
+  if removed then UpdateUI() end
+  return removed
+end
+
 local function MakeBarButton(parent, name, text, style)
   local W = Helper.Widgets
   if W and W.Surface and W.Highlight and W.Font and W.Style then
@@ -293,7 +312,7 @@ local function MakeBarButton(parent, name, text, style)
   return b
 end
 
-local function UpdateUI()
+UpdateUI = function()
   local enabled = settings and settings.enabled == true
   if mailBar then
     local inboxShown = not _G.InboxFrame or not _G.InboxFrame.IsShown or _G.InboxFrame:IsShown()
@@ -505,7 +524,7 @@ function Mail.Stop(cancelled)
   local reportedItems = itemsTaken
   startInboxGold, moneyBeforeLastTake, settleMoneyUntil, itemsTaken = 0, 0, nil, 0
   tookMoney, moneyUpdatedSinceLastTake, lastMoneyTakeFailed = false, false, false
-  if settings and settings.reportChat ~= false then
+  if settings and settings.reportChat ~= false and not (Helper.ChatMuted and Helper.ChatMuted()) then
     local parts = {}
     if reportedGold > 0 then parts[#parts + 1] = Helper.Money(reportedGold) end
     if reportedItems > 0 then
@@ -779,6 +798,7 @@ Helper.Feature(function()
     end
     if first == "clearrecent" then
       settings.recent = {}
+      UpdateUI()
       Helper.Print("Cleared recent mail recipients.")
       return
     end

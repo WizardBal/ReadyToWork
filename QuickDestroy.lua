@@ -218,7 +218,7 @@ local function CheckDeletion(timedOut)
   if deletion.cursorCleared and kind == nil and Helper.CountBagItem(item.itemID) == deletion.bagCount - item.count then
     deletion = nil
     pausedUntil = GetTime() + CLICK_PAUSE
-    if settings.reportDestroyed~=false then
+    if settings.reportDestroyed~=false and not (Helper.ChatMuted and Helper.ChatMuted()) then
       local worth = item.value and item.value > 0 and (" (worth %s)"):format(Helper.Money(item.value)) or ""
       Helper.Print(("Destroyed %s%s%s."):format(
         item.link or "an item", item.count > 1 and (" x" .. item.count) or "", worth))
@@ -680,7 +680,7 @@ function Destroy.Refresh()
   if found and not settings.fanHint then
     -- Said once, the first time the button appears.
     settings.fanHint = true
-    if settings.reportDestroyed ~= false then
+    if settings.reportDestroyed ~= false and not (Helper.ChatMuted and Helper.ChatMuted()) then
       Helper.Print("Click the red-edged button to see what can be destroyed, cheapest first. Click an item to destroy it, right-click to protect it. Alt-drag moves the button.")
     end
   end
@@ -833,7 +833,7 @@ local function BuildButton()
   end)
   button:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
-  Helper.MakeMovable(button, "destroy", true, "BOTTOMRIGHT", "BOTTOMRIGHT", -250, 130)
+  Helper.MakeMovable(button, "destroy", true, "BOTTOM", "BOTTOM", 295, 155)
 
   fan = CreateFrame("Frame", nil, UIParent)
   fan:Hide()
@@ -865,6 +865,7 @@ Helper.Feature(function()
     RefreshSoon()
   end)
   Helper.On("CURSOR_CHANGED", function()
+    if Helper.BarTools and Helper.BarTools.Ours and Helper.BarTools.Ours() then return end
     CheckDeletion()
     -- (holding a bag item shows the drop target; putting it down hides it again)
     local dragging = settings.enabled and Helper.CursorBagItem() ~= nil

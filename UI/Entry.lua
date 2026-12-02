@@ -1,13 +1,12 @@
 -- Ways in from Blizzard's own interface: an entry in the game's Options > AddOns list, and key bindings
--- (Options > Keybindings > ReadyToWork, declared in Bindings.xml) for the settings window, the quick
--- menu, unlock mode and the three Talk & quests switches.
+-- (Options > Keybindings > ReadyToWork, declared in Bindings.xml) for the settings window, unlock mode
+-- and the three Talk & quests switches.
 
 local _, Helper = ...
 local W = Helper.Widgets
 
 BINDING_HEADER_READYTOWORK = "ReadyToWork"
 BINDING_NAME_READYTOWORK_SETTINGS = "Open the settings window"
-BINDING_NAME_READYTOWORK_MENU = "Open the quick menu"
 BINDING_NAME_READYTOWORK_UNLOCK = "Unlock frames (move, resize, reset)"
 BINDING_NAME_READYTOWORK_TALK_SKIP = "Switch Skip talk on or off"
 BINDING_NAME_READYTOWORK_TALK_ACCEPT = "Switch Accept (quests) on or off"
@@ -18,8 +17,6 @@ function ReadyToWork_Binding(which)
   if not Helper.db then return end
   if which == "settings" then
     Helper.OpenSettings()
-  elseif which == "menu" then
-    Helper.ShowMenu()
   elseif which == "unlock" then
     Helper.commands.unlock()
   elseif type(which) == "string" and which:match("^talk ") and Helper.Talk then
@@ -51,7 +48,7 @@ local function BuildPanel()
   text:SetPoint("TOPLEFT", icon, "BOTTOMLEFT", 0, -14)
   text:SetWidth(560)
   text:SetJustifyH("LEFT")
-  text:SetText("ReadyToWork has its own settings window, with every helper's options, a search box and one Undo for every change. Open it here, with /rtw settings, or by Shift-clicking ReadyToWork's minimap button. Right-click that button for the quick menu.")
+  text:SetText("ReadyToWork has its own settings window, with every helper's options, a search box and one Undo for every change. Open it here, with /rtw settings, by right-clicking ReadyToWork's minimap button, or from the Settings button beside the open fan.")
   -- (Blizzard's options panel is closed first, out of combat only, so ReadyToWork's window isn't hidden behind it)
   local function CloseOptions()
     if SettingsPanel and SettingsPanel.Close and not InCombatLockdown() then pcall(SettingsPanel.Close, SettingsPanel) end

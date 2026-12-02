@@ -1,5 +1,4 @@
--- Reading and changing the typed options in Core\Features.lua. The quick menu (UI\Menu.lua) and the settings
--- window (UI\Window.lua) both go through here, so an entry behaves the same in both.
+-- Reading and changing the typed options in Core\Features.lua for the Obsidian settings window (UI\Window.lua).
 
 local _, Helper = ...
 local Options = {}
@@ -111,9 +110,8 @@ function Options.AsEdit(spec, option, label, fn)
   return fn()
 end
 
--- Menu entry makers. `wrap(text, action)` may turn each action into an undoable edit; the settings window
--- passes none, since it runs every click as its own edit. Clients whose menus have no tick boxes or radio
--- buttons get plain entries that say which way they are set.
+-- Menu-style builder kit used by `build` options in UI\Window.lua. Clients whose menus have no tick boxes
+-- or radio buttons get plain entries that say which way they are set.
 function Options.Kit(wrap)
   wrap = wrap or function(_, action) return action end
   local kit = {}
@@ -138,35 +136,6 @@ function Options.Kit(wrap)
     return Helper.Explain(root:CreateButton(text), text, name, tip)
   end
   return kit
-end
-
--- Adds one option's entries under `root` (a menu description, or the settings window's stand-in for one).
-function Options.AddToMenu(root, spec, option, ctx, kit)
-  if not Options.Shown(spec, option, ctx) then return end
-  local label, tipName, tip = Options.Label(spec, option, ctx), Options.TipName(option), option.tip
-  local kind = option.type
-  if kind == "toggle" then
-    kit.Check(root, label, function() return Options.Get(spec, option, ctx) == true end, function()
-      Options.Set(spec, option, Options.Get(spec, option, ctx) ~= true, ctx)
-    end, tipName, tip)
-  elseif kind == "choice" or (kind == "slider" and option.menuChoices) then
-    local list = kind == "choice" and Options.Choices(spec, option, ctx) or {}
-    if kind == "slider" then
-      for _, value in ipairs(option.menuChoices) do
-        list[#list + 1] = { value, option.menuFormat and option.menuFormat(value) or tostring(value) }
-      end
-    end
-    local sub = kit.Submenu(root, label, tipName, tip)
-    for _, choice in ipairs(list) do
-      local value = choice[1]
-      kit.Choice(sub, choice[2], function() return Options.Get(spec, option, ctx) == value end,
-        function() Options.Set(spec, option, value, ctx) end)
-    end
-  elseif kind == "action" then
-    kit.Button(root, label, function() return Options.Run(spec, option, ctx) end, tipName, tip)
-  elseif kind == "build" then
-    option.build(root, Options.DB(spec, option), Options.Command(spec, option), ctx, kit)
-  end
 end
 
 -- Every option of every feature whose label or tooltip holds `text` (for the settings window's search).

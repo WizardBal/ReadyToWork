@@ -6,8 +6,8 @@
 --   Core\Store.lua     settings edits and the one undo history
 --   Core\Frames.lua    movable frames: positions, sizes, unlock mode's list
 --
--- The windows, the quick menu and the minimap button are in the UI folder: UI\Window.lua, UI\Menu.lua,
--- UI\Launcher.lua, UI\Unlock.lua, UI\Intro.lua and UI\Entry.lua.
+-- The windows, unlock mode and minimap button are in the UI folder: UI\Window.lua, UI\Launcher.lua,
+-- UI\Unlock.lua, UI\Intro.lua and UI\Entry.lua.
 --
 -- Each helper lives in its own file and starts through Helper.Feature. A helper that fails to start does not
 -- stop the others.
@@ -17,7 +17,7 @@ do
   local getMeta = C_AddOns and C_AddOns.GetAddOnMetadata
   local ok, version = false, nil
   if type(getMeta) == "function" then ok, version = pcall(getMeta, ADDON, "Version") end
-  Helper.version = ok and type(version) == "string" and version ~= "" and version or "1.58.0"
+  Helper.version = ok and type(version) == "string" and version ~= "" and version or "2.0.0"
 end
 
 local POOR = Enum and Enum.ItemQuality and Enum.ItemQuality.Poor or 0
@@ -32,6 +32,10 @@ Helper.PickupItem = container.PickupContainerItem or PickupContainerItem
 function Helper.Print(message)
   if Helper.EditorOutput then Helper.EditorOutput(tostring(message)); return end
   print("|cff79cfffReadyToWork:|r " .. tostring(message))
+end
+
+function Helper.ChatMuted()
+  return Helper.db and Helper.db.general and Helper.db.general.quietChat == true
 end
 
 -- 12345 -> "1g 23s 45c", with coin icons where the game can draw them.
@@ -640,10 +644,9 @@ function Helper.PrepareSaved(saved)
     return nil, saved
   end
   FillDefaults(saved, Helper.Defaults())
-  -- The introduction (Intro.lua) opens by itself on a fresh install and once after each update (keeping all
-  -- saved settings), unless "Don't show automatically on future updates" is ticked.
+  -- The introduction (Intro.lua) opens once on a fresh install (keeping all saved settings).
   if type(saved.intro) ~= "table" then
-    saved.intro = { show = fresh, skipUpdates = false }
+    saved.intro = { show = fresh }
   end
   return saved, saved
 end
@@ -679,7 +682,7 @@ Helper.On("PLAYER_LOGIN", function()
   -- (Set in the saved file written when BalHelper and Minimap Fan became ReadyToWork, 1.24.0: said once.)
   if Helper.db.renamedFrom then
     Helper.db.renamedFrom = nil
-    Helper.Print("BalHelper is now called ReadyToWork, and Minimap Fan is part of it. Your settings came across. /rtw lists the commands and /rtw menu opens the settings; /bh and /minifan still work.")
+    Helper.Print("BalHelper is now called ReadyToWork, and Minimap Fan is part of it. Your settings came across. /rtw lists the commands and /rtw settings opens the settings; /bh and /minifan still work.")
   end
 end)
 

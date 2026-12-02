@@ -96,11 +96,12 @@ local function ReadSkillLive(id, kind)
   if type(rawRank) ~= "number" or rawRank <= 0 then return false, nil end
   local bonus = Plain(found.modifier)
   local name = Plain(found.name)
-  return false, {
-    rank = rawRank,
-    bonus = type(bonus) == "number" and bonus or 0,
-    name = type(name) == "string" and name ~= "" and name or SKILL_NAMES[kind],
-  }
+  local entry = skillCache[kind]
+  if type(entry) ~= "table" then entry = {} end
+  entry.rank = rawRank
+  entry.bonus = type(bonus) == "number" and bonus or 0
+  entry.name = type(name) == "string" and name ~= "" and name or SKILL_NAMES[kind]
+  return false, entry
 end
 
 -- Your skill: rank, bonus, name. nil when you haven't learned it.
@@ -217,29 +218,50 @@ local function ObjectID(guid)
   return guid:match("^GameObject") and tonumber(id) or nil
 end
 
+local function KindAllowed(settingKey, skillKind)
+  if not settings then return false end
+  if settings.mode == "auto" then
+    return Gather.Skill(skillKind) ~= nil
+  end
+  return settings[settingKey] == true
+end
+
 -- The line a world object's tooltip gets, by its name (and ID, for chests).
 function Gather.ObjectLine(name, guid)
   local data = Helper.GatherData
   if type(name) ~= "string" or not data then return nil end
-  if settings.herbs and data.herbs[name] then return Gather.Line("herb", data.herbs[name]) end
-  if settings.ore and data.mine[name] then return Gather.Line("mine", data.mine[name]) end
-  if settings.chests then
-    local id = ObjectID(guid)
-    local need = id and data.lockIDs[id] or data.lock[name]
-    if need then return Gather.Line("lock", need) end
+  if data.herbs[name] then
+    if KindAllowed("herbs", "herb") then return Gather.Line("herb", data.herbs[name]) end
+    return nil
   end
-  if settings.fishing and data.pools[name] then return Gather.FishingLine() end
+  if data.mine[name] then
+    if KindAllowed("ore", "mine") then return Gather.Line("mine", data.mine[name]) end
+    return nil
+  end
+  local id = guid and ObjectID(guid) or nil
+  local lockNeed = (id and data.lockIDs[id]) or data.lock[name]
+  if lockNeed then
+    if KindAllowed("chests", "lock") then return Gather.Line("lock", lockNeed) end
+    return nil
+  end
+  if data.pools[name] then
+    if KindAllowed("fishing", "fish") then return Gather.FishingLine() end
+    return nil
+  end
 end
 
 -- The line a corpse's tooltip gets: the game says "Skinnable" (or "Requires Herbalism", ...), not how much.
 function Gather.CorpseLine(lines, level)
-  if not settings.corpses or type(lines) ~= "table" then return nil end
+  if not settings or type(lines) ~= "table" then return nil end
+  local auto = settings.mode == "auto"
+  if not auto and not settings.corpses then return nil end
   for _, line in ipairs(lines) do
     local text = Text(line)
     if text then
       for _, pair in ipairs(CORPSE_LINES) do
         local wanted = _G[pair[1]]
         if type(wanted) == "string" and text == wanted then
+          if auto and not Gather.Skill(pair[2]) then return nil end
           local need = Gather.CorpseNeed(level)
           if not need then
             local rank, bonus, name = Gather.Skill(pair[2])
@@ -259,19 +281,31 @@ function Gather.Status()
     local rank, bonus, name = Gather.Skill(kind)
     if rank then known[#known + 1] = ("%s %d%s"):format(name, rank, bonus ~= 0 and (" (%+d)"):format(bonus) or "") end
   end
+  local skillLine = #known > 0 and ("Your skills: " .. table.concat(known, " · ")) or "No gathering skill learned yet"
+  if settings and settings.mode == "auto" then
+    return { skillLine, "Tooltips: auto (trained skills only)" }
+  end
   local shown = {}
   for _, pair in ipairs({ { "herbs", "herbs" }, { "ore", "ore" }, { "corpses", "corpses" }, { "chests", "chests" }, { "fishing", "fishing" } }) do
     if settings and settings[pair[1]] then shown[#shown + 1] = pair[2] end
   end
-  return { #known > 0 and ("Your skills: " .. table.concat(known, " · ")) or "No gathering skill learned yet",
-    #shown > 0 and ("Tooltips: " .. table.concat(shown, ", ")) or "Every kind is switched off" }
+  return { skillLine, #shown > 0 and ("Tooltips: " .. table.concat(shown, ", ")) or "Every kind is switched off" }
 end
 
 function Gather.StatusChips()
-  local chips = {}
+  local isAuto = settings and settings.mode == "auto"
+  local chips = {
+    {
+      label = "Mode",
+      value = isAuto and "Auto (trained)" or "Custom",
+      tone = isAuto and "accent" or nil,
+    },
+  }
+  local knownCount = 0
   for _, kind in ipairs(STATUS_ORDER) do
     local rank, bonus, name = Gather.Skill(kind)
     if rank then
+      knownCount = knownCount + 1
       chips[#chips + 1] = {
         label = name,
         value = bonus ~= 0 and ("%d (%+d)"):format(rank, bonus) or tostring(rank),
@@ -279,8 +313,8 @@ function Gather.StatusChips()
       }
     end
   end
-  if #chips == 0 then
-    chips[1] = { label = "Gathering skills", value = "None learned yet", tone = "dim" }
+  if knownCount == 0 then
+    chips[#chips + 1] = { label = "Gathering skills", value = "None learned yet", tone = "dim" }
   end
   return chips
 end
@@ -367,8 +401,13 @@ Helper.Feature(function()
 
   if Helper.GatherData and TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum.TooltipDataType then
     local types = Enum.TooltipDataType
-    -- On Forever 1.60.1.71139 (16001), combat marks hovered 3D world-object tooltip text (lines[1].leftText)
-    -- as a secret string (issecretvalue == true, canaccessvalue == false), so Readable/Plain returns nil until combat ends.
+    -- On Forever 1.60.1.71139 (16001):
+    --   - Combat marks hovered 3D world-object tooltip text (lines[1].leftText) as a secret string
+    --     (issecretvalue == true, canaccessvalue == false), so Readable/Plain returns nil until combat ends.
+    --   - Minimap mouseover tooltips (Enum.TooltipDataType.MinimapMouseover = 21, C_TooltipInfo.GetMinimapMouseover)
+    --     mark lines[i].leftText, lines[i].leftColor and GameTooltipTextLeft1:GetText() as secret even out of
+    --     combat and expose no object ID or GUID (only type, dataInstanceID, lines[i].type = 0), so addons
+    --     cannot identify hovered minimap nodes on this build.
     TooltipDataProcessor.AddTooltipPostCall(types.Object, function(tooltip, data)
       if tooltip ~= GameTooltip or not settings.enabled then return end
       local dataOk = Readable(data) and type(data) == "table"
@@ -384,7 +423,9 @@ Helper.Feature(function()
       end
     end)
     TooltipDataProcessor.AddTooltipPostCall(types.Unit, function(tooltip, data)
-      if tooltip ~= GameTooltip or not settings.enabled or not settings.corpses then return end
+      if tooltip ~= GameTooltip or not settings.enabled or (settings.mode ~= "auto" and not settings.corpses) then
+        return
+      end
       local dataOk = Readable(data) and type(data) == "table"
       local lines = dataOk and Plain(data.lines) or nil
       if type(lines) ~= "table" then lines = ReadTooltipLines(tooltip) end
@@ -420,13 +461,25 @@ Helper.Feature(function()
 
   Helper.commands.gather = function(rest)
     local word, arg = rest:match("^(%S*)%s*(.-)$")
-    if WORDS[word] and (arg == "on" or arg == "off") then
+    if word == "auto" or word == "custom" then
+      settings.mode = word
+      Helper.Print(word == "auto"
+        and "Gather tooltips: Auto (trained skills only)."
+        or "Gather tooltips: Custom selection (using the individual switches).")
+    elseif word == "mode" and (arg == "auto" or arg == "custom") then
+      settings.mode = arg
+      Helper.Print(arg == "auto"
+        and "Gather tooltips: Auto (trained skills only)."
+        or "Gather tooltips: Custom selection (using the individual switches).")
+    elseif WORDS[word] and (arg == "on" or arg == "off") then
       settings[word] = arg == "on"
-      Helper.Print(("%s: skill on their tooltips %s."):format(WORDS[word], arg))
+      local suffix = settings.mode == "auto"
+        and " (Auto mode is active — switch to Custom selection to use manual switches.)" or ""
+      Helper.Print(("%s: skill on their tooltips %s.%s"):format(WORDS[word], arg, suffix))
     elseif word == "on" or word == "off" or word == "" then
       Helper.Toggle(settings, word, "Gathering skill on tooltips")
     else
-      Helper.Print("/rtw gather [on|off|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off]")
+      Helper.Print("/rtw gather [on|off|auto|custom|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off]")
     end
   end
   Helper.help[#Helper.help + 1] = "/rtw gather [on|off] - the skill herbs, ore, chests, fishing pools and corpses need, on their tooltips"

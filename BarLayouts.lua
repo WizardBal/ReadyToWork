@@ -52,14 +52,29 @@
 local _, Helper = ...
 
 local SETTLE_SECONDS, SETTLE_LIMIT = 3, 15
+local RESCAN_WINDOW, LEARNED_WINDOW = 5, 10
+local APPLY_BATCH = 5
 local PROBLEMS_SHOWN = 6
 local NAME_LIMIT = 32
 local T                                   -- Helper.BarTools (MaxSpells.lua)
 local settings                            -- Helper.db.barProfiles
-local unsettledSince, unsettledUntil      -- bars loading after login or a spec switch
+local unsettledSince, unsettledUntil, settleTimer, settleScheduledAt -- bars loading after login or a spec switch
 local settleToken = 0
-local lastAutoWarning = {}
-local SyncAutoUpdate
+local SyncAutoUpdate, SyncPendingSlots, NoteUnlearnedSavedSpells, pendingTimer
+local lastSpent, respecArmed, respecSession = {}, nil, nil
+local talentRescanUntil, talentRescanPending = nil, {}
+local justLearned, seenUnlearned = {}, {}
+local applying = false   -- a load or undo is changing the slots (see Apply)
+local activeLoad
+
+local function RespecArmedFor(spec)
+  if not respecArmed then return false end
+  if not spec or respecArmed.spec ~= spec or GetTime() > respecArmed.untilAt then
+    respecArmed = nil
+    return false
+  end
+  return true
+end
 
 local Bars = {}
 Helper.BarLayouts = Bars
@@ -70,7 +85,7 @@ local function Say(text)
 end
 
 local function Report(text)
-  if settings and settings.reportChat then
+  if settings and settings.reportChat and not (Helper.ChatMuted and Helper.ChatMuted()) then
     Helper.Print(text)
   end
 end
@@ -107,27 +122,37 @@ local function Unsettling()
   return unsettledSince ~= nil and GetTime() < unsettledUntil
 end
 
-local function ClearAutoWarning(spec, key)
-  if spec and key then
-    lastAutoWarning[spec .. ":" .. key] = nil
-  else
-    for k in pairs(lastAutoWarning) do lastAutoWarning[k] = nil end
-  end
-end
-
 local function Unsettle()
   local now = GetTime()
   -- (a wait that ran out unchecked starts afresh: keeping its old start skipped the wait after a later switch)
   if not Unsettling() then
     unsettledSince = now
   end
-  unsettledUntil = math.min(now + SETTLE_SECONDS, unsettledSince + SETTLE_LIMIT)
+  local newUntil = math.min(now + SETTLE_SECONDS, unsettledSince + SETTLE_LIMIT)
+  unsettledUntil = newUntil
+  if settleTimer and settleScheduledAt and newUntil <= settleScheduledAt + 0.05 then
+    return
+  end
+  if settleTimer and type(settleTimer.Cancel) == "function" then
+    settleTimer:Cancel()
+  end
+  settleTimer = nil
   settleToken = settleToken + 1
   local token = settleToken
-  if C_Timer and type(C_Timer.After) == "function" then
-    C_Timer.After(SETTLE_SECONDS + 0.2, function()
-      if token == settleToken and SyncAutoUpdate then SyncAutoUpdate(true) end
-    end)
+  settleScheduledAt = newUntil
+  local delay = math.max(0.05, newUntil - now + 0.2)
+  local function finish()
+    if token ~= settleToken then return end
+    settleTimer, settleScheduledAt = nil, nil
+    if SyncPendingSlots then SyncPendingSlots() end
+    if NoteUnlearnedSavedSpells then NoteUnlearnedSavedSpells(Bars.ActiveSpec()) end
+    if SyncAutoUpdate then SyncAutoUpdate(true) end
+  end
+  if C_Timer and type(C_Timer.NewTimer) == "function" then
+    settleTimer = C_Timer.NewTimer(delay, finish)
+  elseif C_Timer and type(C_Timer.After) == "function" then
+    settleTimer = true
+    C_Timer.After(delay, finish)
   end
 end
 
@@ -170,6 +195,9 @@ end
 
 -- Why the bars can't be read now (nil when they can).
 local function ReadBlocker()
+  if applying then
+    return "a bar profile is still loading"
+  end
   if not Settled() then
     return "your bars are still loading after logging in or switching spec; try again in a few seconds"
   end
@@ -254,19 +282,43 @@ local function resolveMacro(want)
   end
   return named == 1 and only or nil
 end
+local itemNameCache = {}
 local function ItemName(id)
+  if itemNameCache[id] then
+    return itemNameCache[id]
+  end
   if C_Item and type(C_Item.IsItemDataCachedByID) == "function" and type(C_Item.GetItemNameByID) == "function" then
     local ok, cached = pcall(C_Item.IsItemDataCachedByID, id)
     if ok and cached == true then
       local nameOK, name = pcall(C_Item.GetItemNameByID, id)
       if nameOK and T.Text(name) then
+        itemNameCache[id] = name
         return name
       end
     end
   end
 end
 
--- What a slot holds: nil when empty, or { kind = "spell" | "macro" | "item" | "other" | "unknown", ... }.
+local function EquipmentSetName(entry)
+  if type(entry) ~= "table" then return nil end
+  if entry.kind == "equipmentset" then
+    return T.Text(entry.name) and entry.name or (T.Text(entry.id) and entry.id or nil)
+  elseif entry.kind == "other" and entry.type == "equipmentset" then
+    return T.Text(entry.id) and entry.id or nil
+  end
+end
+
+local function ResolveEquipmentSet(name)
+  if not T.Text(name) then return nil end
+  if C_EquipmentSet and type(C_EquipmentSet.GetEquipmentSetID) == "function" then
+    local ok, setID = pcall(C_EquipmentSet.GetEquipmentSetID, name)
+    if ok and T.Number(setID) and setID >= 0 then
+      return setID
+    end
+  end
+end
+
+-- What a slot holds: nil when empty, or { kind = "spell" | "macro" | "item" | "equipmentset" | "other" | "unknown", ... }.
 function Bars.ReadSlot(slot)
   local ok, kind, id, subType = pcall(GetActionInfo, slot)
   if not ok or T.Secret(kind) or T.Secret(id) or T.Secret(subType) then
@@ -293,6 +345,19 @@ function Bars.ReadSlot(slot)
     return {kind="unknown"}
   elseif kind == "item" and T.Number(id) and id > 0 then
     return { kind = "item", id = id, name = ItemName(id) }
+  elseif kind == "equipmentset" then
+    local name
+    if T.Text(id) then
+      name = id
+    elseif T.Number(id) and id >= 0 and C_EquipmentSet and type(C_EquipmentSet.GetEquipmentSetInfo) == "function" then
+      local infoOK, setName = pcall(C_EquipmentSet.GetEquipmentSetInfo, id)
+      if infoOK and T.Text(setName) then
+        name = setName
+      end
+    end
+    if name then
+      return { kind = "equipmentset", name = name }
+    end
   end
   local label = subType == "pet" and "pet ability" or tostring(kind)
   -- (a companion pet's ID is its GUID, a string)
@@ -301,7 +366,7 @@ end
 
 -- A layout of `slots`, saved now in `spec`.
 local function NewLayout(spec, slots)
-  local counts = { spell = 0, macro = 0, item = 0, other = 0, unknown = 0 }
+  local counts = { spell = 0, macro = 0, item = 0, equipmentset = 0, other = 0, unknown = 0 }
   for _, entry in pairs(slots) do
     counts[entry.kind] = (counts[entry.kind] or 0) + 1
   end
@@ -327,6 +392,8 @@ local function Label(entry)
     return "macro " .. entry.name
   elseif entry.kind == "item" then
     return entry.name or ("item " .. entry.id)
+  elseif EquipmentSetName(entry) then
+    return "equipment set " .. EquipmentSetName(entry)
   elseif entry.kind == "other" then
     return "a " .. entry.type .. " button"
   end
@@ -358,6 +425,10 @@ local function Matches(want, have, wantMaxRanks)
   if want == nil or have == nil then
     return want == have
   end
+  local wantSet, haveSet = EquipmentSetName(want), EquipmentSetName(have)
+  if wantSet or haveSet then
+    return wantSet ~= nil and wantSet == haveSet
+  end
   if want.kind ~= have.kind then
     return false
   end
@@ -387,6 +458,7 @@ end
 
 local function Placeable(entry)
   return entry == nil or entry.kind == "spell" or entry.kind == "macro" or entry.kind == "item"
+    or EquipmentSetName(entry) ~= nil
 end
 
 local function Unreadable(entry)
@@ -403,6 +475,8 @@ local function CanLoad(want)
     local countOK, count = pcall(C_Item.GetItemCount, want.id)
     local wornOK, worn = pcall(C_Item.IsEquippedItem, want.id)
     return (countOK and T.Number(count) and count > 0) or (wornOK and worn == true)
+  elseif EquipmentSetName(want) then
+    return ResolveEquipmentSet(EquipmentSetName(want)) ~= nil
   end
   return false
 end
@@ -412,6 +486,13 @@ end
 -- this spec doesn't know).
 local function Restorable(entry)
   return entry == nil or (Placeable(entry) and CanLoad(entry))
+end
+
+-- Unlearned spells left behind by a respec or spec change are dead buttons; a profile load may replace or
+-- clear them (their real home stays in the saved profile that knows them). Mounts/pets ("other"), missing
+-- items, missing macros and unreadable slots stay protected.
+local function Replaceable(entry)
+  return Restorable(entry) or (type(entry) == "table" and entry.kind == "spell")
 end
 
 -- Changing slots ------------------------------------------------------------------------------------------
@@ -472,6 +553,21 @@ local function PickUp(want, maxRanks)
       return nil, "the game didn't pick it up"
     end
     return { kind = "item", id = want.id }
+  elseif EquipmentSetName(want) then
+    local name = EquipmentSetName(want)
+    local setID = ResolveEquipmentSet(name)
+    if not setID then
+      return nil, "equipment set not found"
+    end
+    local pickup = C_EquipmentSet and C_EquipmentSet.PickupEquipmentSet
+    local kind, cursorID
+    if type(pickup) == "function" and pcall(pickup, setID) then
+      kind, cursorID = CursorKind()
+    end
+    if kind ~= "equipmentset" or (cursorID ~= name and cursorID ~= setID) then
+      return nil, "the game didn't pick it up"
+    end
+    return { kind = "equipmentset", name = name }
   end
   return nil, "ReadyToWork can't place these"
 end
@@ -500,9 +596,9 @@ local function Put(slot, want, maxRanks)
     end
     local now = Bars.ReadSlot(slot)
     if now and now.kind == "spell" and now.id == id then
-      return true, nil, true
+      return true, nil, true, now
     end
-    return false, "the totem bar didn't confirm it", true
+    return false, "the totem bar didn't confirm it", true, now
   end
   local held, why = PickUp(want, maxRanks)
   if not held then
@@ -513,16 +609,18 @@ local function Put(slot, want, maxRanks)
   DropCursor()
   local now = Bars.ReadSlot(slot)
   if now and now.kind == held.kind and
-      ((held.kind == "macro" and Matches(held, now)) or (held.kind ~= "macro" and now.id == held.id)) then
-    return true, nil, true
+      (((held.kind == "macro" or held.kind == "equipmentset") and Matches(held, now))
+        or (held.kind ~= "macro" and held.kind ~= "equipmentset" and now.id == held.id)) then
+    return true, nil, true, now
   end
-  return false, "the game didn't accept it", true
+  return false, "the game didn't accept it", true, now
 end
 
 local function Clear(slot)
   pcall(PickupAction, slot)
   DropCursor()
-  return Bars.ReadSlot(slot) == nil
+  local now = Bars.ReadSlot(slot)
+  return now == nil, now
 end
 
 -- Saved data ----------------------------------------------------------------------------------------------
@@ -571,8 +669,6 @@ end
 local function AutoUpdateOn(state)
   return not state or state.autoUpdate ~= false
 end
-
-local applying = false   -- a load or undo is changing the slots (see Apply)
 
 -- "Undo the last load", per character and spec, for this session only: { layout = the bars before the load,
 -- active = the profile loaded before, base = its record, edited = { [slot] = true } }. `edited` holds the slots
@@ -628,14 +724,27 @@ local function SetBase(character, spec, base)
   SpecState(character, spec).base = base
 end
 
+local function SetPending(character, spec, key, slots)
+  local state = SpecState(character, spec)
+  if key and type(slots) == "table" and next(slots) ~= nil then
+    local copy = {}
+    for slot, on in pairs(slots) do
+      if on then copy[slot] = true end
+    end
+    state.pending = next(copy) ~= nil and { key = key, slots = copy } or nil
+  else
+    state.pending = nil
+  end
+end
+
 -- Marks profile `key` as loaded on the active spec `spec`, as the bars are now (nil: nothing loaded there).
 -- The record (`base`) keeps the bars as they were then: the changes an update writes are counted from it, and
 -- a slot where the profile's button differs from it held a button the profile doesn't have (this spec couldn't
 -- place the profile's), so an update never writes over the profile's button there.
-local function MarkLoaded(character, spec, key)
-  ClearAutoWarning(spec, key)
+local function MarkLoaded(character, spec, key, slotsOverride)
   character.active[spec] = key
-  SetBase(character, spec, key and character.profiles[key] and { key = key, slots = Snapshot(spec).slots } or nil)
+  SetPending(character, spec, nil, nil)
+  SetBase(character, spec, key and character.profiles[key] and { key = key, slots = slotsOverride or Snapshot(spec).slots } or nil)
 end
 
 -- A name as it is kept: no colour codes, no spaces at the ends, at most NAME_LIMIT letters.
@@ -666,7 +775,11 @@ end
 
 local function Describe(layout)
   local c = layout.counts or {}
-  return ("%d spells, %d macros, %d items"):format(c.spell or 0, c.macro or 0, c.item or 0)
+  local text = ("%d spells, %d macros, %d items"):format(c.spell or 0, c.macro or 0, c.item or 0)
+  if (c.equipmentset or 0) > 0 then
+    text = text .. (", %d equipment %s"):format(c.equipmentset, c.equipmentset == 1 and "set" or "sets")
+  end
+  return text
 end
 
 -- BalHelper 1.18 kept one save (and the one before it) per spec: they become profiles named after the spec.
@@ -683,13 +796,31 @@ local function FreeName(character, stem, suffix)
   end
 end
 
+local function MigrateEquipmentSets(holder)
+  if type(holder) ~= "table" or type(holder.slots) ~= "table" then return end
+  local counts = type(holder.counts) == "table" and holder.counts or nil
+  for slot, entry in pairs(holder.slots) do
+    if type(entry) == "table" and entry.kind == "other" and entry.type == "equipmentset" and T.Text(entry.id) then
+      holder.slots[slot] = { kind = "equipmentset", name = entry.id }
+      if counts then
+        counts.other = math.max(0, (counts.other or 0) - 1)
+        counts.equipmentset = (counts.equipmentset or 0) + 1
+      end
+    end
+  end
+end
+
 local function Migrate()
   for _, character in pairs(Helper.db.bars) do
     if type(character) == "table" and type(character.profiles) == "table" then
       local earlier = {}
       for _, profile in pairs(character.profiles) do
-        if type(profile) == "table" and type(profile.previous) == "table" then
-          earlier[#earlier + 1] = profile
+        if type(profile) == "table" then
+          MigrateEquipmentSets(profile.layout)
+          MigrateEquipmentSets(profile.previous)
+          if type(profile.previous) == "table" then
+            earlier[#earlier + 1] = profile
+          end
         end
       end
       for _, profile in ipairs(earlier) do
@@ -704,6 +835,9 @@ local function Migrate()
       character.profiles = character.profiles or {}
       for spec, record in pairs(character.specs) do
         if type(record) == "table" then
+          MigrateEquipmentSets(record.base)
+          MigrateEquipmentSets(record.saved)
+          MigrateEquipmentSets(record.previous)
           -- (saved undos are removed by Core\Migrate.lua; these conversions need the spec names, so they run here)
           for _, field in ipairs({ "saved", "previous" }) do
             local layout = record[field]
@@ -737,9 +871,21 @@ end
 
 -- Loading -------------------------------------------------------------------------------------------------
 
--- Puts `layout` onto the active spec, which must be `spec`. Returns true when it ran to the end, and whether
--- it touched any slot (a load stopped partway leaves a mix of two layouts).
-local function Apply(character, layout, spec, title)
+local function CancelActiveLoad()
+  if not activeLoad then return end
+  local prev = activeLoad
+  prev.cancelled = true
+  activeLoad = nil
+  if applying then
+    applying = false
+    T.EndOurs()
+  end
+end
+
+-- Puts `layout` onto the active spec, which must be `spec`. Returns true when it ran to the end (or began a
+-- frame-paced batch load), and whether it touched any slot (a load stopped partway leaves a mix of two layouts).
+local function Apply(character, layout, spec, title, trackPending, onDone)
+  CancelActiveLoad()
   local why = ChangeBlocker()
   if why then
     Say(("%s: nothing changed, %s."):format(title, why))
@@ -752,99 +898,158 @@ local function Apply(character, layout, spec, title)
   end
   local current = Snapshot(spec)
   local layoutMax = LayoutMaxRanks(layout.slots)
-  local steps, problems, right = {}, {}, 0
+  local steps, problems, pendingSlots, right = {}, {}, {}, 0
   for slot = 1, T.SLOT_LIMIT do
     local want, have = layout.slots[slot], current.slots[slot]
+    local wantSpellID = (want and want.kind == "spell") and LoadSpellID(want, layoutMax) or nil
+    local wantUnlearnedSpell = trackPending and want ~= nil and want.kind == "spell" and wantSpellID == nil
     if want and want.kind == "unknown" then
       -- not readable when saved: left as it is
     elseif want == nil and T.IsTotemSlot(slot) then
       -- (an empty totem bar slot in the profile: the totem bar is never emptied, see Put)
-    elseif Matches(want, have, layoutMax) and not (want and want.kind == "spell" and LoadSpellID(want, layoutMax) and
-        have.id ~= LoadSpellID(want, layoutMax)) then
+    elseif not wantUnlearnedSpell and Matches(want, have, layoutMax) and not (wantSpellID and have.id ~= wantSpellID) then
       -- (the right spell on a lower rank than a load gives, with rank upgrades on, is put on the higher rank)
       if want then right = right + 1 end
     elseif not Placeable(want) then
       problems[#problems + 1] = ("%s (slot %d): ReadyToWork can't place these"):format(Label(want), slot)
-    elseif not Restorable(have) then
+    elseif not Replaceable(have) then
       -- (named as the profile's button that wasn't loaded, and what is in its way)
       problems[#problems + 1] = ("%s (slot %d): %s is there and couldn't be put back"):format(
         want and Label(want) or "an empty slot", slot, Label(have))
+    elseif wantUnlearnedSpell then
+      pendingSlots[slot] = true
+      if have ~= nil and not T.IsTotemSlot(slot) then
+        steps[#steps + 1] = { slot = slot, want = nil }
+      end
+      problems[#problems + 1] = ("%s (slot %d): not learned yet (will place when learned)"):format(Label(want), slot)
     else
       steps[#steps + 1] = { slot = slot, want = want }
     end
   end
 
   local placed, cleared, stopped, touched = 0, 0, nil, false
+  local afterSlots = CopySlots(current.slots)
+  local nextIndex = 1
   local state = SpecState(character, spec)
   -- (a copy: the record in use must not be the undo's too)
   local undoActive, undoBase = character.active[spec], CopyRecord(state.base)
   -- The game reports each slot change at once, inside PlaceAction and PickupAction: while the load runs, those
   -- are ReadyToWork's own changes, not "your button is back" (SlotChanged), and the record still belongs to the
   -- profile loaded before.
+  local job = { cancelled = false, finished = false }
+  activeLoad = job
   applying = true
   T.BeginOurs()
-  local ok, err = pcall(function()
-  for _, step in ipairs(steps) do
-    if T.Locked() then stopped = "combat started" break end
-    if Bars.ActiveSpec() ~= spec then stopped = "your spec changed" break end
-    if CursorKind() ~= nil then stopped = "something was left on your cursor" break end
-    if step.want == nil then
-      touched = true
-      if Clear(step.slot) then
-        cleared = cleared + 1
-      else
-        problems[#problems + 1] = ("slot %d: couldn't clear it"):format(step.slot)
-      end
-    else
-      local done, reason, changed = Put(step.slot, step.want, layoutMax)
-      touched = touched or changed
-      if done then
-        placed = placed + 1
-      else
-        problems[#problems + 1] = ("%s (slot %d): %s"):format(Label(step.want), step.slot, reason)
-      end
+
+  local function finish()
+    if job.finished then return end
+    job.finished = true
+    if activeLoad == job then activeLoad = nil end
+    applying = false
+    T.EndOurs()
+    if job.cancelled then
+      return false, touched
     end
-  end
-  end)
-  applying = false
-  T.EndOurs()
-  if not ok then
-    error(err, 0)
-  end
-  -- "Undo the last load": the bars, the profile loaded, and its record, from before this load. Only when a slot
-  -- was touched: a load that changed nothing must not replace the way back to the one before.
-  if touched then
-    SetUndo(spec, { layout = current, active = undoActive, base = undoBase, edited = {} })
+    -- "Undo the last load": the bars, the profile loaded, and its record, from before this load. Only when a slot
+    -- was touched: a load that changed nothing must not replace the way back to the one before.
+    if touched then
+      SetUndo(spec, { layout = current, active = undoActive, base = undoBase, edited = {} })
+    end
+
+    local summary = ("%s: %d placed, %d cleared, %d already right."):format(title, placed, cleared, right)
+    if stopped then
+      summary = summary .. " Stopped early: " .. stopped .. "."
+    end
+    if touched then
+      summary = summary .. " Undo: /rtw bars undo."
+    end
+    local speak = stopped and Say or Report
+    speak(summary)
+    if #problems > 0 then
+      local shown = {}
+      for index = 1, math.min(#problems, PROBLEMS_SHOWN) do
+        shown[index] = problems[index]
+      end
+      speak("Not loaded: " .. table.concat(shown, "; ") ..
+        (#problems > PROBLEMS_SHOWN and ("; and " .. (#problems - PROBLEMS_SHOWN) .. " more") or "") .. ".")
+    end
+    local done = stopped == nil
+    local pend = trackPending and next(pendingSlots) ~= nil and pendingSlots or nil
+    if onDone then
+      onDone(done, touched, pend, afterSlots)
+    end
+    return done, touched, pend, afterSlots
   end
 
-  local summary = ("%s: %d placed, %d cleared, %d already right."):format(title, placed, cleared, right)
-  if stopped then
-    summary = summary .. " Stopped early: " .. stopped .. "."
-  end
-  if touched then
-    summary = summary .. " Undo: /rtw bars undo."
-  end
-  local speak = stopped and Say or Report
-  speak(summary)
-  if #problems > 0 then
-    local shown = {}
-    for index = 1, math.min(#problems, PROBLEMS_SHOWN) do
-      shown[index] = problems[index]
+  local function runBatch()
+    if job.cancelled or activeLoad ~= job then return end
+    local cursorOps, yielded = 0, false
+    local ok, err = pcall(function()
+      while nextIndex <= #steps do
+        if T.Locked() then stopped = "combat started" break end
+        if Bars.ActiveSpec() ~= spec then stopped = "your spec changed" break end
+        if CursorKind() ~= nil then stopped = "something was left on your cursor" break end
+        if T.TemporaryBar() then stopped = "a special bar appeared" break end
+        if cursorOps >= APPLY_BATCH and C_Timer and type(C_Timer.After) == "function" then
+          yielded = true
+          break
+        end
+        local step = steps[nextIndex]
+        nextIndex = nextIndex + 1
+        if step.want == nil then
+          touched = true
+          cursorOps = cursorOps + 1
+          local clearedOK, nowSlot = Clear(step.slot)
+          afterSlots[step.slot] = nowSlot
+          if clearedOK then
+            cleared = cleared + 1
+          else
+            problems[#problems + 1] = ("slot %d: couldn't clear it"):format(step.slot)
+          end
+        else
+          if not T.IsTotemSlot(step.slot) then
+            cursorOps = cursorOps + 1
+          end
+          local done, reason, changed, nowSlot = Put(step.slot, step.want, layoutMax)
+          touched = touched or changed
+          if changed then
+            afterSlots[step.slot] = nowSlot
+          end
+          if done then
+            placed = placed + 1
+          else
+            problems[#problems + 1] = ("%s (slot %d): %s"):format(Label(step.want), step.slot, reason)
+          end
+        end
+      end
+    end)
+    if not ok then
+      if activeLoad == job then activeLoad = nil end
+      job.finished = true
+      applying = false
+      T.EndOurs()
+      error(err, 0)
     end
-    speak("Not loaded: " .. table.concat(shown, "; ") ..
-      (#problems > PROBLEMS_SHOWN and ("; and " .. (#problems - PROBLEMS_SHOWN) .. " more") or "") .. ".")
+    if yielded and stopped == nil and nextIndex <= #steps then
+      C_Timer.After(0, runBatch)
+      return true, touched, nil, nil, true
+    end
+    return finish()
   end
-  return stopped == nil, touched
+
+  return runBatch()
 end
 
 -- After Apply on `spec`: done, it is loaded as the bars are now; stopped partway, the bars are a mix of two
 -- layouts and no profile is marked loaded (so an update can't write the mix into either).
-local function AfterApply(character, spec, done, touched, key)
+local function AfterApply(character, spec, done, touched, key, pendingSlots, afterSlots)
   if done then
-    MarkLoaded(character, spec, key)
+    MarkLoaded(character, spec, key, afterSlots)
+    SetPending(character, spec, key, pendingSlots)
   elseif touched then
     character.active[spec] = nil
     SetBase(character, spec, nil)
+    SetPending(character, spec, nil, nil)
   end
 end
 
@@ -884,13 +1089,13 @@ function Bars.SaveNew(rawName, forSpec)
   end
   local layout = Snapshot(spec)
   character.profiles[Key(name)] = { name = name, layout = layout }
-  MarkLoaded(character, spec, Key(name))
+  MarkLoaded(character, spec, Key(name), layout.slots)
   Report(('Saved your %s bars as "%s": %s.'):format(SpecName(spec), name, Describe(layout)))
   Changed()
   return true
 end
 
-function Bars.Load(rawName, forSpec)
+function Bars.Load(rawName, forSpec, onComplete)
   local character = Character(false)
   local profile = Find(character, rawName)
   if not profile then
@@ -906,42 +1111,18 @@ function Bars.Load(rawName, forSpec)
     return false
   end
   local from = layout.spec ~= spec and (" (saved in %s)"):format(SpecName(layout.spec)) or ""
-  local done, touched = Apply(character, layout, spec, ('Loaded "%s"%s onto %s'):format(profile.name, from, SpecName(spec)))
-  AfterApply(character, spec, done, touched, Key(profile.name))
-  Changed()
-  return done
+  local done, _, _, _, async = Apply(character, layout, spec,
+    ('Loaded "%s"%s onto %s'):format(profile.name, from, SpecName(spec)), true,
+    function(ok, touched, pendingSlots, afterSlots)
+      AfterApply(character, spec, ok, touched, Key(profile.name), pendingSlots, afterSlots)
+      Changed()
+      if onComplete then onComplete(ok) end
+    end)
+  return done or async == true
 end
 
 local function SameRecord(base, key)
   return type(base) == "table" and base.key == key and type(base.slots) == "table"
-end
-
--- The same button either way round (with rank upgrades on, a higher rank of it counts).
-local function Same(a, b, aMax, bMax)
-  return Matches(a, b, aMax) or Matches(b, a, bMax)
-end
-
--- After a crash right after a load (SavedVariables are written only at /reload or logout) the record still
--- names the profile loaded before, and the bars are the other one's. Telling: in the slots where the two
--- profiles differ and both buttons could be on these bars, more of the other profile's buttons are on the bars
--- than of the loaded one's. Empty slots count for neither: a load leaves the slot as it was where it couldn't
--- place a button (a Hearthstone in the bank), and taking buttons off is ordinary editing. Profiles that differ
--- only in buttons this spec can't place (TestHeal and TestHeal (earlier) on Spec 1) are told apart nowhere
--- here, so they never are; and an ordinary change leaves most of the loaded profile's own buttons in place.
-local function LooksLike(layout, other, bars)
-  local mine, theirs = 0, 0
-  local lMax, oMax = LayoutMaxRanks(layout.slots), LayoutMaxRanks(other.slots)
-  for slot = 1, T.SLOT_LIMIT do
-    local a, b, have = layout.slots[slot], other.slots[slot], bars[slot]
-    if have ~= nil and not Unreadable(have) and not Same(a, b, lMax, oMax) and Restorable(a) and Restorable(b) then
-      if Matches(a, have, lMax) then
-        mine = mine + 1
-      elseif Matches(b, have, oMax) then
-        theirs = theirs + 1
-      end
-    end
-  end
-  return theirs > mine
 end
 
 -- What the changes on `spec` are counted from: its record for this profile, or else (no record: written by a
@@ -974,17 +1155,9 @@ local function SlotDiffers(want, was, now, layoutMax, recordMax)
   return not (Unreadable(now) or Unreadable(was) or Matches(want, now, layoutMax) or Matches(was, now, recordMax))
 end
 
--- The profile loaded on `spec` and the slots you changed since its record (a slot that differs from the record
--- and from the profile; one either side couldn't read isn't), in three kinds, each with how many:
---   changed  { [slot] = what is there now, or false for empty }: an update writes these.
---   replace  { [slot] = { want, now } }: you put a button where the profile has one that wasn't on these bars
---            (this spec couldn't place it, or it was changed from the other spec). You can't see what it would
---            replace, so an update asks first, naming both.
---   held     { [slot] = the profile's button }: you emptied such a slot (dragged off what a load left there).
---            Never written: you can't take off a button you never saw.
--- nil when nothing is loaded or the bars can't be read now.
--- Only reads, unless `commit` (an update, or your own edit): hovering the swap button or opening the menu used
--- to rewrite the record, which changed what a later update wrote.
+-- The profile loaded on `spec` and the slots you changed since its record (`changed[slot] = now or false`),
+-- plus `count` and the current `bars` snapshot. nil when nothing is loaded or the bars can't be read now.
+-- Only reads, unless `commit` (an update, or your own edit).
 local function Changes(character, spec, commit)
   -- (only the active spec's bars can be read: asked about the other spec, there is no answer)
   if not character or not spec or spec ~= Bars.ActiveSpec() or ReadBlocker() then
@@ -1000,7 +1173,7 @@ local function Changes(character, spec, commit)
   local layoutMax = LayoutMaxRanks(layout.slots)
   local recordMax = LayoutMaxRanks(record.slots)
   local bars = {}
-  local changed, count, replace, replaceCount, held, heldCount = {}, 0, {}, 0, {}, 0
+  local changed, count = {}, 0
   for slot = 1, T.SLOT_LIMIT do
     local now, want = Bars.ReadSlot(slot), layout.slots[slot]
     bars[slot] = now
@@ -1016,19 +1189,8 @@ local function Changes(character, spec, commit)
       differs = Restorable(now) and (was == nil or CanLoad(was))
     end
     if differs then
-      local missingSameSpecMacro = layout.spec == spec and want ~= nil and want.kind == "macro" and resolveMacro(want) == nil
-      if want ~= nil and want.kind ~= "unknown" and not Matches(want, was, layoutMax) and not missingSameSpecMacro then
-        if now ~= nil then
-          replace[slot] = { want = want, now = now }
-          replaceCount = replaceCount + 1
-        else
-          held[slot] = want
-          heldCount = heldCount + 1
-        end
-      else
-        changed[slot] = now or false
-        count = count + 1
-      end
+      changed[slot] = now or false
+      count = count + 1
     end
   end
   if record.guess and commit then
@@ -1036,7 +1198,7 @@ local function Changes(character, spec, commit)
     -- other slot is taken as it is (so a mount or a used-up item you move later counts too).
     local slots = {}
     for slot = 1, T.SLOT_LIMIT do
-      if changed[slot] ~= nil or replace[slot] or held[slot] then
+      if changed[slot] ~= nil then
         slots[slot] = record.slots[slot]
       else
         slots[slot] = bars[slot]
@@ -1044,28 +1206,11 @@ local function Changes(character, spec, commit)
     end
     SetBase(character, spec, { key = key, slots = slots })
   end
-  return profile, changed, count, replace, replaceCount, held, heldCount
+  return profile, changed, count, bars
 end
 
--- "Name (slot 6)" lists, slot order, at most PROBLEMS_SHOWN.
-local function SlotList(entries, text)
-  local list = {}
-  for slot, entry in pairs(entries) do
-    list[#list + 1] = { slot = slot, text = text(slot, entry) }
-  end
-  table.sort(list, function(a, b) return a.slot < b.slot end)
-  local shown = {}
-  for index = 1, math.min(#list, PROBLEMS_SHOWN) do
-    shown[index] = list[index].text
-  end
-  return table.concat(shown, ", ") .. (#list > PROBLEMS_SHOWN and (" and " .. (#list - PROBLEMS_SHOWN) .. " more") or "")
-end
-
--- Puts the slots you changed into the profile loaded on this spec (see "Updating" at the top). `forName` is
--- the profile a menu entry, fan tile or command named: refused if another one is loaded now. `anyway`: the user
--- said yes to the question (your changes replace buttons you can't see here, or the bars look like another
--- profile).
-function Bars.UpdateActive(forSpec, forName, anyway, automatic, quiet)
+-- Puts the slots you changed into the profile loaded on this spec. `forName` is an optional expected profile name.
+function Bars.UpdateActive(forSpec, forName)
   local spec = SpecFor(forSpec, "nothing updated")
   if not spec then
     return false, "your spec changed"
@@ -1095,71 +1240,12 @@ function Bars.UpdateActive(forSpec, forName, anyway, automatic, quiet)
     Say("Not updated: " .. why .. ".")
     return false, why
   end
-  local _, changed, count, replace, replaceCount, held, heldCount = Changes(character, spec, true)
-  local note
-  if heldCount and heldCount > 0 then
-    note = ('Kept as saved in "%s": %s. %s on your %s bars, so emptying %s here doesn\'t take %s off; update it where %s.'):format(
-      profile.name, SlotList(held, function(slot, want) return ("%s (slot %d)"):format(Label(want), slot) end),
-      heldCount == 1 and "It isn't" or "They aren't", SpecName(spec), heldCount == 1 and "its slot" or "their slots",
-      heldCount == 1 and "it" or "them", heldCount == 1 and "it is" or "they are")
-  end
-  local total = (count or 0) + (replaceCount or 0)
+  local _, changed, count = Changes(character, spec, true)
+  local total = count or 0
   if total == 0 then
-    text = note and ('your only changes empty slots where "%s" has buttons that aren\'t on these bars'):format(profile.name)
-      or ('you haven\'t changed your bars since "%s" was loaded'):format(profile.name)
+    text = ('you haven\'t changed your bars since "%s" was loaded'):format(profile.name)
     Say("Nothing to update: " .. text .. ".")
-    if note then
-      Say(note)
-    end
     return false, text
-  end
-  if not anyway then
-    local warnings = {}
-    local bars, others = Snapshot(spec).slots, {}
-    for otherKey, other in pairs(character.profiles) do
-      if otherKey ~= key and type(other.layout) == "table" and type(other.layout.slots) == "table" then
-        others[#others + 1] = otherKey
-      end
-    end
-    table.sort(others)
-    for _, otherKey in ipairs(others) do
-      local other = character.profiles[otherKey]
-      if LooksLike(layout, other.layout, bars) then
-        warnings[#warnings + 1] = ('Your %s bars look like "%s", not "%s" (did the game close right after you loaded "%s"?).'):format(
-          SpecName(spec), other.name, profile.name, other.name)
-        break
-      end
-    end
-    if replaceCount > 0 then
-      warnings[#warnings + 1] = ('This replaces %s "%s" has that %s on your %s bars: %s.'):format(
-        replaceCount == 1 and "a button" or "buttons", profile.name, replaceCount == 1 and "isn't" or "aren't",
-        SpecName(spec), SlotList(replace, function(slot, entry)
-          return ("%s (slot %d) with %s"):format(Label(entry.want), slot, Label(entry.now))
-        end))
-    end
-    if #warnings > 0 then
-      if automatic then
-        -- (never silently: before 1.30 auto-update just stopped here; quiet syncs on login/reload avoid chat spam)
-        if not quiet then
-          local warnKey = spec .. ":" .. key
-          local joined = table.concat(warnings, " ")
-          if lastAutoWarning[warnKey] ~= joined then
-            lastAutoWarning[warnKey] = joined
-            Report(('Auto-update left "%s" as it was: %s Use Update in the bar profile menu to review it.'):format(
-              profile.name, joined))
-          end
-        end
-        return false, "manual review required"
-      end
-      local question = ('%s Update "%s" with your %d change%s anyway?'):format(table.concat(warnings, " "),
-        profile.name, total, total == 1 and "" or "s")
-      if Helper.BarUI then
-        Helper.BarUI.AskUpdate(spec, profile.name, question)
-      else
-        Say("Not updated: " .. question)
-      end
-      return false, "asked first"
-    end
   end
   -- Another spec with this profile loaded and no record of its own counts from the profile: before it changes,
   -- give that spec a copy of it, or this update would look like changes there (and reverse it).
@@ -1172,18 +1258,31 @@ function Bars.UpdateActive(forSpec, forName, anyway, automatic, quiet)
   for slot, now in pairs(changed) do
     slots[slot] = now or nil
   end
-  for slot, entry in pairs(replace) do
-    slots[slot] = entry.now
+  local oldState = character.specs[spec]
+  local oldPending = type(oldState) == "table" and type(oldState.pending) == "table"
+    and oldState.pending.key == key and oldState.pending.slots or nil
+  local remainingPending
+  if type(oldPending) == "table" then
+    local updatedMax = LayoutMaxRanks(slots)
+    for slot, on in pairs(oldPending) do
+      if on and changed[slot] == nil then
+        local entry = slots[slot]
+        if entry and entry.kind == "spell" and not LoadSpellID(entry, updatedMax) then
+          remainingPending = remainingPending or {}
+          remainingPending[slot] = true
+        end
+      end
+    end
   end
   -- (no copy of the old layout: 1.19.0's kept one, and Migrate turns any it finds into an "(earlier)" profile.
   -- The profile stays the spec's it was saved in: updated from the other spec, it still holds its own talents.)
   profile.layout = NewLayout(T.Number(layout.spec) and layout.spec or spec, slots)
   MarkLoaded(character, spec, key)
+  if remainingPending then
+    SetPending(character, spec, key, remainingPending)
+  end
   Report(('Updated "%s" with your changes to %d slot%s. It now has %s.'):format(profile.name, total,
     total == 1 and "" or "s", Describe(profile.layout)))
-  if note then
-    Report(note)
-  end
   Changed()
   return true
 end
@@ -1224,7 +1323,7 @@ local function scheduleAutoUpdate()
     local job = pendingUpdate
     if not job then return end
     if not Helper.db.barProfiles.enabled or not AutoUpdateOn(job.state) or Bars.ActiveSpec() ~= job.spec
-        or job.character.active[job.spec] ~= job.key then
+        or RespecArmedFor(job.spec) or job.character.active[job.spec] ~= job.key then
       pendingUpdate = nil
       return
     end
@@ -1246,31 +1345,33 @@ local function scheduleAutoUpdate()
     if not SameRecord(base, job.key) then return end
     for slot in pairs(job.slots) do
       if SlotDiffers(layout.slots[slot], base.slots[slot], Bars.ReadSlot(slot)) then
-        if Bars.ActiveChanged(job.spec) then Bars.UpdateActive(job.spec, job.name, false, true) end
+        if Bars.ActiveChanged(job.spec) then Bars.UpdateActive(job.spec, job.name) end
         return
       end
     end
   end)
 end
 
-SyncAutoUpdate = function(quiet)
+SyncAutoUpdate = function()
   if not settings or not settings.enabled or applying or T.Ours() then return end
   local spec = Bars.ActiveSpec()
+  if RespecArmedFor(spec) then return end
   local character = spec and Character(false)
   local key = character and character.active[spec]
   if not key then return end
   local state = character.specs[spec]
   if not AutoUpdateOn(state) then return end
   if CursorKind() ~= nil or ReadBlocker() then return end
-  local profile, _, count, _, replaceCount = Changes(character, spec, false)
-  if profile and (count + replaceCount) > 0 then
-    Bars.UpdateActive(spec, profile.name, false, true, quiet)
+  local profile, _, count = Changes(character, spec, false)
+  if profile and count > 0 then
+    Bars.UpdateActive(spec, profile.name)
   end
 end
 
 function Bars.NoteAutoPlace(slot)
   if not settings or not settings.enabled or not T or not T.Number(slot) or slot < 1 or slot > T.SLOT_LIMIT then return end
   local spec = Bars.ActiveSpec()
+  if RespecArmedFor(spec) then return end
   local character = spec and Character(false)
   local key = character and character.active[spec]
   local profile = key and character.profiles[key]
@@ -1289,6 +1390,7 @@ local function SlotChanged(slot)
     return
   end
   local spec = Bars.ActiveSpec()
+  if RespecArmedFor(spec) then return end
   local character = spec and T.Number(slot) and slot >= 1 and slot <= T.SLOT_LIMIT and Character(false)
   -- (an undo of the last load leaves the slots you changed since as you made them)
   local undo = character and UndoFor(spec)
@@ -1358,40 +1460,89 @@ function Bars.Undo(forSpec)
     end
   end
   local returnTo, returnBase = saved.active, saved.base
-  local done, touched = Apply(character, undo, spec, ("Undid the last load on %s"):format(SpecName(spec)))
-  if keptCount > 0 then
-    Report(("Kept %d slot%s you changed since that load."):format(keptCount, keptCount == 1 and "" or "s"))
-  end
-  if done then
-    -- The profile loaded before, with its record from then: changes made to it before that load still count.
-    -- A slot the undo couldn't set back is as the undo left it: not a change of yours, and (differing from the
-    -- record) the profile's own button there is never written over.
-    character.active[spec] = returnTo
-    local profile = returnTo and character.profiles[returnTo]
-    local base
-    if profile and type(profile.layout) == "table" and type(profile.layout.slots) == "table" then
-      -- (no record kept for it, from a build before 1.21.1: the bars as they were before that load, exactly what
-      -- the undo puts back. Guessing from the profile instead counted an update made on the other spec since as
-      -- changes here, and offered to reverse it.)
-      local from = SameRecord(returnBase, returnTo) and returnBase or { slots = undo.slots }
-      base = { key = returnTo, slots = {}, guess = from.guess }
-      for slot, entry in pairs(from.slots) do
-        base.slots[slot] = entry
+  local started, _, _, _, async = Apply(character, undo, spec, ("Undid the last load on %s"):format(SpecName(spec)), nil,
+    function(done, touched, _, afterSlots)
+      if keptCount > 0 then
+        Report(("Kept %d slot%s you changed since that load."):format(keptCount, keptCount == 1 and "" or "s"))
       end
-      local now = Snapshot(spec).slots
-      local undoMax = LayoutMaxRanks(undo.slots)
-      for slot = 1, T.SLOT_LIMIT do
-        if not Matches(undo.slots[slot], now[slot], undoMax) then
-          base.slots[slot] = now[slot]
+      if done then
+        -- The profile loaded before, with its record from then: changes made to it before that load still count.
+        -- A slot the undo couldn't set back is as the undo left it: not a change of yours, and (differing from the
+        -- record) the profile's own button there is never written over.
+        character.active[spec] = returnTo
+        local profile = returnTo and character.profiles[returnTo]
+        local base
+        if profile and type(profile.layout) == "table" and type(profile.layout.slots) == "table" then
+          -- (no record kept for it, from a build before 1.21.1: the bars as they were before that load, exactly what
+          -- the undo puts back. Guessing from the profile instead counted an update made on the other spec since as
+          -- changes here, and offered to reverse it.)
+          local from = SameRecord(returnBase, returnTo) and returnBase or { slots = undo.slots }
+          base = { key = returnTo, slots = {}, guess = from.guess }
+          for slot, entry in pairs(from.slots) do
+            base.slots[slot] = entry
+          end
+          local now = afterSlots or Snapshot(spec).slots
+          local undoMax = LayoutMaxRanks(undo.slots)
+          for slot = 1, T.SLOT_LIMIT do
+            if not Matches(undo.slots[slot], now[slot], undoMax) then
+              base.slots[slot] = now[slot]
+            end
+          end
         end
+        SetBase(character, spec, base)
+      else
+        AfterApply(character, spec, done, touched, nil, nil, afterSlots)
       end
-    end
-    SetBase(character, spec, base)
-  else
-    AfterApply(character, spec, done, touched)
+      Changed()
+    end)
+  return started or async == true
+end
+
+local function PurgeProfileRefs(character, key)
+  for spec, active in pairs(character.active) do
+    if active == key then character.active[spec] = nil end
   end
+  for _, state in pairs(character.specs) do
+    if type(state.base) == "table" and state.base.key == key then state.base = nil end
+    if type(state.pending) == "table" and state.pending.key == key then state.pending = nil end
+  end
+  EachUndo(function(undo)
+    if undo.active == key then undo.active = nil end
+    if type(undo.base) == "table" and undo.base.key == key then undo.base = nil end
+  end)
+end
+
+function Bars.Copy(sourceName, newName)
+  local character = Character(false)
+  local source = Find(character, sourceName)
+  if not source then
+    return Missing(sourceName)
+  end
+  local layout = source.layout
+  if type(layout) ~= "table" or type(layout.slots) ~= "table" then
+    Say(('"%s" is damaged; nothing copied.'):format(source.name))
+    return false, "that profile is damaged"
+  end
+  local name, bad = CleanName(newName)
+  if not name then
+    Say("Not copied: " .. bad .. ".")
+    return false, bad
+  end
+  local newKey = Key(name)
+  if character.profiles[newKey] then
+    local text = ('a profile named "%s" already exists'):format(character.profiles[newKey].name)
+    Say("Not copied: " .. text .. ".")
+    return false, text
+  end
+  local spec = T.Number(layout.spec) and layout.spec or Bars.ActiveSpec() or 1
+  local copied = NewLayout(spec, CopySlots(layout.slots))
+  if layout.class then
+    copied.class = layout.class
+  end
+  character.profiles[newKey] = { name = name, layout = copied }
+  Report(('Copied "%s" to "%s".'):format(source.name, name))
   Changed()
-  return done
+  return true
 end
 
 function Bars.Rename(oldName, newName)
@@ -1420,13 +1571,20 @@ function Bars.Rename(oldName, newName)
   end
   for _, state in pairs(character.specs) do
     if type(state.base) == "table" and state.base.key == oldKey then state.base.key = newKey end
+    if type(state.pending) == "table" and state.pending.key == oldKey then state.pending.key = newKey end
   end
   EachUndo(function(undo)
     if undo.active == oldKey then undo.active = newKey end
     if type(undo.base) == "table" and undo.base.key == oldKey then undo.base.key = newKey end
   end)
+  local clearedRespec = false
+  if respecSession and respecSession.newKey == oldKey then
+    respecSession = nil
+    clearedRespec = true
+  end
   Report(('Renamed "%s" to "%s".'):format(oldDisplay, name))
   Changed()
+  if clearedRespec and Bars.onRespecUpdate then Bars.onRespecUpdate() end
   return true
 end
 
@@ -1438,19 +1596,561 @@ function Bars.Delete(rawName)
   end
   local key = Key(profile.name)
   character.profiles[key] = nil
-  for spec, active in pairs(character.active) do
-    if active == key then character.active[spec] = nil end
+  PurgeProfileRefs(character, key)
+  local clearedRespec = false
+  if respecSession and respecSession.newKey == key then
+    respecSession = nil
+    clearedRespec = true
   end
-  for _, state in pairs(character.specs) do
-    if type(state.base) == "table" and state.base.key == key then state.base = nil end
-  end
-  EachUndo(function(undo)
-    if undo.active == key then undo.active = nil end
-    if type(undo.base) == "table" and undo.base.key == key then undo.base = nil end
-  end)
   Report(('Deleted the profile "%s". Your bars are as they were.'):format(profile.name))
   Changed()
+  if clearedRespec and Bars.onRespecUpdate then Bars.onRespecUpdate() end
   return true
+end
+
+-- Deferred placement for unlearned spells after a load ------------------------------------------------------
+
+local function PendingSlotsList(character, spec)
+  if not character or not spec then return nil end
+  local key = character.active[spec]
+  local profile = key and character.profiles[key]
+  local layout = profile and profile.layout
+  local state = character.specs[spec]
+  local pending = state and state.pending
+  if type(layout) ~= "table" or type(layout.slots) ~= "table"
+      or type(pending) ~= "table" or type(pending.slots) ~= "table" or pending.key ~= key then
+    return nil
+  end
+  local ordered = {}
+  for slot, on in pairs(pending.slots) do
+    if on and T.Number(slot) then
+      local entry = layout.slots[slot]
+      if type(entry) == "table" and entry.kind == "spell" then
+        ordered[#ordered + 1] = slot
+      end
+    end
+  end
+  table.sort(ordered)
+  return ordered, profile, layout, state, pending, key
+end
+
+local function UnlearnedKey(spec, key, slot)
+  return tostring(spec) .. ":" .. tostring(key) .. ":" .. tostring(slot)
+end
+
+local function TalentRescanActive(spec)
+  return spec ~= nil
+    and (talentRescanPending[spec] == true or (talentRescanUntil ~= nil and GetTime() <= talentRescanUntil))
+end
+
+local function NoteJustLearned(spellID)
+  if not (T and T.Number(spellID) and spellID > 0) then return end
+  local untilAt = GetTime() + LEARNED_WINDOW
+  justLearned[spellID] = untilAt
+  local info = T.Spell and T.Spell(spellID)
+  if info and T.Text(info.name) then
+    justLearned[info.name] = untilAt
+  end
+end
+
+local function WasRecentlyLearned(want, learnedID)
+  local now = GetTime()
+  for _, key in ipairs({ learnedID, want and want.id, want and want.name }) do
+    local ts = key ~= nil and justLearned[key]
+    if ts then
+      if now <= ts then return true end
+      justLearned[key] = nil
+    end
+  end
+  return false
+end
+
+NoteUnlearnedSavedSpells = function(spec)
+  if not settings or not settings.enabled or not spec or spec ~= Bars.ActiveSpec() then return end
+  local character = Character(false)
+  local key = character and character.active[spec]
+  local profile = key and character.profiles[key]
+  local layout = profile and profile.layout
+  if type(layout) ~= "table" or type(layout.slots) ~= "table" then return end
+  local layoutMax = LayoutMaxRanks(layout.slots)
+  for slot = 1, T.SLOT_LIMIT do
+    local want = layout.slots[slot]
+    if want and want.kind == "spell" and LoadSpellID(want, layoutMax) == nil then
+      seenUnlearned[UnlearnedKey(spec, key, slot)] = true
+    end
+  end
+end
+
+local function HasPendingWork(spec)
+  if not settings or not settings.enabled then return false end
+  spec = spec or Bars.ActiveSpec()
+  local character = spec and Character(false)
+  local ordered = PendingSlotsList(character, spec)
+  if ordered ~= nil and #ordered > 0 then return true end
+  if TalentRescanActive(spec) and character then
+    local key = character.active[spec]
+    local profile = key and character.profiles[key]
+    return type(profile) == "table" and type(profile.layout) == "table" and type(profile.layout.slots) == "table"
+  end
+  return false
+end
+
+SyncPendingSlots = function(forSpec)
+  if pendingTimer and (forSpec == nil or forSpec == Bars.ActiveSpec()) then
+    pendingTimer:Cancel()
+    pendingTimer = nil
+  end
+  if not settings or not settings.enabled or applying
+      or T.Locked() or CursorKind() ~= nil or ReadBlocker() then
+    return 0
+  end
+  local spec = forSpec or Bars.ActiveSpec()
+  if not spec or spec ~= Bars.ActiveSpec() then return 0 end
+  local character = Character(false)
+  local state = character and character.specs[spec]
+  local key = character and character.active[spec]
+  local pending = state and state.pending
+  local doRescan = TalentRescanActive(spec) and not RespecArmedFor(spec)
+  if type(pending) ~= "table" or type(pending.slots) ~= "table" then
+    pending = nil
+  elseif key ~= pending.key then
+    state.pending = nil
+    pending = nil
+  end
+  if not pending and not doRescan then return 0 end
+  local profile = key and character.profiles[key]
+  local layout = profile and profile.layout
+  if type(layout) ~= "table" or type(layout.slots) ~= "table" then
+    if state then state.pending = nil end
+    if doRescan then talentRescanPending[spec] = nil end
+    return 0
+  end
+
+  local slotsToCheck, pendingSet = {}, {}
+  if pending then
+    for slot, on in pairs(pending.slots) do
+      if on and T.Number(slot) then
+        slotsToCheck[#slotsToCheck + 1] = slot
+        pendingSet[slot] = true
+      else
+        pending.slots[slot] = nil
+      end
+    end
+    table.sort(slotsToCheck)
+  end
+  if #slotsToCheck == 0 and not doRescan then
+    if state then state.pending = nil end
+    return 0
+  end
+
+  local layoutMax = LayoutMaxRanks(layout.slots)
+  local hasBase = SameRecord(state and state.base, key)
+  local recordMax = hasBase and LayoutMaxRanks(state.base.slots) or nil
+  local placed, interrupted = {}, false
+
+  applying = true
+  T.BeginOurs()
+  local ok, err = pcall(function()
+    for _, slot in ipairs(slotsToCheck) do
+      if T.Locked() or Bars.ActiveSpec() ~= spec or CursorKind() ~= nil then
+        interrupted = true
+        break
+      end
+      local want = layout.slots[slot]
+      if not want or want.kind ~= "spell" then
+        pending.slots[slot] = nil
+      else
+        local learnedID = LoadSpellID(want, layoutMax)
+        if learnedID ~= nil then
+          local uKey = UnlearnedKey(spec, key, slot)
+          local now = Bars.ReadSlot(slot)
+          if Matches(want, now, layoutMax) and now.id == learnedID then
+            if hasBase then state.base.slots[slot] = now end
+            pending.slots[slot] = nil
+            seenUnlearned[uKey] = nil
+          else
+            local was = hasBase and state.base.slots[slot] or nil
+            local untouched = now == nil or Matches(was, now, recordMax)
+              or (now.kind == "spell" and not CanLoad(now))
+            if untouched and Replaceable(now) then
+              local done, _, _, nowSlot = Put(slot, want, layoutMax)
+              if done then
+                if hasBase then state.base.slots[slot] = nowSlot or Bars.ReadSlot(slot) end
+                pending.slots[slot] = nil
+                seenUnlearned[uKey] = nil
+                placed[#placed + 1] = ("%s (slot %d)"):format(Label(want), slot)
+              end
+            elseif not untouched then
+              pending.slots[slot] = nil
+            end
+          end
+        end
+      end
+    end
+
+    if doRescan and not interrupted then
+      for slot = 1, T.SLOT_LIMIT do
+        if T.Locked() or Bars.ActiveSpec() ~= spec or CursorKind() ~= nil then
+          interrupted = true
+          break
+        end
+        if not pendingSet[slot] then
+          local want = layout.slots[slot]
+          if want and want.kind == "spell" then
+            local learnedID = LoadSpellID(want, layoutMax)
+            local uKey = UnlearnedKey(spec, key, slot)
+            if learnedID == nil then
+              seenUnlearned[uKey] = true
+            else
+              local now = Bars.ReadSlot(slot)
+              if Matches(want, now, layoutMax) and now.id == learnedID then
+                seenUnlearned[uKey] = nil
+              else
+                local emptyOrDead = (now == nil) or (now.kind == "spell" and not CanLoad(now))
+                if emptyOrDead and Replaceable(now) then
+                  local was = hasBase and state.base.slots[slot] or nil
+                  local qualifies = (now ~= nil) or (not Matches(want, was, layoutMax))
+                    or WasRecentlyLearned(want, learnedID) or (seenUnlearned[uKey] == true)
+                  if qualifies then
+                    local done, _, _, nowSlot = Put(slot, want, layoutMax)
+                    if done then
+                      if hasBase then state.base.slots[slot] = nowSlot or Bars.ReadSlot(slot) end
+                      seenUnlearned[uKey] = nil
+                      placed[#placed + 1] = ("%s (slot %d)"):format(Label(want), slot)
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end)
+  applying = false
+  T.EndOurs()
+  if not ok then
+    error(err, 0)
+  end
+
+  if pending and next(pending.slots) == nil and state then
+    state.pending = nil
+  end
+  if doRescan and not interrupted then
+    talentRescanPending[spec] = nil
+  end
+  if #placed > 0 then
+    Report(('Restored %s for "%s".'):format(table.concat(placed, ", "), profile.name))
+    Changed()
+  end
+  return #placed
+end
+
+local function SchedulePendingSync()
+  if not HasPendingWork() then return end
+  if pendingTimer then
+    pendingTimer:Cancel()
+    pendingTimer = nil
+  end
+  if C_Timer and type(C_Timer.NewTimer) == "function" then
+    pendingTimer = C_Timer.NewTimer(0.25, function()
+      pendingTimer = nil
+      SyncPendingSlots()
+    end)
+  elseif C_Timer and type(C_Timer.After) == "function" then
+    C_Timer.After(0.25, function()
+      SyncPendingSlots()
+    end)
+  else
+    SyncPendingSlots()
+  end
+end
+
+local function ArmTalentRescan(forSpec)
+  if not settings or not settings.enabled then return end
+  local spec = forSpec or Bars.ActiveSpec()
+  if not spec or RespecArmedFor(spec) or Unsettling() then return end
+  talentRescanUntil = GetTime() + RESCAN_WINDOW
+  talentRescanPending[spec] = true
+  SchedulePendingSync()
+end
+
+function Bars.PendingSpells(forSpec)
+  local spec = forSpec or Bars.ActiveSpec()
+  local character = spec and Character(false)
+  local ordered, _, layout = PendingSlotsList(character, spec)
+  if not ordered then return {} end
+  local list = {}
+  for _, slot in ipairs(ordered) do
+    local entry = layout.slots[slot]
+    list[#list + 1] = { slot = slot, label = Label(entry), entry = entry }
+  end
+  return list
+end
+
+function Bars.HasPendingSpell(spellID, spellName)
+  local spec = Bars.ActiveSpec()
+  local waiting = Bars.PendingSpells(spec)
+  for _, item in ipairs(waiting) do
+    local entry = item.entry
+    if entry and ((spellID ~= nil and entry.id == spellID) or (spellName ~= nil and entry.name == spellName)) then
+      return true
+    end
+  end
+  if settings and settings.enabled and spec and TalentRescanActive(spec) and not ReadBlocker() then
+    local character = Character(false)
+    local key = character and character.active[spec]
+    local profile = key and character.profiles[key]
+    local layout = profile and profile.layout
+    if type(layout) == "table" and type(layout.slots) == "table" then
+      for slot, entry in pairs(layout.slots) do
+        if T.Number(slot) and type(entry) == "table" and entry.kind == "spell"
+            and ((spellID ~= nil and entry.id == spellID) or (spellName ~= nil and entry.name == spellName)) then
+          local now = Bars.ReadSlot(slot)
+          if now == nil or (now.kind == "spell" and not CanLoad(now)) then
+            return true
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
+-- Respec & talent-reset protection -------------------------------------------------------------------------
+
+local function TalentPoints(spec)
+  local traits = C_Traits
+  local specInfo = C_SpecializationInfo
+  if type(traits) == "table" and type(traits.GetConfigInfo) == "function"
+      and type(traits.GetTreeCurrencyInfo) == "function" then
+    local configID
+    if type(specInfo) == "table" and type(specInfo.GetCombatConfigIDForSpecGroup) == "function" and spec then
+      local ok, id = pcall(specInfo.GetCombatConfigIDForSpecGroup, spec)
+      if ok and T.Number(id) then configID = id end
+    end
+    local classTalents = rawget(_G, "C_ClassTalents")
+    if not configID and type(classTalents) == "table" and type(classTalents.GetActiveConfigID) == "function" then
+      local ok, id = pcall(classTalents.GetActiveConfigID)
+      if ok and T.Number(id) then configID = id end
+    end
+    if configID then
+      local okC, cfg = pcall(traits.GetConfigInfo, configID)
+      if okC and type(cfg) == "table" and type(cfg.treeIDs) == "table" then
+        local spent, unspent, any = 0, 0, false
+        for _, treeID in ipairs(cfg.treeIDs) do
+          if T.Number(treeID) then
+            local okT, list = pcall(traits.GetTreeCurrencyInfo, configID, treeID, true)
+            if okT and type(list) == "table" then
+              for _, info in ipairs(list) do
+                if type(info) == "table" then
+                  if T.Number(info.spent) then spent = spent + info.spent; any = true end
+                  if T.Number(info.quantity) then unspent = unspent + info.quantity; any = true end
+                end
+              end
+            end
+          end
+        end
+        if any then return spent, unspent end
+      end
+    end
+  end
+
+  local spent, unspent, anySpent = 0, nil, false
+  local getNumTabs = rawget(_G, "GetNumTalentTabs")
+  local getTabInfo = rawget(_G, "GetTalentTabInfo")
+  if type(specInfo) == "table" and type(specInfo.GetSpecializationInfo) == "function" then
+    local tabCount = 3
+    if type(getNumTabs) == "function" then
+      local okN, n = pcall(getNumTabs)
+      if okN and T.Number(n) and n > 0 then tabCount = n end
+    end
+    for i = 1, tabCount do
+      local okS, _, _, _, _, _, _, pts = pcall(specInfo.GetSpecializationInfo, i, false, false, nil, nil, spec)
+      if okS and T.Number(pts) then
+        spent = spent + pts
+        anySpent = true
+      end
+    end
+  elseif type(getNumTabs) == "function" and type(getTabInfo) == "function" then
+    local okN, n = pcall(getNumTabs)
+    if okN and T.Number(n) and n > 0 then
+      for i = 1, n do
+        local okT, a, _, pts3, _, pts5 = pcall(getTabInfo, i, false, false, spec)
+        if okT then
+          local pts = type(a) == "number" and pts5 or pts3
+          if T.Number(pts) then
+            spent = spent + pts
+            anySpent = true
+          end
+        end
+      end
+    end
+  end
+
+  local getUnspent = rawget(_G, "UnitCharacterPoints")
+  if type(getUnspent) == "function" then
+    local okU, pts = pcall(getUnspent, "player")
+    if okU and T.Number(pts) then unspent = pts end
+  end
+  if anySpent then
+    return spent, unspent
+  end
+  return nil, unspent
+end
+
+local function CancelAutoWork()
+  if autoTimer then
+    autoTimer:Cancel()
+    autoTimer = nil
+  end
+  pendingUpdate = nil
+end
+
+local function ArmRespec()
+  local spec = Bars.ActiveSpec()
+  local character = spec and Character(false)
+  local key = character and character.active[spec]
+  local profile = key and character.profiles[key]
+  if not (settings and settings.enabled and profile) then return end
+  CancelAutoWork()
+  local spent = TalentPoints(spec)
+  respecArmed = {
+    spec = spec,
+    prevKey = key,
+    prevName = profile.name,
+    prevSpent = spent or lastSpent[spec],
+    untilAt = GetTime() + 5,
+  }
+end
+
+local function HandleRespec(spec, reason, prevNameOverride, prevKeyOverride)
+  respecArmed = nil
+  CancelAutoWork()
+  if not settings or not settings.enabled or not spec then return end
+  local character = Character(false)
+  local oldKey = prevKeyOverride or (character and character.active[spec])
+  local oldProfile = oldKey and character.profiles[oldKey]
+  if not oldProfile then return end
+  if respecSession and respecSession.spec == spec and oldKey == respecSession.newKey
+      and character.profiles[oldKey] then
+    if Bars.onRespec then Bars.onRespec(respecSession) end
+    return
+  end
+  local newName = FreeName(character, "Respec", "")
+  if not newName then return end
+  local newKey = Key(newName)
+  character.profiles[newKey] = { name = newName, layout = Snapshot(spec) }
+  MarkLoaded(character, spec, newKey)
+  respecSession = {
+    spec = spec,
+    oldKey = oldKey,
+    oldName = prevNameOverride or oldProfile.name,
+    newKey = newKey,
+    newName = newName,
+    reason = reason or "respec",
+  }
+  if reason == "reset" then
+    Say(('Server talent reset: "%s" saved safely. Now auto-updating new profile "%s" — load a saved profile or rename it when done.')
+      :format(respecSession.oldName, newName))
+  else
+    Say(('Talents reset: "%s" saved safely. Now auto-updating new profile "%s" — load a saved profile or rename it when done.')
+      :format(respecSession.oldName, newName))
+  end
+  Changed()
+  if Bars.onRespec then Bars.onRespec(respecSession) end
+end
+
+local function OnTalentChange()
+  local spec = Bars.ActiveSpec()
+  if not spec then return end
+  local spent = TalentPoints(spec)
+  local prevSpent = lastSpent[spec]
+  local wiped = false
+  if RespecArmedFor(spec) then
+    local confirmed = (spent == nil)
+      or (spent == 0 and (respecArmed.prevSpent == nil or respecArmed.prevSpent > 0))
+      or (respecArmed.prevSpent ~= nil and spent < respecArmed.prevSpent)
+    if confirmed then
+      wiped = true
+      HandleRespec(spec, "respec", respecArmed.prevName, respecArmed.prevKey)
+    end
+  elseif Settled() and not Unsettling() and spent == 0 and (lastSpent[spec] or 0) >= 5 then
+    wiped = true
+    HandleRespec(spec, "respec")
+  end
+  if spent ~= nil then lastSpent[spec] = spent end
+  if wiped then
+    talentRescanUntil = nil
+    talentRescanPending[spec] = nil
+    if NoteUnlearnedSavedSpells then NoteUnlearnedSavedSpells(spec) end
+  elseif Settled() and not Unsettling() and not RespecArmedFor(spec) then
+    if NoteUnlearnedSavedSpells then NoteUnlearnedSavedSpells(spec) end
+    if spent == nil or spent > 0 or (prevSpent ~= nil and spent > prevSpent) then
+      talentRescanUntil = GetTime() + RESCAN_WINDOW
+      talentRescanPending[spec] = true
+    end
+  end
+  SyncPendingSlots(spec)
+  if HasPendingWork(spec) then SchedulePendingSync() end
+  if respecSession and Bars.onRespecUpdate then Bars.onRespecUpdate() end
+end
+
+function Bars.RespecState()
+  if not respecSession then return nil end
+  local spent, unspent = TalentPoints(respecSession.spec)
+  return respecSession, spent, unspent
+end
+
+function Bars.ClearRespec()
+  respecSession = nil
+  if Bars.onRespecUpdate then Bars.onRespecUpdate() end
+end
+
+function Bars.FinishRespecLoad(targetKey, forSpec)
+  local scratchKey = respecSession and respecSession.newKey or nil
+  local scratchSpec = respecSession and respecSession.spec or nil
+  return Bars.Load(targetKey, forSpec, function(ok)
+    if not ok then return end
+    local loadedSpec = forSpec or Bars.ActiveSpec()
+    local cleaned = CleanName(targetKey) or targetKey
+    local targetLookup = type(cleaned) == "string" and Key(cleaned) or nil
+    local character = Character(false)
+    if character and scratchKey and scratchKey ~= targetLookup and scratchSpec == loadedSpec then
+      character.profiles[scratchKey] = nil
+      PurgeProfileRefs(character, scratchKey)
+    end
+    respecSession = nil
+    Changed()
+    local waiting = Bars.PendingSpells(loadedSpec)
+    if #waiting > 0 then
+      local shown = {}
+      for index = 1, math.min(#waiting, PROBLEMS_SHOWN) do
+        shown[index] = waiting[index].label
+      end
+      local profileName = Bars.ActiveName(loadedSpec) or tostring(targetKey)
+      Say(('Loaded "%s": waiting on %d unlearned spell%s (%s%s) — they will be placed automatically once you learn them.')
+        :format(profileName, #waiting, #waiting == 1 and "" or "s", table.concat(shown, ", "),
+          #waiting > PROBLEMS_SHOWN and (", and " .. (#waiting - PROBLEMS_SHOWN) .. " more") or ""))
+    end
+    if Bars.onRespecUpdate then Bars.onRespecUpdate() end
+  end)
+end
+
+function Bars.FinishRespecRename(newName)
+  if not respecSession then
+    return false, "there is no pending respec profile"
+  end
+  local targetSpec, scratchName = respecSession.spec, respecSession.newName
+  if Bars.ActiveChanged(targetSpec) and not ReadBlocker() and CursorKind() == nil then
+    Bars.UpdateActive(targetSpec, scratchName)
+  end
+  local ok, err = Bars.Rename(scratchName, newName)
+  if ok then
+    respecSession = nil
+    if Bars.onRespecUpdate then Bars.onRespecUpdate() end
+  end
+  return ok, err
 end
 
 -- Reading for the menu and the fan ------------------------------------------------------------------------
@@ -1488,15 +2188,14 @@ function Bars.AutoUpdate(value)
   if not char then return false end
   local state = SpecState(char, spec)
   state.autoUpdate = value == true
-  ClearAutoWarning(spec, char.active[spec])
   if state.autoUpdate then
     if Settled() and not ReadBlocker() and CursorKind() == nil then
-      SyncAutoUpdate(false)
+      SyncAutoUpdate()
     elseif C_Timer and type(C_Timer.After) == "function" then
       settleToken = settleToken + 1
       local token = settleToken
       C_Timer.After(SETTLE_SECONDS + 0.2, function()
-        if token == settleToken then SyncAutoUpdate(true) end
+        if token == settleToken then SyncAutoUpdate() end
       end)
     end
   end
@@ -1504,38 +2203,6 @@ function Bars.AutoUpdate(value)
   return state.autoUpdate == true
 end
 
--- Read-only reason why auto-update has paused with unsaved changes on `spec`, or nil.
-function Bars.AutoUpdateHoldReason(spec)
-  if not settings or not settings.enabled or not spec then return nil end
-  local character = Character(false)
-  local key = character and character.active[spec]
-  if not key then return nil end
-  local state = character.specs[spec]
-  if not AutoUpdateOn(state) then return nil end
-  local profile, _, count, _, replaceCount = Changes(character, spec, false)
-  if not profile or (count + replaceCount) == 0 then return nil end
-  if CursorKind() ~= nil then
-    return "Auto-update is waiting for your cursor to clear."
-  end
-  local layout = profile.layout
-  local bars, others = Snapshot(spec).slots, {}
-  for otherKey, other in pairs(character.profiles) do
-    if otherKey ~= key and type(other.layout) == "table" and type(other.layout.slots) == "table" then
-      others[#others + 1] = otherKey
-    end
-  end
-  table.sort(others)
-  for _, otherKey in ipairs(others) do
-    local other = character.profiles[otherKey]
-    if LooksLike(layout, other.layout, bars) then
-      return ('Auto-update paused: your %s bars look like "%s". Click Update to confirm.'):format(SpecName(spec), other.name)
-    end
-  end
-  if replaceCount > 0 then
-    return ('Auto-update paused: %d change%s would replace buttons saved from another spec. Click Update to review.'):format(
-      replaceCount, replaceCount == 1 and "" or "s")
-  end
-end
 function Bars.ActiveName(spec)
   local character = Character(false)
   local key = character and spec and character.active[spec]
@@ -1544,15 +2211,11 @@ function Bars.ActiveName(spec)
 end
 
 -- The name of the profile loaded on `spec` when you have changed the bars since it was loaded, saved or
--- updated there (whichever spec it was saved in), and how many slots; nil otherwise. The menu, the fan and the
--- swap button's tooltip offer an update only then.
--- Also how many changes are in slots it keeps as saved: offered as "why can't it be updated?" when those are
--- the only ones (never silently missing).
--- (`count` includes changes that replace a button you can't see here: the update asks about those first)
+-- updated there (whichever spec it was saved in), and how many slots; nil otherwise.
 function Bars.Updatable(spec)
-  local profile, _, count, _, replaceCount, _, heldCount = Changes(Character(false), spec)
-  if profile and count + replaceCount + heldCount > 0 then
-    return profile.name, count + replaceCount, heldCount
+  local profile, _, count = Changes(Character(false), spec)
+  if profile and count > 0 then
+    return profile.name, count, 0
   end
 end
 
@@ -1576,7 +2239,7 @@ function Bars.List()
   local own, other = Bars.Profiles(spec)
   Say(("Bar profiles (you are in %s):"):format(spec and SpecName(spec) or "an unknown spec"))
   if #own + #other == 0 then
-    print("  none yet. Save one with /rtw bars save Name, or the ReadyToWork menu.")
+    print("  none yet. Save one with /rtw bars save Name, or in Settings > Bar profiles.")
     return
   end
   for _, entry in ipairs(own) do
@@ -1621,6 +2284,15 @@ local function Command(rest, typed)
     else
       Say("No profile is loaded on this spec yet: /rtw bars load Name.")
     end
+  elseif word == "copy" then
+    local old, new = argument:match("^(.-)%s*=%s*(.-)$")
+    if old and new and new ~= "" then
+      Bars.Copy(old, new)
+    elseif argument ~= "" and UI and UI.AskCopy then
+      UI.AskCopy(argument)
+    else
+      Say("/rtw bars copy Source name = New name")
+    end
   elseif word == "rename" then
     local old, new = argument:match("^(.-)%s*=%s*(.-)$")
     if old and new and new ~= "" then
@@ -1651,7 +2323,7 @@ local function Command(rest, typed)
     Say(settings.reportChat and "Bar profile chat reports are on." or "Bar profile chat reports are off.")
   else
     Bars.List()
-    print("  /rtw bars save Name | load Name | update | rename Old = New | delete Name | undo")
+    print("  /rtw bars save Name | load Name | update | copy Old = New | rename Old = New | delete Name | undo")
     print("  /rtw bars button on|off|reset | chat on|off | on|off")
   end
 end
@@ -1664,12 +2336,79 @@ Helper.Feature(function()
   end
   Migrate()
   Unsettle()
+  local initSpec = Bars.ActiveSpec()
+  if initSpec then
+    local sp = TalentPoints(initSpec)
+    if sp ~= nil then lastSpent[initSpec] = sp end
+  end
   Helper.On("PLAYER_LEAVING_WORLD", Unsettle)
-  Helper.On("PLAYER_ENTERING_WORLD", Unsettle)
-  Helper.On("ACTIVE_TALENT_GROUP_CHANGED", function()
+  Helper.On("PLAYER_ENTERING_WORLD", function()
     Unsettle()
-    Changed()
+    local s = Bars.ActiveSpec()
+    if s then
+      local sp = TalentPoints(s)
+      if sp ~= nil then lastSpent[s] = sp end
+    end
   end)
+  Helper.On("ACTIVE_TALENT_GROUP_CHANGED", function()
+    if respecArmed and respecArmed.spec ~= Bars.ActiveSpec() then
+      respecArmed = nil
+    end
+    talentRescanUntil = nil
+    talentRescanPending = {}
+    justLearned = {}
+    Unsettle()
+    local s = Bars.ActiveSpec()
+    if s then
+      local sp = TalentPoints(s)
+      if sp ~= nil then lastSpent[s] = sp end
+    end
+    Changed()
+    if Bars.onRespecUpdate then Bars.onRespecUpdate() end
+  end)
+  if type(hooksecurefunc) == "function" then
+    if type(_G.ConfirmTalentWipe) == "function" then
+      hooksecurefunc("ConfirmTalentWipe", ArmRespec)
+    end
+    if type(rawget(_G, "LearnPreviewTalents")) == "function" then
+      hooksecurefunc("LearnPreviewTalents", function() ArmTalentRescan() end)
+    end
+    if type(C_Traits) == "table" and type(C_Traits.CommitConfig) == "function" then
+      hooksecurefunc(C_Traits, "CommitConfig", function() ArmTalentRescan() end)
+    end
+    local classTalents = rawget(_G, "C_ClassTalents")
+    if type(classTalents) == "table" and type(classTalents.CommitConfig) == "function" then
+      hooksecurefunc(classTalents, "CommitConfig", function() ArmTalentRescan() end)
+    end
+  end
+  Helper.On("CONFIRM_TALENT_WIPE", function()
+    local s = Bars.ActiveSpec()
+    if s then
+      local sp = TalentPoints(s)
+      if sp ~= nil then lastSpent[s] = sp end
+    end
+  end)
+  Helper.On("TALENTS_INVOLUNTARILY_RESET", function(isPetTalents)
+    if isPetTalents == true then return end
+    local s = Bars.ActiveSpec()
+    if s then HandleRespec(s, "reset") end
+  end)
+  Helper.On("PLAYER_TALENT_UPDATE", OnTalentChange)
+  Helper.On("TRAIT_CONFIG_UPDATED", OnTalentChange)
+  Helper.On("CHARACTER_POINTS_CHANGED", OnTalentChange)
+  Helper.On("SPELLS_CHANGED", function() SchedulePendingSync() end)
+  Helper.On("LEARNED_SPELL_IN_SKILL_LINE", function(spellID, _, guildPerk)
+    if not T.Secret(guildPerk) and guildPerk ~= true and guildPerk ~= 1 then
+      local spec = Bars.ActiveSpec()
+      if spec and not Unsettling() and not RespecArmedFor(spec) then
+        NoteJustLearned(spellID)
+        talentRescanUntil = GetTime() + RESCAN_WINDOW
+        talentRescanPending[spec] = true
+      end
+    end
+    SchedulePendingSync()
+  end)
+  Helper.On("PLAYER_REGEN_ENABLED", function() SyncPendingSlots() end)
   Helper.On("ACTIONBAR_SLOT_CHANGED", function(slot)
     -- while the bars are arriving, each change pushes the quiet time back (up to the limit)
     if Unsettling() then
@@ -1679,7 +2418,10 @@ Helper.Feature(function()
   end)
   Helper.On("CURSOR_CHANGED", function()
     NoteCursor()
-    if pendingUpdate and not CursorKind() then scheduleAutoUpdate() end
+    if not CursorKind() then
+      SyncPendingSlots()
+      if pendingUpdate then scheduleAutoUpdate() end
+    end
   end)
   -- (the totem flyout's choice, see YourEdit; ReadyToWork's own loads and rank upgrades aren't yours). The game
   -- may report the slot change inside SetMultiCastSpell, before this hook runs, so the slot is counted here too.
@@ -1693,7 +2435,10 @@ Helper.Feature(function()
   end
   for _, event in ipairs({"UNIT_SPELLCAST_STOP", "UNIT_SPELLCAST_CHANNEL_STOP"}) do
     -- (your casts only: other units' cast events can carry a hidden unit)
-    Helper.OnUnit(event, { "player" }, function() if pendingUpdate then scheduleAutoUpdate() end end)
+    Helper.OnUnit(event, { "player" }, function()
+      SyncPendingSlots()
+      if pendingUpdate then scheduleAutoUpdate() end
+    end)
   end
   Helper.commands.bars = Command
   Helper.help[#Helper.help + 1] = "/rtw bars [save|load|update|rename|delete|undo|list] Name - named action bar profiles"

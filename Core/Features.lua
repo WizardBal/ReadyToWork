@@ -1,7 +1,7 @@
 -- The feature registry, and every feature declared once. The saved defaults, the settings the undo history
--- watches, the settings window's pages and cards, the quick menu, every entry's tooltip, the home page's
--- status lines and what each feature does after an undo or reset all come from here. Declaration order is
--- the order of the settings window, the quick menu and the introduction.
+-- watches, the settings window's pages and cards, every entry's tooltip, the home page's status lines and what
+-- each feature does after an undo or reset all come from here. Declaration order is the order of the settings
+-- window and the introduction.
 
 local _, Helper = ...
 
@@ -9,10 +9,10 @@ local _, Helper = ...
 
 -- Helper.features[key] = declaration; Helper.featureOrder lists them in declaration order.
 -- A declaration:
---   key         saved section, ReadyToWorkDB[key]   title    its name everywhere (window, menu, README)
+--   key         saved section, ReadyToWorkDB[key]   title    its name everywhere (window, README)
 --   command     word after /rtw                      aliases  other /rtw words for it
 --   icon        icon file name                       group    settings window group
---   description one line under the title             rowTip   the quick menu row's tooltip, when longer
+--   description one line under the title             rowTip   longer tooltip shown for the helper title
 --   section     true: has a page in the settings window
 --   defaults    the saved section's defaults         data     extra top-level saved sections it owns
 --   prefs       the user-editable fields, journalled for undo
@@ -20,9 +20,8 @@ local _, Helper = ...
 --   position    key in ReadyToWorkDB.positions, journalled too
 --   frames      { [positions key] = title } of its movable frames (unlock mode)
 --   options     typed entries, see below             tips     [entry name] = tooltip, for entries not in options
---   status      function(db, ctx) -> lines for the home page and the Status card
---   context     function() -> extra values each menu and page build shares (bar profiles: the spec)
---   menuAlways  the menu shows its options while it is off
+--   status      function(db, ctx) -> lines for the home page and Status checks
+--   context     function() -> extra values each page build shares (bar profiles: the spec)
 --   apply       function(changed, db, command, captured) after an undo or reset
 --   capture     function(db) before undo, its result reaches apply
 --
@@ -34,12 +33,12 @@ local _, Helper = ...
 --   get      function(db, ctx) -> value                     set      function(value, db, command, ctx)
 --   cmd      command word: toggles send "<cmd> on|off", choices and sliders "<cmd> <value>"
 --   choices  { {value, label}, ... } or function(db, ctx) -> that list
---   min, max, step (slider); menuChoices { values } and menuFormat function(value) -> label for the menu
+--   min, max, step (slider)
 --   run      function(db, command, ctx) (action)            danger  red, asks for a second click
---   build    function(root, db, command, ctx, kit) (build: entries made in code; the window shows them too)
+--   build    function(root, db, command, ctx, kit) (build: entries made in code; rendered in Settings)
 --   render   custom card renderer's name (custom)           text    (note)
 --   card     "status" | "behaviour" | "appearance" | "lists" (default by type)
---   menu, window   false: left out there                    when    function(db, ctx) -> shown?
+--   window   false: left out in Settings                    when    function(db, ctx) -> shown?
 --   style    "direction": the window draws direction cards
 Helper.features, Helper.featureOrder = {}, {}
 
@@ -69,8 +68,7 @@ function Helper.Defaults()
   return defaults
 end
 
--- The tooltip text for a menu or settings entry, by its name: an option's label, a feature's title, or an
--- extra name in `tips`.
+-- The tooltip text for a settings entry, by its name: an option's label, a feature's title, or an extra name in `tips`.
 Helper.generalTips = {}
 function Helper.Tip(name)
   if name == nil then return nil end
@@ -85,7 +83,7 @@ function Helper.Tip(name)
   end
 end
 
--- Gives a menu entry its tooltip: `tip` if given, else the tooltip for `name` (or the entry's text).
+-- Attaches a tooltip to a builder node: `tip` if given, else the tooltip for `name` (or the entry's text).
 function Helper.Explain(description, text, name, tip)
   tip = tip or Helper.Tip(name or text)
   if tip and description and type(description.SetTooltip) == "function" then
@@ -162,9 +160,25 @@ end
 
 local DIRECTIONS = { { "auto", "Auto" }, { "left", "Left" }, { "right", "Right" }, { "up", "Up" }, { "down", "Down" } }
 
-local function Direction(tip)
-  return { type = "choice", key = "direction", label = "Flyout direction", choices = DIRECTIONS, style = "direction",
+local function Direction(tip, extra)
+  local option = { type = "choice", key = "direction", label = "Flyout direction", choices = DIRECTIONS, style = "direction",
     card = "appearance", tip = tip or "Which way the choices fan out from the button. Auto picks the side with the most room." }
+  for k, v in pairs(extra or {}) do option[k] = v end
+  return option
+end
+
+local function NotMuted()
+  return not (Helper.ChatMuted and Helper.ChatMuted())
+end
+
+local MUTE_REQ = "Mute routine chat reports (General) to be off"
+
+local function MailRecentCount(db)
+  if Helper.Mailbox and Helper.Mailbox.Recipients then
+    local _, recent = Helper.Mailbox.Recipients()
+    return #recent
+  end
+  return type(db and db.recent) == "table" and #db.recent or 0
 end
 
 -- An action that runs one of the feature's /rtw words.
@@ -179,15 +193,42 @@ Helper.generalTips = {
   ["Reset positions"] = "Puts the flight timer, destroy button and bar swap button back where they started.",
   ["Introduction"] = "What ReadyToWork does, in a few lines.",
   ["Unlock frames"] = "Outlines every ReadyToWork frame on screen so you can drag, resize or reset it. Click Done, press Escape or type /rtw unlock again to finish.",
+  ["Move frames"] = "Outlines every ReadyToWork frame on screen so you can drag, resize or reset it. Click Done, press Escape or type /rtw unlock again to finish.",
   ["Flyout direction"] = "Which way the choices fan out from the button. Auto picks the side with the most room.",
 }
 
 -- Bags & Vendors ------------------------------------------------------------------------------------------
 
+local function VendorChips(db)
+  local items, copper, repaired = VendorTotals(db)
+  local chips = {
+    { label = "Sold today",
+      value = items > 0 and ("%s · %d %s"):format(Helper.Money(copper), items, items == 1 and "item" or "items") or "None yet",
+      tone = items > 0 and "accent" or "dim" },
+    { label = "Sold lifetime", value = Helper.Money(db.lifetime) },
+    { label = "Repairs today",
+      value = db.repair and (repaired > 0 and Helper.Money(repaired) or "None yet") or "Off",
+      tone = (not db.repair or repaired == 0) and "dim" or nil },
+    { label = "Repairs lifetime",
+      value = db.repair and Helper.Money(db.repairSpent or 0) or "Off",
+      tone = not db.repair and "dim" or nil },
+  }
+  local atVendor = MerchantFrame and MerchantFrame:IsShown()
+  if atVendor and Helper.Vendor and Helper.Vendor.Preview then
+    local _, total, count = Helper.Vendor.Preview()
+    chips[#chips + 1] = {
+      label = "Ready to sell",
+      value = count > 0 and ("%s · %d %s"):format(Helper.Money(total), count, count == 1 and "item" or "items") or "Nothing",
+      tone = count > 0 and "accent" or "dim",
+    }
+  end
+  return chips
+end
+
 Declare{
   key = "vendor", title = "Sell & repair", oldTitle = "Vendors", aliases = { "Auto-sell greys", "Auto-sell grays" }, command = "vendor",
   icon = "INV_Misc_Coin_01", group = "Bags & Vendors", section = true, perChar = true,
-  description = "Repairs, then sells your gray items and white items you choose, when you open a vendor.",
+  description = "Repairs and sells grays plus chosen white items when you open a vendor.",
   rowTip = "Repairs and sells your gray items when a vendor opens. Hold Shift while opening the vendor to skip both once.",
   -- today: { day, items, copper, repaired } daily summary. included: chosen white items, [item ID] = name.
   -- repair: repair everything at vendors that can; repairGuild: from guild funds when the guild bank allows it.
@@ -203,31 +244,16 @@ Declare{
       (db.repair and "Auto-repair on · " or "") .. "Lifetime: " .. Helper.Money(db.lifetime),
     }
   end,
-  statusChips = function(db)
-    local items, copper, repaired = VendorTotals(db)
-    local chips = {
-      { label = "Sold today",
-        value = items > 0 and ("%s · %d %s"):format(Helper.Money(copper), items, items == 1 and "item" or "items") or "None yet",
-        tone = items > 0 and "accent" or "dim" },
-      { label = "Sold lifetime", value = Helper.Money(db.lifetime) },
-      { label = "Repairs today",
-        value = db.repair and (repaired > 0 and Helper.Money(repaired) or "None yet") or "Off",
-        tone = (not db.repair or repaired == 0) and "dim" or nil },
-      { label = "Repairs lifetime",
-        value = db.repair and Helper.Money(db.repairSpent or 0) or "Off",
-        tone = not db.repair and "dim" or nil },
-    }
-    local atVendor = MerchantFrame and MerchantFrame:IsShown()
-    if atVendor and Helper.Vendor and Helper.Vendor.Preview then
-      local _, total, count = Helper.Vendor.Preview()
-      chips[#chips + 1] = {
-        label = "Ready to sell",
-        value = count > 0 and ("%s · %d %s"):format(Helper.Money(total), count, count == 1 and "item" or "items") or "Nothing",
-        tone = count > 0 and "accent" or "dim",
-      }
-    end
-    return chips
-  end,
+  statusChips = VendorChips,
+  strip = VendorChips,
+  cardTitles = { lists = "Remembered items" },
+  openCards = { lists = function(db) return Count(db.included) > 0 end },
+  cardSummary = {
+    lists = function(db)
+      local n = Count(db.included)
+      return n > 0 and ("%d %s"):format(n, n == 1 and "item" or "items") or "None · click to add"
+    end,
+  },
   options = {
     { type = "toggle", key = "repair", label = "Repair at vendors", cmd = "repair",
       tip = "Repairs all your gear when a vendor that can repair opens. Hold Shift while opening the vendor to skip it once." },
@@ -236,27 +262,8 @@ Declare{
       enabled = function(db) return db.repair == true end,
       tip = "Pays for repairs from the guild bank when you may withdraw enough; otherwise from your own gold." },
     { type = "toggle", key = "reportChat", label = "Report in chat",
+      requires = MUTE_REQ, enabled = NotMuted,
       tip = "Says in chat what was repaired and sold at each vendor visit." },
-    { type = "build", label = "Also sell these white items", window = false,
-      tip = "White items in your bags. A ticked item is sold with your grays at every vendor.",
-      build = function(root, db, _, _, kit)
-        local list = kit.Submenu(root, "Also sell these white items")
-        local items = {}
-        for id, name in pairs(Helper.Vendor.WhiteItems()) do
-          local label = type(name) == "string" and name or ("Item #" .. id)
-          items[#items + 1] = { id = id, name = label, sortName = (label:match("|h%[(.-)%]|h") or label):lower() }
-        end
-        table.sort(items, function(a, b)
-          if a.sortName == b.sortName then return a.id < b.id end
-          return a.sortName < b.sortName
-        end)
-        for _, item in ipairs(items) do
-          local id, name = item.id, item.name
-          kit.Check(list, name, function() return db.included[id] ~= nil end, function()
-            if db.included[id] then Helper.Vendor.SetIncluded(id, nil) else Helper.Vendor.SetIncluded(id, name) end
-          end)
-        end
-      end },
     { type = "custom", render = "vendorItems", card = "lists", label = "Remembered items",
       tip = "White items sold with your grays. Drop an item from your bags here, or choose from your bags." },
   },
@@ -305,6 +312,24 @@ Declare{
     chips[#chips + 1] = { label = "Never opened", value = tostring(Count(db.skip)) }
     return chips
   end,
+  alert = function()
+    local opener = Helper.Opener
+    if opener and opener.IsPausedForSpace and opener.IsPausedForSpace() then
+      local waiting = opener.WaitingCount and opener.WaitingCount() or 0
+      return {
+        tone = "warn",
+        text = ("Paused with %d %s waiting — open your bags to resume."):format(waiting, waiting == 1 and "container" or "containers"),
+      }
+    end
+  end,
+  cardTitles = { lists = "Never open" },
+  openCards = { lists = function(db) return Count(db.skip) > 0 end },
+  cardSummary = {
+    lists = function(db)
+      local n = Count(db.skip)
+      return n > 0 and ("%d skipped"):format(n) or "None · click to pick"
+    end,
+  },
   options = {
     { type = "choice", key = "which", label = "Which containers",
       tip = "Which containers open by themselves: only clams, white and gray containers, or all of them.",
@@ -314,9 +339,10 @@ Declare{
       end,
       set = function(value, _, command) command(value) end },
     { type = "slider", key = "keepFree", label = "Keep free bag slots", min = 0, max = 10, cmd = "free",
-      menuChoices = { 0, 1, 2, 4 }, menuFormat = function(n) return n == 0 and "None needed" or ("At least " .. n) end,
       tip = "Opens containers only while at least this many bag slots are free, so the loot has room." },
-    { type = "toggle", key = "chat", label = "Chat report", cmd = "chat", tip = "Says in chat what was opened." },
+    { type = "toggle", key = "chat", label = "Report in chat", cmd = "chat",
+      requires = MUTE_REQ, enabled = NotMuted,
+      tip = "Says in chat what was opened." },
     { type = "build", label = "Never open", card = "lists",
       tip = "Containers that are never opened by themselves. Tick one to leave it closed.",
       build = function(root, db, _, _, kit)
@@ -368,8 +394,17 @@ Declare{
       { label = "Free slots", value = tostring(Helper.FreeSlots and Helper.FreeSlots() or 0) },
     }
   end,
+  alert = function(db)
+    if not db.always and Helper.FastLoot and Helper.FastLoot.GameAutoLootOn and not Helper.FastLoot.GameAutoLootOn() then
+      return {
+        tone = "warn",
+        text = "WoW's built-in Auto Loot is off — Fast loot only runs while holding Shift unless you turn it on.",
+        actionOption = "Enable WoW Auto Loot",
+      }
+    end
+  end,
   options = {
-    { type = "action", label = "Enable WoW Auto Loot", card = "status", header = true,
+    { type = "action", label = "Enable WoW Auto Loot", card = "alert",
       tip = "Turns on the game's built-in Auto Loot setting so looting happens without holding a modifier key.",
       when = function(db)
         return not db.always and Helper.FastLoot ~= nil and Helper.FastLoot.GameAutoLootOn ~= nil
@@ -393,7 +428,7 @@ Declare{
 Declare{
   key = "mailbox", title = "Mailbox", aliases = { "mail" }, command = "mail",
   icon = "INV_Letter_15", group = "Bags & Vendors", section = true,
-  description = "Collects gold even with full bags, honors a free-slot reserve, and adds an alt picker when sending.",
+  description = "Collects gold & items safely, and adds an Alts & Recent picker to Send Mail.",
   rowTip = "Safe one-click Collect all / Gold only bar on your inbox plus an Alts & Recent dropdown on Send Mail. Never deletes letters or touches CoD/GM mail.",
   defaults = { enabled = true, keepFree = 0, altPicker = true, reportChat = true, recent = {} },
   prefs = { "enabled", "keepFree", "altPicker", "reportChat", "recent" },
@@ -441,16 +476,44 @@ Declare{
     chips[#chips + 1] = { label = "Recent", value = tostring(#(db.recent or {})) }
     return chips
   end,
+  strip = function()
+    local mail = Helper.Mailbox
+    if not (mail and mail.IsOpen and mail.IsOpen()) then return nil end
+    local sum = mail.Summary and mail.Summary() or { gold = 0, stacks = 0 }
+    return {
+      { label = "Inbox gold", value = sum.gold > 0 and Helper.Money(sum.gold) or "None",
+        tone = sum.gold > 0 and "accent" or "dim" },
+      { label = "Attachments",
+        value = sum.stacks > 0 and ("%d stack%s"):format(sum.stacks, sum.stacks == 1 and "" or "s") or "None",
+        tone = sum.stacks > 0 and "accent" or "dim" },
+    }
+  end,
+  cardTitles = { lists = "Recipients" },
+  openCards = {
+    lists = function(db)
+      local alts = Helper.Characters and Helper.Characters.List and #Helper.Characters.List() or 0
+      return MailRecentCount(db) > 0 or alts > 0
+    end,
+  },
+  cardSummary = {
+    lists = function(db)
+      local r = MailRecentCount(db)
+      local a = Helper.Characters and Helper.Characters.List and #Helper.Characters.List() or 0
+      return ("%d recent · %d %s"):format(r, a, a == 1 and "alt" or "alts")
+    end,
+  },
   options = {
     { type = "slider", key = "keepFree", label = "Keep free bag slots", min = 0, max = 10, cmd = "free",
-      menuChoices = { 0, 1, 2, 4 }, menuFormat = function(n) return n == 0 and "None needed" or ("Keep " .. n) end,
       tip = "Stops taking item attachments once only this many bag slots remain free. Gold is still collected even with full bags." },
     { type = "toggle", key = "altPicker", label = "Show Alts & Recent picker on Send Mail", cmd = "alts",
       tip = "Adds a quick dropdown button next to the To box on Send Mail to fill in any character on your account or a recent recipient." },
-    { type = "toggle", key = "reportChat", label = "Report collected mail in chat", cmd = "chat",
+    { type = "toggle", key = "reportChat", label = "Report in chat", cmd = "chat",
+      requires = MUTE_REQ, enabled = NotMuted,
       tip = "Prints one short summary line after a batch finishes showing how much gold and how many items were collected." },
+    { type = "custom", render = "mailRecipients", card = "lists", label = "Recipients",
+      tip = "People you have recently mailed (remove entries individually) and characters on your account." },
     { type = "action", label = "Clear recent recipients", danger = true, card = "lists",
-      when = function(db) return type(db.recent) == "table" and #db.recent > 0 end,
+      when = function(db) return MailRecentCount(db) > 0 end,
       tip = "Forgets recently mailed names (your own account characters stay in the list).",
       run = function(_, command) command("clearrecent") end },
     { type = "note", text = "100% zero-loss safe: Mailbox never deletes or returns mail, never auto-sends, and always skips CoD and GM messages." },
@@ -491,6 +554,24 @@ Declare{
       note = "Alt-drag to move, Alt-scroll to resize, or right-click for settings.",
     }
   end,
+  cardTitles = { lists = "Protected & included" },
+  openCards = {
+    lists = function(db) return Count(db.keep) > 0 or Count(db.included) > 0 end,
+    appearance = false,
+  },
+  cardSummary = {
+    lists = function(db)
+      local k, inc = Count(db.keep), Count(db.included)
+      if k == 0 and inc == 0 then return "None · click to protect items" end
+      local parts = {}
+      if k > 0 then parts[#parts + 1] = k .. " protected" end
+      if inc > 0 then parts[#parts + 1] = inc .. " included" end
+      return table.concat(parts, " · ")
+    end,
+    appearance = function(db)
+      return (db.direction or "auto"):gsub("^%l", string.upper) .. " flyout"
+    end,
+  },
   options = {
     Direction(),
     { type = "choice", key = "mode", label = "Show when",
@@ -499,8 +580,9 @@ Declare{
         return { { "full", ("%d or fewer bag slots free"):format(db.freeSlots or 2) }, { "always", "Whenever there is junk" } }
       end,
       set = function(value, _, command) command(value) end },
-    { type = "slider", key = "freeSlots", label = "Free bag slots for the destroy button", min = 0, max = 16, menu = false,
+    { type = "slider", key = "freeSlots", label = "Free bag slots for the destroy button", min = 0, max = 16,
       requires = "Show when: nearly full",
+      when = function(db) return db.mode ~= "always" end,
       enabled = function(db) return db.mode ~= "always" end,
       tip = "With Show when set to nearly full bags: the button appears once this many bag slots or fewer are free.",
       set = function(value, db) db.freeSlots = value; if Helper.Destroy then Helper.Destroy.Refresh() end end },
@@ -511,6 +593,7 @@ Declare{
       set = function(value, _, command) command("click " .. value) end },
     { type = "choice", key = "fanSize", label = "Choices shown", tip = "How many items the destroy button's fan shows at most.",
       requires = "On click: Show choices",
+      when = function(db) return db.click ~= "destroy" end,
       enabled = function(db) return db.click ~= "destroy" end,
       choices = { { 5, "Up to 5" }, { 8, "Up to 8" }, { 12, "Up to 12" } },
       set = function(value, _, command) command("show " .. value) end },
@@ -518,15 +601,14 @@ Declare{
       tip = "Offers conjured mage food too: one tile per rank, smallest stack first." },
     { type = "toggle", key = "mageWater", label = "Conjured mage water", cmd = "water",
       tip = "Offers conjured mage water too: one tile per rank, smallest stack first." },
-    { type = "toggle", key = "reportDestroyed", label = "Report destroyed items in chat", tip = "Says in chat what each click destroyed." },
+    { type = "toggle", key = "reportDestroyed", label = "Report in chat",
+      requires = MUTE_REQ, enabled = NotMuted,
+      tip = "Says in chat what each click destroyed." },
     { type = "build", label = "Manually included items", card = "lists",
       tip = "Items you dragged onto the destroy button. Drop any bag item there to offer it first in the fan.",
       build = function(root) Helper.Destroy.AddIncludedItemsMenu(root) end },
-    { type = "action", name = "Clear keep list", label = "Clear keep list", window = false, danger = true,
-      when = function() return Helper.Destroy.KeptCount() > 0 end,
-      labelFn = function() return ("Clear keep list (%d)"):format(Helper.Destroy.KeptCount()) end,
-      tip = "Forgets the items you said never to destroy.", run = function(_, command) command("keep clear") end },
     Word("Reset position", "reset", "Puts the destroy button back where it started.", { name = "Reset destroy position", card = "appearance" }),
+    { type = "note", card = "appearance", text = "Alt-drag to move, Alt-scroll to resize, or right-click for settings." },
     { type = "custom", render = "protection", card = "lists", label = "Protected from Quick destroy",
       tip = "Items that are never offered. Drag a bag item onto the drop area to protect it." },
   },
@@ -539,19 +621,47 @@ Declare{
 
 local function Bars() return Helper.BarLayouts, Helper.BarUI end
 
+local function BarProfileChips(ctx, includeSaved)
+  local bars = Bars()
+  if not bars or not ctx.spec then
+    return { { label = "Active spec", value = "Unavailable", tone = "dim" } }
+  end
+  local own, other = bars.Profiles(ctx.spec)
+  local loaded
+  for _, group in ipairs({ own, other }) do
+    for _, entry in ipairs(group) do if entry.active then loaded = entry.name end end
+  end
+  local name, changed = bars.Updatable(ctx.spec)
+  local chips = {
+    { label = "Active spec", value = bars.SpecName(ctx.spec) },
+    { label = "Loaded", value = loaded or "None", tone = loaded and "accent" or "dim" },
+  }
+  if includeSaved then
+    chips[#chips + 1] = { label = "Saved", value = tostring(#own + #other) }
+  end
+  local pending = bars.PendingSpells and bars.PendingSpells(ctx.spec)
+  if pending and #pending > 0 then
+    chips[#chips + 1] = { label = "Waiting on talents", value = tostring(#pending), tone = "accent" }
+  end
+  if name and changed and changed > 0 then
+    chips[#chips + 1] = { label = "Unsaved changes", value = tostring(changed), tone = "warn" }
+  end
+  return chips
+end
+
 Declare{
   key = "barProfiles", title = "Bar profiles", command = "bars",
   icon = "INV_Misc_Book_09", group = "Action bars", section = true, position = "barProfiles",
   frames = { barProfiles = "Bar profile swap button" },
+  frameWhen = function(db) return db.button == true end,
   description = "Saved action bar layouts you can swap between, per spec.",
-  -- The menu row's switch and the optional swap button (BarSwap.lua). The profiles live in `bars`.
+  -- Feature switch and the optional swap button (BarSwap.lua). The profiles live in `bars`.
   defaults = { enabled = true, button = false, direction = "auto", reportChat = false },
   -- bars[character] = { name, profiles = { [name key] = { name, layout } }, active = { [spec] = name key },
   -- specs = { [spec] = { base, autoUpdate } } }. Undo of a load is kept for the session only.
   data = { bars = {} },
   prefs = { "enabled", "button", "direction", "reportChat" },
-  -- (every entry is made for the spec you are in when the menu or page is built, and does nothing after a
-  -- spec switch)
+  -- (every entry is built for the spec active when the page opens, and does nothing after a spec switch)
   context = function()
     local bars = Bars()
     return { spec = bars and bars.ActiveSpec() }
@@ -572,63 +682,36 @@ Declare{
     return lines
   end,
   statusChips = function(_, ctx)
-    local bars = Bars()
-    if not bars or not ctx.spec then
-      return { { label = "Active spec", value = "Unavailable", tone = "dim" } }
-    end
-    local own, other = bars.Profiles(ctx.spec)
-    local loaded
-    for _, group in ipairs({ own, other }) do
-      for _, entry in ipairs(group) do if entry.active then loaded = entry.name end end
-    end
-    local name, changed = bars.Updatable(ctx.spec)
-    local chips = {
-      { label = "Active spec", value = bars.SpecName(ctx.spec) },
-      { label = "Loaded", value = loaded or "None", tone = loaded and "accent" or "dim" },
-      { label = "Saved", value = tostring(#own + #other) },
-    }
-    if name and changed and changed > 0 then
-      chips[#chips + 1] = { label = "Unsaved changes", value = tostring(changed), tone = "warn" }
-      local reason = bars.AutoUpdateHoldReason and bars.AutoUpdateHoldReason(ctx.spec)
-      if reason then return { chips = chips, note = reason } end
-    end
-    return chips
+    return BarProfileChips(ctx, true)
   end,
+  strip = function(_, ctx)
+    return BarProfileChips(ctx, false)
+  end,
+  cardTitles = { lists = "Saved profiles" },
+  openCards = { lists = true, appearance = false },
+  cardSummary = {
+    lists = function(_, ctx)
+      local bars = Bars()
+      if not (bars and ctx.spec) then return "Unavailable" end
+      local own, other = bars.Profiles(ctx.spec)
+      return ("%d saved"):format(#own + #other)
+    end,
+    appearance = function(db)
+      return db.button and ("Swap button on · " .. (db.direction or "auto"):gsub("^%l", string.upper)) or "Swap button off"
+    end,
+  },
   options = {
-    Direction(),
     { type = "toggle", label = "Auto-update current spec profile",
       tip = "Writes your bar changes into the profile loaded on this spec as you make them.",
       get = function() return Helper.BarLayouts.AutoUpdate() end,
       set = function(value) Helper.BarLayouts.AutoUpdate(value) end },
     { type = "toggle", key = "reportChat", label = "Report in chat", cmd = "chat",
+      requires = MUTE_REQ, enabled = NotMuted,
       tip = "Says in chat when profiles are loaded, saved, updated, renamed, deleted, or undone." },
-    { type = "build", label = "Profiles", window = false,
-      build = function(root, _, _, ctx, kit)
-        local bars = Bars()
-        if not ctx.spec then
-          root:CreateButton("(can't tell which spec is active)", function() end)
-          return
-        end
-        local own, other = bars.Profiles(ctx.spec)
-        local check = "|TInterface\\Buttons\\UI-CheckBox-Check:14:14|t "
-        if #own + #other == 0 then
-          root:CreateButton("(no profiles yet: save one below)", function() end)
-        end
-        for _, entry in ipairs(own) do
-          kit.Button(root, (entry.active and check or "") .. "Load " .. entry.name, function() bars.Load(entry.key, ctx.spec) end,
-            "Load profile")
-        end
-        for _, entry in ipairs(other) do
-          -- (ticked too when it is the one loaded here: an update would write to it)
-          kit.Button(root, ("%sLoad %s  |cff999999(from %s)|r"):format(entry.active and check or "", entry.name,
-            bars.SpecName(entry.spec)), function() bars.Load(entry.key, ctx.spec) end, "Load profile")
-        end
-      end },
     { type = "action", label = "Save as new profile...", tip = "Saves your current bars under a new name.",
       when = function(_, ctx) return ctx.spec ~= nil end,
       run = function() local _, ui = Bars(); ui.AskSaveNew() end },
-    -- Only the profile loaded on this spec (saved in either spec), once you have changed the bars since loading
-    -- it. Changes only in slots it keeps as saved get an entry that says why, never a silently missing option.
+    -- Offered when the profile loaded on this spec has unsaved slot changes (e.g. while Auto-update is off).
     { type = "action", name = "Update", label = "Update", tip = "Updates this profile with the action slots you changed.",
       when = function(_, ctx)
         if not ctx.spec then return false end
@@ -640,40 +723,22 @@ Declare{
         return ('Update "%s" (%d change%s)'):format(name, changed, changed == 1 and "" or "s")
       end,
       run = function(_, _, ctx) Helper.BarLayouts.UpdateActive(ctx.spec, (Helper.BarLayouts.Updatable(ctx.spec))) end },
-    -- One level of profile lists, as deep as every other ReadyToWork option: a menu opened from a minimap button
-    -- at the screen's edge has no room for a fourth level, and the game drew it over the third.
-    { type = "build", label = "Rename and delete", window = false,
-      build = function(root, _, _, ctx, kit)
-        local bars, ui = Bars()
-        if not ctx.spec then return end
-        local own, other = bars.Profiles(ctx.spec)
-        if #own + #other == 0 then return end
-        local all = {}
-        for _, entry in ipairs(own) do all[#all + 1] = entry end
-        for _, entry in ipairs(other) do all[#all + 1] = entry end
-        for _, pair in ipairs({ { "Rename...", function(entry) ui.AskRename(entry.name) end },
-            { "Delete...", function(entry) ui.AskDelete(entry.name) end } }) do
-          local list = kit.Submenu(root, pair[1])
-          for _, entry in ipairs(all) do
-            local name = entry.name
-            if entry.spec ~= ctx.spec then name = name .. ("  |cff999999(%s)|r"):format(bars.SpecName(entry.spec)) end
-            list:CreateButton(name, function() pair[2](entry) end)
-          end
-        end
-      end },
     { type = "action", name = "Undo last load", label = "Undo last load",
       tip = "Puts your bars back as they were before the last load on this spec, keeping slots you changed since. Kept until logout or UI reload.",
       when = function(_, ctx) return ctx.spec ~= nil and Helper.BarLayouts.HasUndo(ctx.spec) end,
       labelFn = function(_, ctx) return ("Undo last load (%s)"):format(Helper.BarLayouts.SpecName(ctx.spec)) end,
       run = function(_, _, ctx) Helper.BarLayouts.Undo(ctx.spec) end },
     { type = "custom", render = "profiles", card = "lists", label = "Saved profiles",
-      tip = "Your bar profiles. Load, rename or delete them here." },
+      tip = "Your bar profiles. Load, copy, rename or delete them here." },
     { type = "toggle", key = "button", label = "Swap button", cmd = "button", card = "appearance",
       tip = "The blue book button that switches bar profiles. Alt-drag it to move it." },
-    Word("Reset swap button", "button reset", "Puts the blue book swap button back where it started.", { card = "appearance" }),
+    Direction(nil, { requires = "Swap button", when = function(db) return db.button == true end }),
+    Word("Reset swap button", "button reset", "Puts the blue book swap button back where it started.",
+      { card = "appearance", requires = "Swap button", when = function(db) return db.button == true end }),
   },
   tips = {
     ["Load profile"] = "Puts this profile's spells, items and macros on your bars.",
+    ["Copy..."] = "Saves a duplicate of a profile under a new name.",
     ["Rename..."] = "Gives a saved profile a new name.",
     ["Delete..."] = "Deletes a saved profile, after asking.",
   },
@@ -684,7 +749,7 @@ Declare{
 
 Declare{
   key = "maxSpells", title = "Spell ranks", oldTitle = "Max spell ranks", command = "spells", aliases = { "maxspells" },
-  icon = "INV_Misc_Book_03", group = "Action bars", section = true, perChar = true, menuAlways = true,
+  icon = "INV_Misc_Book_03", group = "Action bars", section = true, perChar = true,
   description = "Keeps your bars on the highest rank of each spell, and places new spells.",
   rowTip = "Keeps your action bars on the highest rank of each spell you know, and places newly learned spells in empty slots.",
   -- enabled: upgrade bar spells to the highest rank known. autoPlace: put newly learned spells in empty bar
@@ -706,14 +771,23 @@ Declare{
       { label = "Kept ranks", value = tostring(kept), tone = kept > 0 and "accent" or nil },
     }
   end,
+  cardTitles = { lists = "Kept lower ranks" },
+  openCards = { lists = function(db) return Count(db.keepRanks) > 0 end },
+  cardSummary = {
+    lists = function(db)
+      local n = Count(db.keepRanks)
+      return n > 0 and ("%d %s"):format(n, n == 1 and "spell" or "spells") or "None · click to pin"
+    end,
+  },
   options = {
     { type = "toggle", key = "autoPlace", label = "Place new spells", cmd = "place",
       tip = "Puts spells new to this character in empty bar slots. Spells you had before, or that come back with a spec switch, stay off." },
     { type = "toggle", key = "keepLowerMulti", label = "Keep lower ranks when higher rank is on bars", cmd = "multi",
       tip = "When the same spell appears on your bars at two or more different ranks (such as max-rank Healing Wave and Rank 4), only the highest rank on your bars upgrades." },
-    { type = "toggle", key = "reportChanges", label = "Report automatic bar changes in chat",
+    { type = "toggle", key = "reportChanges", label = "Report in chat",
+      requires = MUTE_REQ, enabled = NotMuted,
       tip = "Says in chat each time a bar slot is upgraded or a new spell is placed." },
-    Word("Scan now", "scan", "Looks at your bars for lower spell ranks now.", { card = "status", header = true }),
+    Word("Scan now", "scan", "Looks at your bars for lower spell ranks now.", { card = "behaviour", header = true }),
     { type = "custom", render = "keptSpells", card = "lists", label = "Kept lower-rank spells",
       tip = "Specific spell ranks that never auto-upgrade, even when they are the only rank of that spell on your bars." },
   },
@@ -762,6 +836,13 @@ Declare{
       { label = "Groups", value = db.partyGuesses and "Includes party guesses" or "Your quests only" },
     }
   end,
+  openCards = { appearance = false },
+  cardSummary = {
+    appearance = function(db)
+      local pos = db.placement == "left" and "Left" or db.placement == "right" and "Right" or "Above"
+      return ("%s nameplate · %dpx"):format(pos, db.size or 22)
+    end,
+  },
   options = {
     { type = "toggle", key = "kills", label = "Kill objectives", tip = "Marks mobs you still need to kill for a quest." },
     { type = "toggle", key = "loot", label = "Loot sources", tip = "Marks mobs that drop items your quests still need." },
@@ -779,7 +860,7 @@ Declare{
     { type = "choice", key = "lootIcon", label = "Loot icon", card = "appearance", choices = QuestIcons,
       tip = "The icon shown by mobs that drop items your quests still need." },
     { type = "slider", key = "size", label = "Icon size", min = 12, max = 40, card = "appearance",
-      menuChoices = { 16, 22, 28, 34 }, menuFormat = tostring, tip = "How big the quest icons are, in pixels." },
+      tip = "How big the quest icons are, in pixels." },
     { type = "choice", key = "placement", label = "Icon position", card = "appearance", tip = "Where the quest icon sits beside a nameplate.",
       choices = { { "left", "Left of nameplate" }, { "right", "Right of nameplate" }, { "above", "Above nameplate" } } },
     { type = "action", label = "Preview icons", tip = "Shows your chosen quest icons for a moment.", card = "appearance",
@@ -793,32 +874,45 @@ Declare{
 Declare{
   key = "talk", title = "Talk & quests", command = "talk",
   icon = "INV_Misc_Note_01", group = "World", section = true, perChar = true,
-  description = "Skips NPC chat, accepts quests and hands them in: three switches, each on its own.",
-  rowTip = "Three separate switches: Skip talk picks an NPC's only chat line page after page; Auto-accept takes offered quests; Auto-turn in hands in finished ones. A strip of buttons on the dialog and quest windows flips them. Hold Shift while you start talking to do it yourself that time.",
+  description = "Skips NPC chat, accepts/turns in quests, and highlights the best vendor reward.",
+  rowTip = "Separate switches for skipping NPC chat, auto-accepting NPC, shared party and soulbound item quests, auto-turning in finished quests, and badging the highest vendor-value reward choice. A strip on the dialog and quest windows flips the three main switches; hold Shift while you start talking to pause that time.",
   -- buttons: where the Skip talk / Accept / Turn in strip sits on the dialogue and quest windows.
-  defaults = { enabled = true, skip = false, accept = false, turnIn = false, acceptGrey = true, acceptItems = true,
-    chat = true, buttons = "top" },
-  prefs = { "enabled", "skip", "accept", "turnIn", "acceptGrey", "acceptItems", "chat", "buttons" },
+  defaults = { enabled = true, skip = false, accept = false, turnIn = false, acceptGrey = true, acceptShared = false,
+    acceptItems = true, rewardValue = true, chat = true, buttons = "top" },
+  prefs = { "enabled", "skip", "accept", "turnIn", "acceptGrey", "acceptShared", "acceptItems", "rewardValue", "chat", "buttons" },
   status = function()
     return Helper.Talk and Helper.Talk.Status() or {}
   end,
   statusChips = function()
     return Helper.Talk and Helper.Talk.StatusChips and Helper.Talk.StatusChips() or {}
   end,
+  openCards = { appearance = false },
+  cardSummary = {
+    appearance = function(db)
+      if db.buttons == "bottom" then return "Buttons below window"
+      elseif db.buttons == "hidden" then return "Buttons hidden" end
+      return "Buttons above window"
+    end,
+  },
   options = {
     { type = "toggle", key = "skip", label = "Skip talk", cmd = "skip",
       tip = "Picks an NPC's only chat line for you (the speech-bubble icon), page after page, while nothing on the page waits on you: no quest to take, no finished quest to hand in. Vendor, trainer, flight, innkeeper and bank options are never picked." },
     { type = "toggle", key = "turnIn", label = "Auto-turn in quests", cmd = "turnin",
       tip = "Hands in finished quests and takes the reward when there is no choice. With a choice of rewards, or a quest that costs gold, the window stays open for you." },
     { type = "toggle", key = "accept", label = "Auto-accept quests", cmd = "accept",
-      tip = "Automatically takes the quests an NPC offers. A quest that flags you for PvP is left for you." },
+      tip = "Automatically takes the quests an NPC or world object offers. Party-shared quests have their own switch below; quests that flag you for PvP are left for you." },
     { type = "toggle", key = "acceptGrey", label = "Include gray quests", cmd = "grey",
       sub = true, requires = "Auto-accept quests",
       enabled = function(db) return db.accept == true end,
       tip = "Also takes quests far below your level (gray in the list) when Auto-accept quests is on. Untick it to leave those for you." },
+    { type = "toggle", key = "acceptShared", label = "Auto-accept shared party quests", cmd = "shared",
+      tip = "Automatically accepts quests shared by party or raid members, including shared escort quests. Independent of Auto-accept quests; quests that flag you for PvP are still left for you." },
     { type = "toggle", key = "acceptItems", label = "Auto-accept soulbound quest items", cmd = "items",
       tip = "Automatically uses and accepts newly looted soulbound items that begin a quest. Non-soulbound or tradeable items (such as Craftsman's Writs) are never auto-accepted." },
+    { type = "toggle", key = "rewardValue", label = "Highlight best vendor reward", cmd = "reward",
+      tip = "When a quest offers a choice of rewards, badges the item with the highest vendor sell price (accounting for stack size)." },
     { type = "toggle", key = "chat", label = "Report in chat", cmd = "chat",
+      requires = MUTE_REQ, enabled = NotMuted,
       tip = "A chat line for each quest accepted or handed in, and when a window was left open for you (a reward to choose, a cost, PvP)." },
     { type = "choice", key = "buttons", label = "Buttons", card = "appearance", cmd = "buttons",
       tip = "Where the Skip talk, Accept and Turn in buttons sit on the dialog and quest windows.",
@@ -831,28 +925,92 @@ Declare{
 }
 
 Declare{
+  key = "trainAll", title = "Train all", command = "train", aliases = { "trainer", "trainall" },
+  icon = "INV_Misc_Book_07", group = "World", section = true,
+  description = "Adds a one-click Train all bar to class and profession trainers.",
+  rowTip = "Docks a Train all bar under class and profession trainers showing trainable count and total cost. Never trains automatically on open, and skips pet trainers and brand-new primary professions.",
+  defaults = { enabled = true, reportChat = true },
+  prefs = { "enabled", "reportChat" },
+  status = function()
+    local tr = Helper.TrainAll
+    if tr and tr.IsOpen and tr.IsOpen() and tr.Scan then
+      local scan = tr.Scan()
+      if scan.isPet then
+        return { "Paused on pet trainers", "Class & profession trainers active" }
+      end
+      if scan.affordable > 0 then
+        return { ("%d trainable for %s"):format(scan.affordable,
+          scan.affordableCost > 0 and Helper.Money(scan.affordableCost) or "Free"), "Click Train all on the trainer bar" }
+      end
+      return { "Nothing trainable at this trainer", "Skips pet trainers & new professions" }
+    end
+    return { "Adds Train all bar at trainers", "Skips pet trainers & new professions" }
+  end,
+  options = {
+    { type = "toggle", key = "reportChat", label = "Report in chat", cmd = "chat",
+      requires = MUTE_REQ, enabled = NotMuted,
+      tip = "Prints one short summary line after Train all finishes showing how many spells or recipes were trained and total cost." },
+    { type = "note", text = "Always requires clicking Train all — never trains automatically on open. Skips pet trainers (Pet Training Points) and brand-new primary professions." },
+  },
+  apply = function()
+    if Helper.TrainAll and Helper.TrainAll.Apply then Helper.TrainAll.Apply() end
+  end,
+}
+
+Declare{
   key = "gather", title = "Gather tooltips", oldTitle = "Gathering skill", command = "gather",
   icon = "Trade_Herbalism", group = "World", section = true,
-  description = "Shows the skill herbs, ore, locked chests, fishing pools and corpses need, on their tooltips.",
-  rowTip = "Hover a herb, ore vein, locked chest, fishing pool or skinnable corpse: its tooltip shows the skill it needs beside yours, colored like a recipe (red: can't yet; orange, yellow, green: skill-up chance; gray: no more skill-ups).",
-  defaults = { enabled = true, herbs = true, ore = true, corpses = true, chests = true, fishing = true },
-  prefs = { "enabled", "herbs", "ore", "corpses", "chests", "fishing" },
+  description = "Shows required gathering skill on herb, ore, chest, pool, and corpse tooltips.",
+  rowTip = "Hover a herb, ore vein, locked chest, fishing pool or skinnable corpse: its tooltip shows the skill it needs beside yours, colored like a recipe. Auto mode shows only the skills your character has trained, or switch to Custom selection to pick kinds manually.",
+  defaults = { enabled = true, mode = "auto", herbs = true, ore = true, corpses = true, chests = true, fishing = true },
+  prefs = { "enabled", "mode", "herbs", "ore", "corpses", "chests", "fishing" },
   status = function()
     return Helper.Gather and Helper.Gather.Status() or {}
   end,
   statusChips = function()
     return Helper.Gather and Helper.Gather.StatusChips and Helper.Gather.StatusChips() or {}
   end,
+  strip = function()
+    local raw = Helper.Gather and Helper.Gather.StatusChips and Helper.Gather.StatusChips() or {}
+    local chips = {}
+    for _, chip in ipairs(raw) do
+      if chip.label ~= "Mode" then
+        chips[#chips + 1] = chip
+      end
+    end
+    return chips
+  end,
   options = {
+    { type = "choice", key = "mode", label = "Show tooltips for", cmd = "mode",
+      tip = "Auto detects your character's trained gathering skills (Herbalism, Mining, Skinning, Engineering, Lockpicking and Fishing) and only shows tooltips for those. Custom selection lets you toggle each kind manually below.",
+      choices = {
+        { "auto", "Auto (trained skills)" },
+        { "custom", "Custom selection" },
+      } },
     { type = "toggle", key = "herbs", label = "Herbs", cmd = "herbs",
+      requires = "Custom selection",
+      when = function(db) return db.mode == "custom" end,
+      enabled = function(db) return db.mode == "custom" end,
       tip = "Herb tooltips show the Herbalism they need, e.g. \"Herbalism 205 · you 190\"." },
     { type = "toggle", key = "ore", label = "Ore", cmd = "ore",
+      requires = "Custom selection",
+      when = function(db) return db.mode == "custom" end,
+      enabled = function(db) return db.mode == "custom" end,
       tip = "Ore veins and deposits show the Mining they need." },
     { type = "toggle", key = "corpses", label = "Corpses", cmd = "corpses",
+      requires = "Custom selection",
+      when = function(db) return db.mode == "custom" end,
+      enabled = function(db) return db.mode == "custom" end,
       tip = "A corpse the game calls Skinnable (or that needs Herbalism, Mining or Engineering) shows how much skill it needs, worked out from its level." },
     { type = "toggle", key = "chests", label = "Locked chests", cmd = "chests",
+      requires = "Custom selection",
+      when = function(db) return db.mode == "custom" end,
+      enabled = function(db) return db.mode == "custom" end,
       tip = "Locked chests and footlockers show the Lockpicking they need. Some chests of one name have different locks: then the range is shown." },
     { type = "toggle", key = "fishing", label = "Fishing pools", cmd = "fishing",
+      requires = "Custom selection",
+      when = function(db) return db.mode == "custom" end,
+      enabled = function(db) return db.mode == "custom" end,
       tip = "Fishing pools show the Fishing this zone needs (below it nothing bites) and the skill at which every catch is sure." },
     { type = "note", text = "Colors work like recipes: red, you can't yet; orange, a skill-up every time; yellow and green, less often; gray, no more skill-ups. For fishing: red, nothing is caught; yellow, some get away; green, every catch is sure." },
   },
@@ -877,6 +1035,8 @@ Declare{
       { label = "Time in air", value = FlightClock(seconds), tone = seconds > 0 and "accent" or nil },
     }
   end,
+  openCards = { appearance = false },
+  cardSummary = { appearance = function() return "Preview & position" end },
   options = {
     { type = "toggle", key = "partyButton", label = "ETA button", cmd = "party",
       tip = "A chat button on the timer. Click it to send your ETA to your group's chat." },
@@ -884,7 +1044,18 @@ Declare{
       tip = "Shows on the timer how long you have spent on flight paths in all." },
     { type = "toggle", key = "showRouteTime", label = "Show route time at flight masters",
       tip = "Adds each destination's known flight time to its tooltip on the flight map." },
-    Word("Preview timer", "test", "Shows the timer for 15 seconds so you can drag it into place.", { card = "appearance" }),
+    { type = "action", name = "Preview timer", label = "Preview timer", card = "appearance",
+      labelFn = function()
+        return Helper.Flight and Helper.Flight.IsPreviewing and Helper.Flight.IsPreviewing() and "Hide preview" or "Preview timer"
+      end,
+      tip = "Shows the timer so you can check or drag it into place. Hides automatically when you close Settings (or after 15 seconds).",
+      run = function(_, command)
+        if Helper.Flight and Helper.Flight.IsPreviewing and Helper.Flight.IsPreviewing() then
+          Helper.Flight.HidePreview()
+        else
+          command("test")
+        end
+      end },
     Word("Reset position", "reset", "Puts the flight timer back where it started.", { name = "Reset timer position", card = "appearance" }),
   },
   apply = function()
@@ -897,10 +1068,10 @@ Declare{
 Declare{
   key = "minimapFan", title = "Minimap buttons", oldTitle = "Minimap fan", aliases = { "Minimap & fan" }, command = "fan",
   icon = "INV_Misc_Spyglass_03", group = "Interface", section = true,
-  description = "One minimap button: it fans out your other addons' minimap buttons and opens ReadyToWork.",
+  description = "Gathers other addons' minimap buttons into one clean fan and opens settings.",
   rowTip = "Gathers your addons' minimap buttons behind ReadyToWork's minimap button, which fans them out.",
   -- enabled: collect the minimap buttons into the fan (UI\Launcher.lua, was the addon Minimap Fan).
-  defaults = { enabled = true, autoClose = true, angle = 135, ignored = {}, order = {}, pageSize = 15, style = "fan" },
+  defaults = { enabled = true, autoClose = true, angle = 180, ignored = {}, order = {}, pageSize = 15, style = "fan" },
   prefs = { "enabled", "autoClose", "angle", "ignored", "order", "pageSize", "style" },
   atomic = { order = true },
   noReset = { angle = true },
@@ -916,9 +1087,21 @@ Declare{
         { label = "In fan", value = db.enabled and tostring(count) or "Off", tone = db.enabled and "accent" or "dim" },
         { label = "On minimap", value = tostring(Count(db.ignored)) },
       },
-      note = "Left-click: fan · Right-click: quick menu · Shift-click: settings",
+      note = "Left-click: fan + Settings button · Right-click: settings",
     }
   end,
+  cardOrder = { "behaviour", "appearance", "lists" },
+  cardTitles = { appearance = "Fan layout", lists = "Collected buttons" },
+  openCards = { appearance = true, lists = false },
+  cardSummary = {
+    appearance = function(db)
+      return ((db.style or "fan"):gsub("^%l", string.upper)) .. " · " .. tostring(db.pageSize or 15) .. "/page"
+    end,
+    lists = function(db)
+      local count = Helper.FanButtons and #Helper.FanButtons(true) or 0
+      return ("%d in fan · %d on minimap"):format(count, Count(db.ignored))
+    end,
+  },
   options = {
     { type = "toggle", key = "enabled", feature = "minimap", label = "Show minimap button",
       tip = "ReadyToWork's minimap button. Hidden, the fan can't open; /rtw settings and the key bindings still work.",
@@ -927,10 +1110,9 @@ Declare{
       sub = true, requires = "Show minimap button",
       enabled = function(db) return db.enabled ~= false end,
       tip = "Stops the minimap button from being dragged around the minimap." },
-    { type = "action", label = "Customize fan…", tip = "Opens the fan's layout and button order in the settings window.", window = false,
-      run = function() Helper.OpenSettings("Minimap buttons") end },
     { type = "toggle", key = "autoClose", label = "Auto-close", tip = "Closes the fan shortly after the pointer leaves it.",
       set = function(value, db, command) if db.autoClose ~= value then command("autoclose") end end },
+    { type = "note", text = "Left-click the minimap orb for the fan + Settings button · Right-click for settings." },
     Word("Reset position", "reset", "Puts the minimap button back where it started on the minimap.", { name = "Reset fan position", card = "appearance" }),
     { type = "custom", render = "fanEditor", card = "appearance", label = "Fan layout",
       tip = "How the fan opens, how many buttons a page holds, and their order." },
@@ -953,13 +1135,13 @@ Declare{
 }
 
 Declare{
-  key = "general", title = "General",
-  icon = "INV_Misc_Gear_01", group = "Interface", section = true,
+  key = "general", title = "General settings", oldTitle = "General",
+  icon = "INV_Misc_Gear_01", section = true,
   singleCard = true, cardTitle = "Workspace & controls",
-  description = "Moving ReadyToWork's frames, key bindings and the introduction.",
+  description = "Moving ReadyToWork's frames, key bindings, chat reports and character copies.",
   -- hints: [positions key] = true once that frame's one-line hint was shown.
-  defaults = { hints = {}, updateChat = false },
-  prefs = { "updateChat" },
+  defaults = { hints = {}, quietChat = false },
+  prefs = { "quietChat" },
   status = function()
     local count = 0
     for _ in pairs(Helper.Frames and Helper.Frames.Movable() or {}) do count = count + 1 end
@@ -973,10 +1155,12 @@ Declare{
     }
   end,
   options = {
-    { type = "note", text = "Unlock frames outlines every RTW frame so you can drag to move, scroll to resize, or right-click to reset. Alt-drag moves and Alt-scroll resizes any frame anytime." },
-    { type = "toggle", key = "updateChat", label = "Announce updates in chat",
-      tip = "Prints a short chat notice once when ReadyToWork updates to a new version (off by default)." },
-    { type = "action", label = "Unlock frames", run = function() Helper.commands.unlock() end },
+    { type = "note", text = "Move frames outlines every RTW frame so you can drag to move, scroll to resize, or right-click to reset. Alt-drag moves and Alt-scroll resizes any frame anytime." },
+    { type = "toggle", key = "quietChat", label = "Mute routine chat reports",
+      tip = "Silences automatic chat summaries from every helper at once. Slash command replies and warnings still print." },
+    { type = "action", label = "Move frames", run = function()
+      if Helper.OpenMoveFrames then Helper.OpenMoveFrames() elseif Helper.commands.unlock then Helper.commands.unlock() end
+    end },
     { type = "action", label = "Key bindings", tip = "Opens the game's key bindings, where ReadyToWork's are under ReadyToWork.",
       run = function() if Helper.OpenKeyBindings then Helper.OpenKeyBindings() end end },
     { type = "action", label = "Introduction", run = function() if Helper.ShowIntro then Helper.ShowIntro() end end },

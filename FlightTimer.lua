@@ -753,6 +753,23 @@ local function CancelPreviewTimer()
   end
 end
 
+local function HidePreview()
+  if flight then return end
+  CancelPreviewTimer()
+  if display and display.sample then
+    display.sample = nil
+    if display:IsShown() then display:Hide() end
+  end
+end
+
+function Flight.IsPreviewing()
+  return not flight and display ~= nil and display.sample == true and display:IsShown() == true
+end
+
+function Flight.HidePreview()
+  HidePreview()
+end
+
 -- Watches for take-off and landing. Runs only while a flight is picked or
 -- under way.
 local function Watch(self, elapsed)
@@ -964,9 +981,10 @@ Helper.Feature(function()
         display:Show()
         previewTimer = C_Timer.NewTimer(15, function()
           previewTimer = nil
-          if not flight then
+          if not flight and display and display.sample then
             display.sample = nil
             display:Hide()   -- (the preview flag goes when a flight starts)
+            if Helper.RefreshSettings then Helper.RefreshSettings("flight") end
           end
         end)
         Helper.Print("Flight timer shown for 15 seconds. Drag it where you want it.")

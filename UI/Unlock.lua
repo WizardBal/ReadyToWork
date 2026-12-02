@@ -9,8 +9,49 @@ local W, Frames = Helper.Widgets, Helper.Frames
 local Unlock = {}
 Helper.Unlock = Unlock
 
-local bar, active, only
-local overlays = {}
+local bar, active, previewing, only, stopCallback
+local overlays, hiddenTargets = {}, {}
+local REST_BG = { .05, .22, .16, .45 }
+local REST_BORDER = { .22, .88, .62, .92 }
+local HOVER_BG = { .08, .32, .23, .55 }
+local HOVER_BORDER = { .42, 1, .76, 1 }
+
+local function SetOverlayHighlight(overlay, hovered)
+  local bg = hovered and HOVER_BG or REST_BG
+  local border = hovered and HOVER_BORDER or REST_BORDER
+  if overlay.bg then W.SetColor(overlay.bg, unpack(bg)) end
+  if overlay.border then W.SetColor(overlay.border, unpack(border)) end
+end
+
+local function RestoreTarget(name)
+  local rec = hiddenTargets[name]
+  if not rec then return end
+  hiddenTargets[name] = nil
+  if rec.frame and rec.frame.SetAlpha then rec.frame:SetAlpha(rec.alpha or 1) end
+end
+
+local function RestoreAllTargets()
+  for name in pairs(hiddenTargets) do
+    RestoreTarget(name)
+  end
+end
+
+local function HideTarget(name, target)
+  local rec = hiddenTargets[name]
+  if rec and rec.frame ~= target then
+    RestoreTarget(name)
+    rec = nil
+  end
+  if not target or not target.SetAlpha then return end
+  if not rec then
+    hiddenTargets[name] = {
+      frame = target,
+      alpha = (target.GetAlpha and target:GetAlpha()) or 1,
+    }
+  end
+  target:SetAlpha(0)
+  if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(target) then GameTooltip:Hide() end
+end
 
 -- Where a frame is, in its own scale: its saved place or its first place.
 local function Anchor(entry)
@@ -18,6 +59,16 @@ local function Anchor(entry)
   if type(saved) == "table" and saved[1] then return saved[1], saved[2], saved[3], saved[4] end
   local d = entry.default
   return d[1], d[2], d[3], d[4]
+end
+
+local function ParentPoint(relativePoint, pw, ph)
+  local px = (relativePoint == "LEFT" or relativePoint == "TOPLEFT" or relativePoint == "BOTTOMLEFT") and 0
+    or (relativePoint == "RIGHT" or relativePoint == "TOPRIGHT" or relativePoint == "BOTTOMRIGHT") and pw
+    or (pw * 0.5)
+  local py = (relativePoint == "BOTTOM" or relativePoint == "BOTTOMLEFT" or relativePoint == "BOTTOMRIGHT") and 0
+    or (relativePoint == "TOP" or relativePoint == "TOPLEFT" or relativePoint == "TOPRIGHT") and ph
+    or (ph * 0.5)
+  return px, py
 end
 
 local function Place(overlay)
@@ -30,20 +81,70 @@ local function Place(overlay)
   local tdx, tdy = Frames.CenterOffset(point, tw, th)
   local vw = math.max(1, math.floor(tw * scale + 0.5))
   local vh = math.max(1, math.floor(th * scale + 0.5))
-  local ow, oh = math.max(60, vw), math.max(34, vh)
+  local ow, oh = math.max(24, vw), math.max(24, vh)
+  local ox, oy = (x + tdx) * scale, (y + tdy) * scale
   overlay:SetScale(1)
   overlay:ClearAllPoints()
-  overlay:SetPoint("CENTER", UIParent, relativePoint, (x + tdx) * scale, (y + tdy) * scale)
+  overlay:SetPoint("CENTER", UIParent, relativePoint, ox, oy)
   overlay:SetSize(ow, oh)
-  if overlay.footprint then
-    if vw < ow - 2 or vh < oh - 2 then
-      overlay.footprint:SetSize(vw, vh)
-      overlay.footprint:Show()
+  overlay.label:SetText(entry.title)
+  overlay.size:SetText(("%d%%"):format(math.floor(scale * 100 + 0.5)))
+
+  local labelW = (overlay.label.GetStringWidth and overlay.label:GetStringWidth()) or 0
+  if labelW <= 0 then labelW = #(entry.title or "") * 6.5 end
+  local fitsInside = ow >= math.max(110, labelW + 16) and oh >= 34
+  if fitsInside then
+    if overlay.labelTag then overlay.labelTag:Hide() end
+    overlay.label:ClearAllPoints()
+    overlay.label:SetJustifyH("CENTER")
+    overlay.label:SetPoint("CENTER", overlay.textFrame, "CENTER", 0, 6)
+    overlay.size:ClearAllPoints()
+    overlay.size:SetJustifyH("CENTER")
+    overlay.size:SetPoint("TOP", overlay.label, "BOTTOM", 0, -2)
+  else
+    local tag = overlay.labelTag
+    if tag then
+      local sizeW = (overlay.size.GetStringWidth and overlay.size:GetStringWidth()) or 0
+      if sizeW <= 0 then sizeW = #(overlay.size:GetText() or "100%") * 6.5 end
+      local tagW = math.max(64, math.ceil(labelW + sizeW + 22))
+      tag:SetSize(tagW, 18)
+      local pw = UIParent and UIParent.GetWidth and UIParent:GetWidth() or 0
+      local ph = UIParent and UIParent.GetHeight and UIParent:GetHeight() or 0
+      local cx, cy
+      if overlay.GetCenter then cx, cy = overlay:GetCenter() end
+      local topY = overlay.GetTop and overlay:GetTop() or nil
+      if (not cx or not cy) and pw > 0 and ph > 0 then
+        local px, py = ParentPoint(relativePoint, pw, ph)
+        cx, cy = px + ox, py + oy
+      end
+      if not topY and cy then topY = cy + oh * 0.5 end
+      local tagX, placeBelow = 0, false
+      if pw > 0 and ph > 0 and cx and topY then
+        local halfTag = tagW * 0.5
+        local minCx, maxCx = 6 + halfTag, pw - 6 - halfTag
+        local clampedCx = minCx <= maxCx and math.max(minCx, math.min(maxCx, cx)) or (pw * 0.5)
+        tagX = clampedCx - cx
+        placeBelow = (topY + 26) > ph
+      end
+      tag:ClearAllPoints()
+      if placeBelow then
+        tag:SetPoint("TOP", overlay, "BOTTOM", tagX, -4)
+      else
+        tag:SetPoint("BOTTOM", overlay, "TOP", tagX, 4)
+      end
+      tag:Show()
+      overlay.label:ClearAllPoints()
+      overlay.label:SetJustifyH("LEFT")
+      overlay.label:SetPoint("LEFT", tag, "LEFT", 8, 0)
+      overlay.size:ClearAllPoints()
+      overlay.size:SetJustifyH("RIGHT")
+      overlay.size:SetPoint("RIGHT", tag, "RIGHT", -8, 0)
     else
-      overlay.footprint:Hide()
+      overlay.size:ClearAllPoints()
+      overlay.size:SetJustifyH("CENTER")
+      overlay.size:SetPoint("CENTER", overlay.textFrame, "CENTER", 0, 0)
     end
   end
-  overlay.size:SetText(("%d%%"):format(math.floor(scale * 100 + 0.5)))
 end
 
 local function Build(entry)
@@ -55,15 +156,16 @@ local function Build(entry)
   overlay:EnableMouse(true)
   overlay:EnableMouseWheel(true)
   overlay:RegisterForDrag("LeftButton")
-  overlay.bg, overlay.border = W.Surface(overlay, "md", { .08, .36, .26, .32 }, { .22, .88, .62, .90 })
+  overlay.bg, overlay.border = W.Surface(overlay, "md", REST_BG, REST_BORDER)
   local lvl = overlay.GetFrameLevel and overlay:GetFrameLevel()
-  overlay.footprint = CreateFrame("Frame", nil, overlay)
-  overlay.footprint:SetPoint("CENTER")
-  overlay.footprint:EnableMouse(false)
-  if type(lvl) == "number" and overlay.footprint.SetFrameLevel then overlay.footprint:SetFrameLevel(lvl + 1) end
-  W.Surface(overlay.footprint, "sm", { .12, .55, .40, .24 }, { .22, .88, .62, .95 })
-  overlay.footprint:Hide()
+  overlay.labelTag = CreateFrame("Frame", nil, overlay)
+  overlay.labelTag:EnableMouse(false)
+  if overlay.labelTag.SetClampedToScreen then overlay.labelTag:SetClampedToScreen(true) end
+  if type(lvl) == "number" and overlay.labelTag.SetFrameLevel then overlay.labelTag:SetFrameLevel(lvl + 1) end
+  W.Surface(overlay.labelTag, "pill", { .055, .062, .076, .94 }, { .22, .88, .62, .75 })
+  overlay.labelTag:Hide()
   local textFrame = CreateFrame("Frame", nil, overlay)
+  overlay.textFrame = textFrame
   textFrame:SetAllPoints()
   textFrame:EnableMouse(false)
   if type(lvl) == "number" and textFrame.SetFrameLevel then textFrame:SetFrameLevel(lvl + 2) end
@@ -74,7 +176,8 @@ local function Build(entry)
   overlay.label:SetText(entry.title)
   overlay.size = W.Font(textFrame, "micro")
   overlay.size:SetPoint("TOP", overlay.label, "BOTTOM", 0, -2)
-  overlay.size:SetTextColor(unpack(W.colors.on))
+  overlay.size:SetJustifyH("CENTER")
+  overlay.size:SetTextColor(.35, .96, .70, 1)
   overlay:SetScript("OnDragStart", function(self)
     if not Frames.CanChange(entry.key) then
       Helper.Print(entry.title .. " can be moved after combat.")
@@ -102,15 +205,9 @@ local function Build(entry)
       Place(self)
     end
   end)
-  overlay:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:SetText(entry.title, 1, 1, 1)
-    GameTooltip:AddLine("Drag: move", 1, 1, 1)
-    GameTooltip:AddLine("Mouse wheel: bigger or smaller", 1, 1, 1)
-    GameTooltip:AddLine("Right-click: back to its first place and size", 1, 1, 1)
-    GameTooltip:Show()
-  end)
-  overlay:SetScript("OnLeave", function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
+  overlay:SetScript("OnEnter", function(self) SetOverlayHighlight(self, true) end)
+  overlay:SetScript("OnLeave", function(self) SetOverlayHighlight(self, false) end)
+  overlay:SetScript("OnHide", function(self) SetOverlayHighlight(self, false) end)
   overlays[entry.key] = overlay
   return overlay
 end
@@ -118,7 +215,7 @@ end
 local function BuildBar()
   bar = CreateFrame("Frame", "ReadyToWorkUnlockBar", UIParent)
   bar:SetFrameStrata("FULLSCREEN_DIALOG")
-  bar:SetSize(580, 42)
+  bar:SetSize(620, 42)
   bar:SetPoint("TOP", UIParent, "TOP", 0, -90)
   W.Shadow(bar, 14, .50)
   W.Surface(bar, "lg", W.colors.window, W.colors.accentBorder, "BACKGROUND", -2)
@@ -148,9 +245,80 @@ local function BuildBar()
   bar:Hide()
 end
 
+function Unlock.MovableTitles()
+  local titles = {}
+  for _, entry in pairs(Frames.Movable()) do
+    if type(entry.title) == "string" and entry.title ~= "" then
+      titles[#titles + 1] = entry.title
+    end
+  end
+  table.sort(titles)
+  return titles
+end
+
+function Unlock.Preview(show)
+  if show then
+    if active then return false, 0 end
+    previewing = true
+    local count = 0
+    local movable = Frames.Movable()
+    for name, entry in pairs(movable) do
+      local overlay = overlays[name] or Build(entry)
+      overlay.entry = entry
+      SetOverlayHighlight(overlay, false)
+      Place(overlay)
+      overlay:EnableMouse(false)
+      overlay:EnableMouseWheel(false)
+      HideTarget(name, entry.frame)
+      overlay:Show()
+      count = count + 1
+    end
+    for name, overlay in pairs(overlays) do
+      if not movable[name] then overlay:Hide() end
+    end
+    for name in pairs(hiddenTargets) do
+      if not movable[name] then RestoreTarget(name) end
+    end
+    if count == 0 then
+      previewing = false
+      RestoreAllTargets()
+    end
+    return count > 0, count
+  end
+  if not previewing then return false, 0 end
+  previewing = false
+  if not active then
+    for _, overlay in pairs(overlays) do overlay:Hide() end
+    RestoreAllTargets()
+  end
+  return false, 0
+end
+
+function Unlock.Previewing()
+  return previewing == true
+end
+
+function Unlock.ShowPreviewTooltip(owner, anchor)
+  local ok, count = Unlock.Preview(true)
+  local titles = Unlock.MovableTitles()
+  GameTooltip:SetOwner(owner, anchor or "ANCHOR_BOTTOM")
+  GameTooltip:SetText("Move frames", 1, 1, 1)
+  if ok and count > 0 and #titles > 0 then
+    GameTooltip:AddLine(("Previewing %d frame location%s on screen:"):format(#titles, #titles == 1 and "" or "s"), .22, .88, .62, true)
+    for _, title in ipairs(titles) do
+      GameTooltip:AddLine("  • " .. title, .92, .94, .98, true)
+    end
+    GameTooltip:AddLine("Click to drag, scroll to resize, or right-click any frame to reset it.", .78, .82, .88, true)
+  else
+    GameTooltip:AddLine("No ReadyToWork movable frames are built yet. Turn on a helper with a movable frame first.", nil, nil, nil, true)
+  end
+  GameTooltip:Show()
+end
+
 -- Starts unlock mode, for every frame or (with `key`) just that one.
-function Unlock.Start(key)
+function Unlock.Start(key, onStop)
   if not bar then BuildBar() end
+  previewing = false
   only = key
   active = true
   local count = 0
@@ -158,28 +326,41 @@ function Unlock.Start(key)
     local overlay = overlays[name] or Build(entry)
     overlay.entry = entry
     if not key or key == name then
+      SetOverlayHighlight(overlay, false)
+      overlay:EnableMouse(true)
+      overlay:EnableMouseWheel(true)
       Place(overlay)
+      HideTarget(name, entry.frame)
       overlay:Show()
       count = count + 1
     else
       overlay:Hide()
+      RestoreTarget(name)
     end
   end
   if count == 0 then
     active = false
+    stopCallback = nil
+    RestoreAllTargets()
     Helper.Print(key and "That frame hasn't been made yet: switch its helper on first." or "No ReadyToWork frames to move yet.")
     return false
   end
-  bar.text:SetText(key and ("Moving the %s: drag it, mouse wheel to resize, right-click to reset."):format(Frames.Movable()[key].title:lower())
-    or "Drag an outline to move its frame · mouse wheel resizes · right-click resets")
+  stopCallback = type(onStop) == "function" and onStop or nil
+  bar.text:SetText(key and ("Moving %s: drag to move · mouse wheel resizes · right-click resets"):format(Frames.Movable()[key].title:lower())
+    or "Edit Mode: drag outlines to move · mouse wheel resizes · right-click resets")
   bar:Show()
   return true
 end
 
 function Unlock.Stop()
   active = false
+  previewing = false
   for _, overlay in pairs(overlays) do overlay:Hide() end
+  RestoreAllTargets()
   if bar and bar:IsShown() then bar:Hide() end
+  local cb = stopCallback
+  stopCallback = nil
+  if cb then pcall(cb) end
 end
 
 function Unlock.Active()

@@ -311,7 +311,7 @@ local function ConfirmRepair(final)
     settings.repairSpent = (settings.repairSpent or 0) + spent
   end
   Log({ repair = spent, guild = check.guild or nil })
-  if settings.reportChat ~= false and settings.reportRepairs ~= false then
+  if settings.reportChat ~= false and settings.reportRepairs ~= false and not (Helper.ChatMuted and Helper.ChatMuted()) then
     local first = not settings.repairedOnce
     settings.repairedOnce = true
     Helper.Print(("Repaired %s for %s%s.%s"):format(left > 0 and "some items" or "all items", Helper.Money(spent),
@@ -338,7 +338,7 @@ function Vendor.Repair(byClick)
   if repairBlocked and not byClick then return false end
   local funds = RepairFunds(cost)
   if not funds then
-    if byClick or Helper.db.vendor.reportChat ~= false then
+    if byClick or (Helper.db.vendor.reportChat ~= false and not (Helper.ChatMuted and Helper.ChatMuted())) then
       Helper.Print(("Repairs cost %s, more than you have, so nothing was repaired."):format(Helper.Money(cost)))
     end
     return false
@@ -700,7 +700,7 @@ local function Finish(reason)
     bucket.copper = (bucket.copper or 0) + done.value
     vdb.lifetime = vdb.lifetime + done.value
     local reportSales = vdb.reportChat ~= nil and vdb.reportChat == true or (vdb.reportChat == nil and vdb.reportSales == true)
-    if reportSales then
+    if reportSales and not (Helper.ChatMuted and Helper.ChatMuted()) then
       Helper.Print(("Sold %d item%s for %s."):format(done.items, done.items == 1 and "" or "s", Helper.Money(done.value)))
     end
   end

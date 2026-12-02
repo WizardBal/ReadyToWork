@@ -27,7 +27,7 @@ end
 local pending, scheduled, running, bookDirty = false, false, false, true
 local bookRevision = 0
 local ownedCursorID, reportRequested
-local families, spells, requested, rankDataWaiting = {}, {}, {}, {}
+local families, spells, uniqueByName, spellCache, requested, rankDataWaiting = {}, {}, {}, {}, {}, {}
 local learnQueue, learnedByID = {}, {}
 local failedUpgrades = {}                        -- ["slot:spellID"]: an upgrade the game wouldn't take this session
 -- Learning a spell (a new rank from a trainer, say) asks for a rank pass, and so does the spellbook change that
@@ -39,6 +39,8 @@ local stats, warned = {}, {}
 local specGroup                                  -- the spec group last seen
 local switchSince, switchUntil                   -- a spec switch under way (see SPEC_QUIET)
 local retryAfterSwitch                           -- a scan waits for the switch to settle
+local OURS_GRACE = 0.5
+local ours, oursUntil = 0, nil
 -- This character's spells (by ID and by name, so every rank counts) it has had: in its spellbook, in either
 -- spec, or on its action bars; ReadyToWorkDB.maxSpells.seen[character]. A learned spell among them is not new
 -- and is never placed (see QueueLearned): switching spec makes the game teach a spec's own talents and spells
@@ -105,6 +107,8 @@ end
 
 local function Spell(id, fallback)
     if not Number(id) or id <= 0 then return nil end
+    local cachedEntry = spellCache[id]
+    if cachedEntry then return cachedEntry end
     local ok, info = pcall(C_Spell.GetSpellInfo, id)
     local name = ok and not Secret(info) and type(info) == "table" and info.name or nil
     local rankOK, subtext = pcall(C_Spell.GetSpellSubtext, id)
@@ -124,8 +128,10 @@ local function Spell(id, fallback)
     end
     local rank = Rank(subtext)
     if Text(name) then
-        return { id = id, name = name, rank = rank,
-            placementReady = rank ~= nil or (cached and type(subtext) == "string") }
+        local placementReady = rank ~= nil or (cached and type(subtext) == "string")
+        local entry = { id = id, name = name, rank = rank, placementReady = placementReady }
+        if cached and placementReady then spellCache[id] = entry end
+        return entry
     end
 end
 
@@ -146,7 +152,7 @@ local function BuildBook()
     local revision = bookRevision
     local countOK, lineCount = pcall(C_SpellBook.GetNumSpellBookSkillLines)
     if not countOK or not Number(lineCount) or lineCount < 1 or lineCount > 1000 then return false end
-    local nextFamilies, nextSpells = {}, {}
+    local nextFamilies, nextSpells, nextByName = {}, {}, {}
     local spellKind = Enum and Enum.SpellBookItemType and Enum.SpellBookItemType.Spell or 1
     local ranked, ambiguous = 0, 0
     for line = 1, lineCount do
@@ -171,7 +177,17 @@ local function BuildBook()
                         if not Number(id) or id <= 0 then id = item.actionID end
                         if Number(id) and id > 0 and Known(id) then
                             local entry = Spell(id, item)
-                            if entry then nextSpells[id] = entry end
+                            if entry then
+                                nextSpells[id] = entry
+                                if not entry.rank and Text(entry.name) then
+                                    local prev = nextByName[entry.name]
+                                    if prev == nil then
+                                        nextByName[entry.name] = entry
+                                    elseif prev ~= false and prev.id ~= id then
+                                        nextByName[entry.name] = false
+                                    end
+                                end
+                            end
                             if entry and entry.rank then
                                 local family = nextFamilies[entry.name]
                                 if not family then
@@ -193,7 +209,7 @@ local function BuildBook()
             end
         end
     end
-    families, spells = nextFamilies, nextSpells
+    families, spells, uniqueByName = nextFamilies, nextSpells, nextByName
     stats.families, stats.ambiguous = ranked, ambiguous
     if seen then
         for id, entry in pairs(nextSpells) do seen[id], seen[entry.name] = true, true end
@@ -324,7 +340,7 @@ local function ApplyGamePush(explicit)
     local ok, done = pcall(set, PUSH_CVAR, wantOn and "1" or "0")
     settingPush = false
     if ok and done ~= false and GamePushOn() == wantOn then
-        if explicit or db.reportChanges then
+        if explicit or (db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted())) then
             Say(wantOn and "The game puts newly learned spells on your bars again (its own setting)." or
                 "ReadyToWork switched off the game's own pushing of spells onto your bars (it put a spec's spells back after " ..
                 "every spec switch). ReadyToWork still places spells you've never had. To let the game do it again: /rtw spells gamepush on.")
@@ -425,12 +441,14 @@ local function SetSpellNow(slot, old, highest, bar, index)
     local blocked = Locked() or Cursor() ~= nil
     if newKind == "spell" and newID == highest.id then
         if old then
-            if db.reportChanges then
+            if db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted()) then
                 Say(Literal(highest.name) .. ": Rank " .. old.rank .. " -> Rank " .. highest.rank .. " (slot " .. slot .. ").")
             end
             Log(Literal(highest.name) .. ": Rank " .. old.rank .. " -> Rank " .. highest.rank .. " in slot " .. slot)
         else
-            if db.reportChanges then Say("Placed " .. Literal(highest.name) .. " in empty slot " .. slot .. ".") end
+            if db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted()) then
+                Say("Placed " .. Literal(highest.name) .. " in empty slot " .. slot .. ".")
+            end
             Log(Literal(highest.name) .. " (" .. highest.id .. "): placed in slot " .. slot .. ", never on your bars before")
         end
         return true, blocked, blocked and "waiting for combat/cursor" or nil
@@ -450,7 +468,7 @@ local function SetTotemNow(slot, old, highest)
     local ok = pcall(SetMultiCastSpell, slot, highest.id)
     local newKind, newID = Action(slot)
     if ok and newKind == "spell" and newID == highest.id then
-        if db.reportChanges then
+        if db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted()) then
             Say(Literal(highest.name) .. ": Rank " .. old.rank .. " -> Rank " .. highest.rank .. " (totem bar).")
         end
         Log(Literal(highest.name) .. ": Rank " .. old.rank .. " -> Rank " .. highest.rank .. " on the totem bar (slot " .. slot .. ")")
@@ -592,6 +610,9 @@ local function ProcessLearned()
             -- The book and text can arrive after the learn event. Keep the
             -- intent until a book/data event or the expiry callback.
             defer = true
+        elseif Helper.BarLayouts and Helper.BarLayouts.HasPendingSpell
+            and Helper.BarLayouts.HasPendingSpell(entry.id, entry.name) then
+            NotPlaced(entry.id, "reserved by your active bar profile")
         elseif not queued.fresh then
             NotPlaced(queued.id, "you had it before (spellbook or bars, either spec)")
         elseif (not entry.rank or entry.rank == 1) and not AlreadyOnBar(entry) then
@@ -608,7 +629,7 @@ local function ProcessLearned()
                     if reason then stats.status = reason end
                     if not changed and blocked then break end
                 else
-                    if db.reportChanges then
+                    if db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted()) then
                         Say("No empty slot on the visible action bars for " .. Literal(entry.name) .. ".")
                     end
                     NotPlaced(queued.id, "no empty slot on the visible action bars")
@@ -759,6 +780,7 @@ Process = function()
     scheduled = false
     if not ready or not HasWork() then pending, reportRequested = false, false; return end
     if Locked() then stats.status = "waiting for combat to end"; return end
+    if ours > 0 then pending = true; stats.status = "waiting for bar profile load"; Request(false); return end
     if not APIsAvailable() then
         stats.status = "required API unavailable"
         Warn("apis", "Required spellbook/action APIs are unavailable. This build targets Forever 1.60.1.")
@@ -769,13 +791,8 @@ Process = function()
     if Cursor() ~= nil then
         running = false; stats.status = "waiting for an empty cursor"; return
     end
-    if bookDirty and not BuildBook() then
-        running = false; stats.status = "waiting for spellbook data"; return
-    end
-    pending = bookDirty
-    -- While a spec switch settles its bars are still arriving: no slot is changed until they have (BarLayouts
-    -- waits the same way), and one scan follows. (The spellbook above was still read: the new spec's spells
-    -- are recorded as had, see `seen`.)
+    -- While a spec switch settles its bars and spellbook are still arriving: defer BuildBook() and bar
+    -- changes until switchUntil passes, then run one single pass.
     if Switching() then
         running, pending = false, true
         stats.status = "waiting for the bars after a spec switch"
@@ -788,6 +805,10 @@ Process = function()
         end
         return
     end
+    if bookDirty and not BuildBook() then
+        running = false; stats.status = "waiting for spellbook data"; return
+    end
+    pending = bookDirty
     stats.changed, stats.spellButtons, stats.macros, stats.unresolved, stats.placed, stats.kept = 0, 0, 0, 0, 0, 0
     stats.status = "up to date"
     if db.enabled and rankWanted then
@@ -857,6 +878,7 @@ Request = function(rebuild, report, ranks)
     if report then reportRequested = true end
     pending = true
     if not ready or not HasWork() or scheduled or running or Locked() then return end
+    if Switching() and retryAfterSwitch and not report then return end
     if not C_Timer or type(C_Timer.After) ~= "function" then
         Warn("timer", "The timer API is unavailable; automatic scans cannot run.")
         return
@@ -970,9 +992,8 @@ local function Command(message)
         if pushWaiting then Say("The game's setting changes when the fight ends.") end
     elseif command == "debug" or command == "status" then Debug()
     elseif command == "options" or command == "config" or command == "minimap" then
-        -- (BalMaxSpells had its own window and minimap button; both are ReadyToWork's menu now)
-        Say("Max-rank spells are in ReadyToWork's menu now: click the ReadyToWork minimap button, or /rtw menu.")
-        if Helper.ShowMenu and command ~= "minimap" then Helper.ShowMenu() end
+        Say("Spell ranks settings are in ReadyToWork's settings window: /rtw settings spells.")
+        if Helper.OpenSettings and command ~= "minimap" then Helper.OpenSettings("maxSpells") end
     else
         Say("/rtw spells scan | on | off | multi [on|off] | keep [id|clear] | place [on|off] | casts [on|off] | status  (/bms and /mrb still work)")
         Say("Rank upgrades are on by default. Lower ranks stay untouched when a higher rank is on your bars or pinned under Settings > Spell ranks.")
@@ -993,8 +1014,6 @@ Helper.help[#Helper.help + 1] = "/rtw spells [scan|on|off|multi|keep|place|statu
 -- `ours`: how many of ReadyToWork's own bar changes are running (rank upgrades, placements, profile loads).
 -- Slot and cursor events while it is above 0, or within OURS_GRACE seconds after, are ReadyToWork's, never
 -- "your edit" for bar profile auto-update. (Guessing from the cursor alone counted Spell ranks' own pickups.)
-local OURS_GRACE = 0.5
-local ours, oursUntil = 0, nil
 local function BeginOurs() ours = ours + 1 end
 local function EndOurs()
     ours = math.max(0, ours - 1)
@@ -1008,11 +1027,26 @@ Helper.BarTools = {
     BeginOurs = BeginOurs, EndOurs = EndOurs, Ours = Ours,
     SLOT_LIMIT = SLOT_LIMIT, Secret = Secret, Number = Number, Text = Text, IsTotemSlot = IsTotemSlot,
     Locked = Locked, Cursor = Cursor, TemporaryBar = TemporaryBar, Spell = Spell, Known = Known,
-    -- The highest rank you know of a spell, by name (nil when unknown, or two spells share a rank).
+    -- The highest rank you know of a spell, by name (nil when unknown, or two spells share a rank or unranked name).
     HighestKnown = function(name)
         if bookDirty and not BuildBook() then return nil end
         local family = families[name]
-        if family and not family.ambiguous then return family.highest end
+        if family then
+            if not family.ambiguous and family.highest and Known(family.highest.id) then
+                return family.highest
+            end
+            if family.ambiguous or not BuildBook() then return nil end
+            family = families[name]
+            return family and not family.ambiguous and family.highest and Known(family.highest.id)
+                and family.highest or nil
+        end
+        local single = uniqueByName[name]
+        if single then
+            if Known(single.id) then return single end
+            if not BuildBook() then return nil end
+            single = uniqueByName[name]
+            return single and Known(single.id) and single or nil
+        end
     end,
     -- Whether rank upgrades are on: then a higher rank of a saved spell counts as the same button.
     UpgradesOn = function() return ready == true and db ~= nil and db.enabled == true end,
@@ -1144,7 +1178,7 @@ driver:SetScript("OnEvent", function(self, event, arg1, arg2, guildPerk)
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
         if db.enabled and not Secret(arg1) and arg1 == "player" and db.castCheck then Request(false,nil,true) end
     elseif event == "CURSOR_CHANGED" then
-        if not running then
+        if not running and not Ours() then
             ownedCursorID = nil -- A later cursor change belongs to the user.
             if pending or #learnQueue > 0 then Request(false) end
         end
@@ -1171,9 +1205,11 @@ driver:SetScript("OnEvent", function(self, event, arg1, arg2, guildPerk)
         end
         if pending or #learnQueue > 0 then Request(false) end
     elseif event == "ACTIONBAR_SLOT_CHANGED" then
-        -- (the new spec's bars arriving keep the switch open, up to SPEC_LIMIT)
-        if Switching() then SpecSwitch() end
-        if (pending or #learnQueue > 0) and not running then Request(false) end
+        -- (the new spec's bars arriving keep the switch open, up to SPEC_LIMIT; ReadyToWork's own load bursts stay ignored)
+        if not running and not Ours() then
+            if Switching() then SpecSwitch() end
+            if pending or #learnQueue > 0 then Request(false) end
+        end
     else
         if event == "PLAYER_REGEN_ENABLED" and pushWaiting then pushWaiting = false; ApplyGamePush() end
         if pending or #learnQueue > 0 then Request(event == "UPDATE_SHAPESHIFT_FORM") end

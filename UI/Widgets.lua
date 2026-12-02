@@ -73,15 +73,17 @@ local SURFACE_FILES = {
   pill = { "pill_fill.png", "pill_border.png", 12, 6, 12, 6 },
 }
 
+local SHADOW_S, SHADOW_E = 28 / 64, 36 / 64
 local SHADOW_PARTS = {
-  { anchors = { { "BOTTOMRIGHT", "TOPLEFT" } }, w = true, h = true, tc = { 0, .25, 0, .25 } },
-  { anchors = { { "BOTTOMLEFT", "TOPRIGHT" } }, w = true, h = true, tc = { .75, 1, 0, .25 } },
-  { anchors = { { "TOPRIGHT", "BOTTOMLEFT" } }, w = true, h = true, tc = { 0, .25, .75, 1 } },
-  { anchors = { { "TOPLEFT", "BOTTOMRIGHT" } }, w = true, h = true, tc = { .75, 1, .75, 1 } },
-  { anchors = { { "BOTTOMLEFT", "TOPLEFT" }, { "BOTTOMRIGHT", "TOPRIGHT" } }, h = true, tc = { .25, .75, 0, .25 } },
-  { anchors = { { "TOPLEFT", "BOTTOMLEFT" }, { "TOPRIGHT", "BOTTOMRIGHT" } }, h = true, tc = { .25, .75, .75, 1 } },
-  { anchors = { { "TOPRIGHT", "TOPLEFT" }, { "BOTTOMRIGHT", "BOTTOMLEFT" } }, w = true, tc = { 0, .25, .25, .75 } },
-  { anchors = { { "TOPLEFT", "TOPRIGHT" }, { "BOTTOMLEFT", "BOTTOMRIGHT" } }, w = true, tc = { .75, 1, .25, .75 } },
+  { tl = { "TOPLEFT", -1, 1, 0, 0 },     br = { "TOPLEFT", 0, 0, 1, -1 },      tc = { 0, SHADOW_S, 0, SHADOW_S } },
+  { tl = { "TOPRIGHT", 0, 1, -1, 0 },    br = { "TOPRIGHT", 1, 0, 0, -1 },     tc = { SHADOW_E, 1, 0, SHADOW_S } },
+  { tl = { "BOTTOMLEFT", -1, 0, 0, 1 },  br = { "BOTTOMLEFT", 0, -1, 1, 0 },   tc = { 0, SHADOW_S, SHADOW_E, 1 } },
+  { tl = { "BOTTOMRIGHT", 0, 0, -1, 1 }, br = { "BOTTOMRIGHT", 1, -1, 0, 0 },  tc = { SHADOW_E, 1, SHADOW_E, 1 } },
+  { tl = { "TOPLEFT", 0, 1, 1, 0 },      br = { "TOPRIGHT", 0, 0, -1, -1 },    tc = { SHADOW_S, SHADOW_E, 0, SHADOW_S } },
+  { tl = { "BOTTOMLEFT", 0, 0, 1, 1 },   br = { "BOTTOMRIGHT", 0, -1, -1, 0 }, tc = { SHADOW_S, SHADOW_E, SHADOW_E, 1 } },
+  { tl = { "TOPLEFT", -1, 0, 0, -1 },    br = { "BOTTOMLEFT", 0, 0, 1, 1 },    tc = { 0, SHADOW_S, SHADOW_S, SHADOW_E } },
+  { tl = { "TOPRIGHT", 0, 0, -1, -1 },   br = { "BOTTOMRIGHT", 1, 0, 0, 1 },   tc = { SHADOW_E, 1, SHADOW_S, SHADOW_E } },
+  { tl = { "TOPLEFT", 0, 0, 1, -1 },     br = { "BOTTOMRIGHT", 0, 0, -1, 1 },  tc = { SHADOW_S, SHADOW_E, SHADOW_S, SHADOW_E } },
 }
 
 -- Shared animation loop for pill switches so idle widgets carry zero OnUpdate cost.
@@ -149,20 +151,23 @@ function W.Surface(parent, radius, fill, border, bgLayer, bgSubLevel)
   return bg, borderTex
 end
 
--- Soft 8-part outer drop shadow around `frame`.
+-- Soft 9-part rounded outer drop shadow around `frame`.
 function W.Shadow(frame, size, alpha)
-  size = size or 18
+  local ext = size or 18
   alpha = alpha or 0.55
+  local ins = math.floor(ext * 0.75 + 0.5)
+  local fw = (frame.GetWidth and frame:GetWidth()) or 0
+  local fh = (frame.GetHeight and frame:GetHeight()) or 0
+  local insX = (fw > 0) and math.min(ins, math.floor(fw * 0.45)) or ins
+  local insY = (fh > 0) and math.min(ins, math.floor(fh * 0.45)) or ins
   local parts = {}
   for i, spec in ipairs(SHADOW_PARTS) do
     local t = frame:CreateTexture(nil, "BACKGROUND", nil, -8)
     t:SetTexture(W.MEDIA .. "shadow.png")
     t:SetTexCoord(spec.tc[1], spec.tc[2], spec.tc[3], spec.tc[4])
-    for _, anchor in ipairs(spec.anchors) do
-      t:SetPoint(anchor[1], frame, anchor[2], 0, 0)
-    end
-    if spec.w then t:SetWidth(size) end
-    if spec.h then t:SetHeight(size) end
+    local tl, br = spec.tl, spec.br
+    t:SetPoint("TOPLEFT", frame, tl[1], tl[2] * ext + tl[4] * insX, tl[3] * ext + tl[5] * insY)
+    t:SetPoint("BOTTOMRIGHT", frame, br[1], br[2] * ext + br[4] * insX, br[3] * ext + br[5] * insY)
     t:SetVertexColor(1, 1, 1, alpha)
     parts[i] = t
   end
@@ -172,8 +177,8 @@ end
 -- Subtle vertical sheen near the top of an elevated surface.
 function W.TopSheen(parent, alpha)
   local sheen = parent:CreateTexture(nil, "ARTWORK", nil, -6)
-  sheen:SetPoint("TOPLEFT", 1, -1)
-  sheen:SetPoint("TOPRIGHT", -1, -1)
+  sheen:SetPoint("TOPLEFT", 8, -1)
+  sheen:SetPoint("TOPRIGHT", -8, -1)
   sheen:SetHeight(24)
   if sheen.SetGradient and CreateColor then
     sheen:SetColorTexture(1, 1, 1, 1)
@@ -308,6 +313,10 @@ function W.Style(button, style)
     W.SetColor(button.bg, unpack(W.colors.accentBgStrong))
     if button.border then W.SetColor(button.border, unpack(W.colors.accentBorder)) end
     button.label:SetTextColor(.90, .99, .95, 1)
+  elseif style == "info" then
+    W.SetColor(button.bg, .11, .23, .40, .82)
+    if button.border then W.SetColor(button.border, .35, .64, .98, .55) end
+    button.label:SetTextColor(.88, .95, 1, 1)
   elseif style == "danger" then
     W.SetColor(button.bg, unpack(W.colors.dangerBg))
     if button.border then W.SetColor(button.border, unpack(W.colors.dangerBorder)) end

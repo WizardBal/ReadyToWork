@@ -1,9 +1,9 @@
 local _, Helper = ...
 local Fan = Helper.FanLayout
 
--- ReadyToWork's one minimap button. Left-click fans out the other addons' minimap buttons (or, with the fan
--- off, opens the settings window); right-click opens the quick menu; Shift-click opens the settings window.
--- Drag moves it around the minimap (round or square); the mouse wheel pages through the fan.
+-- ReadyToWork's one minimap button. Left-click fans out the other addons' minimap buttons beside a
+-- connected Settings button (or, with the fan off or no addon buttons collected, opens Settings);
+-- right-click and Shift-click open the settings window. Drag moves it around the minimap; wheel pages.
 --
 -- The fan was the separate addon MinimapFan (0.2.2) until ReadyToWork 1.24.0, and had its own blue bag until
 -- 1.50.0, when it and ReadyToWork's brown settings bag became this one button. Its settings are
@@ -14,6 +14,9 @@ local entries, byButton = {}, {}
 local visible = {}          -- every collected button that is currently shown by its addon
 local shown = {}            -- the buttons on the current page, in fan order
 local db, buttonDb, launcher, launcherGlow, menu, escapeFrame, badge, badgeText, pageText
+local settingsBtn, settingsBg, settingsBorder, settingsLink
+local settingsState = { x = 0, y = 0, dir = "RIGHT", aligned = true, grow = 1, rest = nil }
+local SETTINGS_W, SETTINGS_H, SETTINGS_GAP, ORB_RADIUS, SETTINGS_HOVER_SCALE = 94, 26, 3, 16, 1.05
 local page, ready, pending, changing = 1, false, false, false
 local buttonRevision = 0
 local apply, refresh, scan, open, close, toggle, syncDriverUpdate
@@ -59,6 +62,7 @@ local function safe(frame)
 end
 local function checkFan(checkFrame)
     if not checkFrame(menu) or not checkFrame(launcher) or not checkFrame(escapeFrame) then return false end
+    if settingsBtn and not checkFrame(settingsBtn) then return false end
     for _, entry in ipairs(entries) do
         if not checkFrame(entry.slot) or (entry.active and not checkFrame(entry.button)) then return false end
     end
@@ -107,8 +111,103 @@ local function place(entry, x, y, scale, alpha)
     slot:SetAlpha(alpha)
 end
 
+local function placeSettings(x, y, scale, alpha)
+    if not settingsBtn then return end
+    settingsBtn:SetScale(scale)
+    settingsBtn:ClearAllPoints()
+    settingsBtn:SetPoint("CENTER", menu, "BOTTOMLEFT", x / scale, y / scale)
+    settingsBtn:SetAlpha(alpha)
+end
+
+local function paintSettings(hovered)
+    local W = Helper.Widgets
+    if settingsBorder and W and W.SetColor then
+        if hovered then
+            W.SetColor(settingsBg, .12, .44, .32, .92)
+            W.SetColor(settingsBorder, .28, .92, .68, .95)
+        else
+            W.SetColor(settingsBg, W.colors.card)
+            W.SetColor(settingsBorder, W.colors.accentBorder)
+        end
+    elseif settingsBg and settingsBg.SetColorTexture then
+        if hovered then
+            settingsBg:SetColorTexture(0.12, 0.44, 0.32, 0.92)
+        else
+            settingsBg:SetColorTexture(0.094, 0.101, 0.118, 0.98)
+        end
+    end
+end
+
+local SETTINGS_DIRS = {
+    { dir = "RIGHT", dx = ORB_RADIUS + SETTINGS_GAP + SETTINGS_W / 2, dy = 0, ux = 1, uy = 0 },
+    { dir = "LEFT",  dx = -(ORB_RADIUS + SETTINGS_GAP + SETTINGS_W / 2), dy = 0, ux = -1, uy = 0 },
+    { dir = "UP",    dx = 0, dy = ORB_RADIUS + SETTINGS_GAP + SETTINGS_H / 2, ux = 0, uy = 1 },
+    { dir = "DOWN",  dx = 0, dy = -(ORB_RADIUS + SETTINGS_GAP + SETTINGS_H / 2), ux = 0, uy = -1 },
+}
+
+-- Places the connected Settings pill cleanly beside the orb, away from the screen edge and fan slots.
+local function layoutSettings(points, originX, originY, left, bottom, view, bestAxis)
+    local iconOffsets = {}
+    for i, point in ipairs(points) do
+        iconOffsets[i] = { originX + point[1] - view.x, originY + point[2] - view.y }
+    end
+    local axis = bestAxis or math.pi
+    local cosAxis, sinAxis = math.cos(axis), math.sin(axis)
+    local best, bestScore = SETTINGS_DIRS[1], nil
+    for _, cand in ipairs(SETTINGS_DIRS) do
+        local cx, cy = view.x + cand.dx, view.y + cand.dy
+        local overflow = math.max(0, (4 + SETTINGS_W / 2) - cx)
+            + math.max(0, cx - (view.width - 4 - SETTINGS_W / 2))
+            + math.max(0, (4 + SETTINGS_H / 2) - cy)
+            + math.max(0, cy - (view.height - 4 - SETTINGS_H / 2))
+        local overlap = 0
+        for _, off in ipairs(iconOffsets) do
+            local ox = math.max(0, (SETTINGS_W / 2 + 23) - math.abs(cand.dx - off[1]))
+            local oy = math.max(0, (SETTINGS_H / 2 + 23) - math.abs(cand.dy - off[2]))
+            if ox > 0 and oy > 0 then
+                overlap = overlap + ox + oy
+            end
+        end
+        local align = cand.ux * cosAxis + cand.uy * sinAxis
+        local score = overflow * 100 + overlap * 50 + align
+        if not bestScore or score < bestScore - 0.0001 then
+            best, bestScore = cand, score
+        end
+    end
+
+    local minX, maxX = 4 + SETTINGS_W / 2, math.max(4 + SETTINGS_W / 2, view.width - 4 - SETTINGS_W / 2)
+    local minY, maxY = 4 + SETTINGS_H / 2, math.max(4 + SETTINGS_H / 2, view.height - 4 - SETTINGS_H / 2)
+    local cx = Fan.Clamp(view.x + best.dx, minX, maxX)
+    local cy = Fan.Clamp(view.y + best.dy, minY, maxY)
+    settingsState.x = cx - originX - left
+    settingsState.y = cy - originY - bottom
+    settingsState.dir = best.dir
+    settingsState.aligned = math.abs(cx - (view.x + best.dx)) < 2 and math.abs(cy - (view.y + best.dy)) < 2
+    settingsState.rest = nil
+
+    if settingsLink then
+        settingsLink:ClearAllPoints()
+        if best.dir == "RIGHT" then
+            settingsLink:SetSize(6, 2)
+            settingsLink:SetPoint("RIGHT", settingsBtn, "LEFT", 1, 0)
+        elseif best.dir == "LEFT" then
+            settingsLink:SetSize(6, 2)
+            settingsLink:SetPoint("LEFT", settingsBtn, "RIGHT", -1, 0)
+        elseif best.dir == "UP" then
+            settingsLink:SetSize(2, 6)
+            settingsLink:SetPoint("TOP", settingsBtn, "BOTTOM", 0, 1)
+        else
+            settingsLink:SetSize(2, 6)
+            settingsLink:SetPoint("BOTTOM", settingsBtn, "TOP", 0, -1)
+        end
+        settingsLink:SetShown(settingsState.aligned)
+    end
+end
+
 local function pointerInside()
-    return launcher:IsMouseOver() or menu:IsMouseOver(10, -10, -10, 10)
+    return launcher:IsMouseOver()
+        or menu:IsMouseOver(10, -10, -10, 10)
+        or (settingsBtn ~= nil and settingsBtn:IsShown() and settingsBtn:IsMouseOver(8, -8, -8, 8))
 end
 
 -- A context menu opened from a collected icon keeps the fan open.
@@ -156,6 +255,30 @@ local function animate(_, dt)
         end
     end
 
+    if settingsBtn and settingsBtn:IsShown() then
+        local t = 1
+        if state == "opening" then
+            t = Fan.Clamp(motion.elapsed / OPEN_TIME, 0, 1)
+            settled = settled and t >= 1
+        elseif state == "closing" then
+            t = 1 - Fan.Clamp(motion.elapsed / CLOSE_TIME, 0, 1)
+            settled = settled and t <= 0
+        end
+
+        local hovered = state == "open" and settingsBtn:IsMouseOver()
+        local goal = hovered and SETTINGS_HOVER_SCALE or 1
+        if not (state == "open" and settingsState.rest and math.abs(goal - settingsState.grow) < 0.002) then
+            settingsState.grow = settingsState.grow + (goal - settingsState.grow) * math.min(1, dt * 16)
+            local travel = state == "opening" and Fan.EaseOutBack(t) or Fan.EaseOutCubic(t)
+            placeSettings(
+                motion.fromX + (settingsState.x - motion.fromX) * travel,
+                motion.fromY + (settingsState.y - motion.fromY) * travel,
+                (0.7 + 0.3 * t) * settingsState.grow,
+                Fan.Clamp(t * 1.8, 0, 1))
+            settingsState.rest = state == "open" and math.abs(goal - settingsState.grow) < 0.002
+        end
+    end
+
     if state == "opening" and settled then
         motion.state, motion.away = "open", 0
     elseif state == "closing" and settled then
@@ -176,6 +299,12 @@ open = function()
     for _, entry in ipairs(shown) do
         entry.grow, entry.rest = 1, nil
         place(entry, motion.fromX, motion.fromY, 0.55, 0)
+    end
+    if settingsBtn then
+        paintSettings(false)
+        settingsState.grow, settingsState.rest = 1, nil
+        placeSettings(motion.fromX, motion.fromY, 0.7, 0)
+        settingsBtn:Show()
     end
     setLauncherActive(true)
     menu:Show()
@@ -468,7 +597,7 @@ local function present()
     local view = geometry()
     presentedView = view
     if not view then return end
-    local points, originX, originY, left, right, bottom, top = Fan.LayoutInView(count, view, db.style)
+    local points, originX, originY, left, right, bottom, top, bestAxis = Fan.LayoutInView(count, view, db.style)
     menu:ClearAllPoints()
     menu:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", originX + left, originY + bottom)
     menu:SetSize(right - left, top - bottom)
@@ -489,8 +618,13 @@ local function present()
     for _, entry in ipairs(entries) do
         if not onPage[entry] then entry.slot:Hide() end
     end
+    layoutSettings(points, originX, originY, left, bottom, view, bestAxis)
     pageText:SetText(pages > 1 and (page .. "/" .. pages) or "")
-    if #shown == 0 then close(true) end
+    if #shown == 0 then
+        close(true)
+    elseif settingsBtn and menu:IsShown() and motion.state == "open" then
+        placeSettings(settingsState.x, settingsState.y, settingsState.grow, 1)
+    end
 end
 
 refresh = function()
@@ -505,15 +639,20 @@ refresh = function()
     return true
 end
 
-toggle = function()
+toggle = function(fromCommand)
     if not Active() then Helper.OpenSettings(); return end
     if not safeFan() or not menu:IsShown() or motion.state == "closing" then
         if not refresh() then return end
     end
     if menu:IsShown() and motion.state ~= "closing" then close(); return end
     if #visible == 0 then
+        if not fromCommand then
+            if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(launcher) then GameTooltip:Hide() end
+            Helper.OpenSettings()
+            return
+        end
         say(combat() and "No collected buttons are available. The fan will check for buttons after combat."
-            or "No supported addon buttons found. Right-click to check again.")
+            or "No supported addon buttons found. Use /rtw fan scan to check again.")
         return
     end
     if GameTooltip:IsOwned(launcher) then GameTooltip:Hide() end
@@ -563,9 +702,70 @@ local function build()
     end)
     menu:SetScript("OnHide", function()
         motion.state = "closed"
+        if settingsBtn then
+            if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(settingsBtn) then GameTooltip:Hide() end
+            paintSettings(false)
+            settingsBtn:Hide()
+        end
+        settingsState.rest = nil
         if safe(escapeFrame) and escapeFrame:IsShown() then escapeFrame:Hide() end
         setLauncherActive(false)
         if syncDriverUpdate then syncDriverUpdate() end
+    end)
+
+    settingsBtn = CreateFrame("Button", "ReadyToWorkFanSettingsButton", menu)
+    settingsBtn:SetSize(SETTINGS_W, SETTINGS_H)
+    settingsBtn:SetFrameStrata("DIALOG")
+    settingsBtn:SetFrameLevel(menu:GetFrameLevel() + 2)
+    settingsBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    settingsBtn:Hide()
+    local W = Helper.Widgets
+    if W then
+        settingsBg, settingsBorder = W.Surface(settingsBtn, "pill", W.colors.card, W.colors.accentBorder)
+        W.Shadow(settingsBtn, 8, 0.42)
+        local settingsIcon = W.Icon(settingsBtn, "Interface\\Icons\\INV_Misc_Gear_01", 15)
+        settingsIcon:SetPoint("LEFT", 9, 0)
+        local settingsLabel = W.Font(settingsBtn, "small")
+        settingsLabel:SetPoint("LEFT", settingsIcon, "RIGHT", 6, 0)
+        settingsLabel:SetText("Settings")
+        settingsLabel:SetTextColor(unpack(W.colors.text))
+    else
+        settingsBg = settingsBtn:CreateTexture(nil, "BACKGROUND")
+        settingsBg:SetAllPoints()
+        settingsBg:SetColorTexture(0.094, 0.101, 0.118, 0.98)
+        local settingsIcon = settingsBtn:CreateTexture(nil, "ARTWORK")
+        settingsIcon:SetTexture("Interface\\Icons\\INV_Misc_Gear_01")
+        settingsIcon:SetSize(15, 15)
+        settingsIcon:SetPoint("LEFT", 9, 0)
+        local settingsLabel = settingsBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        settingsLabel:SetPoint("LEFT", settingsIcon, "RIGHT", 6, 0)
+        settingsLabel:SetText("Settings")
+    end
+    settingsLink = settingsBtn:CreateTexture(nil, "BORDER", nil, 0)
+    settingsLink:SetColorTexture(0.22, 0.84, 0.62, 0.65)
+    local TIP_ANCHORS = { RIGHT = "ANCHOR_RIGHT", LEFT = "ANCHOR_LEFT", UP = "ANCHOR_TOP", DOWN = "ANCHOR_BOTTOM" }
+    settingsBtn:SetScript("OnClick", function(self)
+        if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+        close(true)
+        Helper.OpenSettings()
+    end)
+    settingsBtn:SetScript("OnEnter", function(self)
+        paintSettings(true)
+        if GameTooltip and GameTooltip.SetOwner then
+            GameTooltip:SetOwner(self, TIP_ANCHORS[settingsState.dir] or "ANCHOR_RIGHT")
+            if GameTooltip.SetText then
+                GameTooltip:SetText("ReadyToWork Settings", 1, 1, 1)
+            else
+                GameTooltip:AddLine("ReadyToWork Settings")
+            end
+            GameTooltip:AddLine("Click to open ReadyToWork's settings window.", 1, 1, 1, true)
+            GameTooltip:AddLine("Right-click the minimap orb anytime to jump straight here.", 0.72, 0.78, 0.84, true)
+            GameTooltip:Show()
+        end
+    end)
+    settingsBtn:SetScript("OnLeave", function(self)
+        paintSettings(false)
+        if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
     end)
 
     launcher = CreateFrame("Button", "ReadyToWorkMinimapButton", Minimap)
@@ -617,10 +817,8 @@ local function build()
     badge:Hide()
     launcher:SetScript("OnClick", function(_, mouse)
         if GetTime() - lastDrag < 0.2 then return end
-        if mouse == "RightButton" then
-            close(true)
-            Helper.ShowMenu()
-        elseif IsShiftKeyDown() or not Active() then
+        if mouse == "RightButton" or IsShiftKeyDown() or not Active() then
+            if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(launcher) then GameTooltip:Hide() end
             close(true)
             Helper.OpenSettings()
         else
@@ -659,13 +857,12 @@ local function build()
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
         GameTooltip:AddLine("ReadyToWork")
         if Active() then
-            GameTooltip:AddLine("Left-click: open or close the fan of minimap buttons", 1, 1, 1)
+            GameTooltip:AddLine("Left-click: open or close the fan (with Settings button)", 1, 1, 1)
+            GameTooltip:AddLine("Right-click: settings window", 1, 1, 1)
             GameTooltip:AddLine("Mouse wheel: next page of the fan", 1, 1, 1)
         else
-            GameTooltip:AddLine("Left-click: settings window", 1, 1, 1)
+            GameTooltip:AddLine("Left-click or Right-click: settings window", 1, 1, 1)
         end
-        GameTooltip:AddLine("Right-click: quick menu", 1, 1, 1)
-        GameTooltip:AddLine("Shift-click: settings window", 1, 1, 1)
         if buttonDb and buttonDb.locked then
             GameTooltip:AddLine("Locked in place (unlock it on the Minimap buttons page)", 0.8, 0.8, 0.8)
         else
@@ -766,7 +963,7 @@ local function fanCommand(message)
     local command, argument = text:match("^(%S*)%s*(.-)$")
     command = command:lower()
     if command == "help" then
-        say("Click to open; drag to move; Escape to close; wheel over the launcher for more pages.")
+        say("Click to open; right-click or click Settings beside the fan for ReadyToWork settings; drag to move; Escape to close; wheel over the launcher for more pages.")
         say("/minifan (or /rtw fan) reset | off | on | scan | status | autoclose. Off restores the original addon buttons.")
         say("/minifan list shows what was collected. /minifan ignore <name> leaves a button on the minimap; /minifan include <name> takes it back.")
     elseif command=="customize" then Helper.OpenSettings("Minimap fan")
@@ -821,9 +1018,9 @@ local function fanCommand(message)
             say("'" .. argument .. "' is not on the ignore list. /minifan list shows it.")
         end
     elseif command == "reset" then
-        close(true); db.angle = 135; page = 1; positionLauncher(); refresh()
+        close(true); db.angle = 180; page = 1; positionLauncher(); refresh()
     elseif command == "" then
-        toggle()
+        toggle(true)
     else
         say("Use /minifan help for controls.")
     end
@@ -925,7 +1122,7 @@ Helper.help[#Helper.help + 1] = "/rtw fan [on|off|reset|scan|list|status|autoclo
 Helper.Feature(function()
     -- Two fans would fight over the same buttons: while the separate MinimapFan addon is still loaded, this
     -- one stays off and says why.
-    -- ReadyToWork's button is made either way: it opens the settings window and the quick menu.
+    -- ReadyToWork's button is made either way: it opens the settings window (and the fan).
     db, buttonDb = Helper.db.minimapFan, Helper.db.minimap
     local isLoaded = C_AddOns and C_AddOns.IsAddOnLoaded
     if isLoaded and isLoaded("MinimapFan") then
@@ -937,7 +1134,7 @@ Helper.Feature(function()
         SLASH_MINIMAPFAN1, SLASH_MINIMAPFAN2 = "/minifan", "/mmfan"
         SlashCmdList.MINIMAPFAN = fanCommand
     end
-    if type(db.angle) ~= "number" or db.angle ~= db.angle or math.abs(db.angle) == math.huge then db.angle = 135 end
+    if type(db.angle) ~= "number" or db.angle ~= db.angle or math.abs(db.angle) == math.huge then db.angle = 180 end
     db.angle = db.angle % 360
     if type(db.enabled) ~= "boolean" then db.enabled = true end
     if type(db.autoClose) ~= "boolean" then db.autoClose = true end
@@ -956,7 +1153,7 @@ Helper.commands.minimap = function(word)
     Helper.Toggle(buttonDb, word, "The minimap button is")
     Helper.RefreshLauncher()
     if buttonDb.enabled == false then
-        Helper.Print("/rtw settings, /rtw menu and ReadyToWork's key bindings still open everything. /rtw minimap on brings the button back.")
+        Helper.Print("/rtw settings and ReadyToWork's key bindings still open everything. /rtw minimap on brings the button back.")
     end
 end
 Helper.help[#Helper.help + 1] = "/rtw minimap [on|off] - show or hide the minimap button"

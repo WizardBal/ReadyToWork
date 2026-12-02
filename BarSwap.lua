@@ -2,9 +2,10 @@
 --   * ReadyToWork's own small box for naming a profile (save, rename) and confirming a delete. It is not one of
 --     Blizzard's shared popups, which can be blocked for the game's own use after an addon shows one.
 --   * The swap button, shown only if you switch it on: click it and your profiles fan out, the ones saved in
---     the spec you are in first, then your other spec's; click one to load it, or the last tile to save your
---     bars as a new profile. Once you change the bars after loading a profile, a tile above that one puts
---     your changes into it (the profile loaded on this spec only, whichever spec it was saved in). Alt-drag moves it; right-click opens the bar profile settings. Like the destroy button's
+--     the spec you are in first, then your other spec's; click one to load it, right-click one to copy, rename
+--     or delete it, or click the last tile to save your bars as a new profile. Once you change the bars after
+--     loading a profile, a tile above that one puts your changes into it (the profile loaded on this spec only,
+--     whichever spec it was saved in). Alt-drag moves it; right-click opens bar profile settings. Like the destroy button's
 --     fan, it folds away once the mouse has left it for 2 seconds. Each fan remembers the spec it was opened
 --     in: after a spec switch it closes, and a tile can't load onto the other spec.
 local _, Helper = ...
@@ -13,14 +14,17 @@ local TILE_WIDTH, TILE_HEIGHT, TILE_GAP = 204, 28, 5
 local OPEN_TIME, STAGGER = 0.16, 0.025   -- how the fan spreads out (as the destroy button's)
 local AWAY_SECONDS = 2                   -- the fan folds when the mouse has left it this long
 local MAX_TILES = 16                     -- the rest are in the menu
+local RESPEC_MAX_PROFILES = 6
 local ICON = "Interface\\Icons\\INV_Misc_Book_09"
 local CHECK = "|TInterface\\Buttons\\UI-CheckBox-Check:14:14|t"
 
 local UI = {}
 Helper.BarUI = UI
 local Bars, settings
-local box
+local box, respecCard
 local button, fan, tiles = nil, nil, {}
+local tileMenu
+local RefreshRespecCard
 local fanOpen, openedAt, awaySince, fanSettled, fanSpec, shownTiles = false, 0, nil, true, nil, 0
 
 local function Capital(text)
@@ -180,13 +184,6 @@ function UI.AskSaveNew()
     function(name) return Bars.SaveNew(name, spec) end)
 end
 
--- An update that would replace buttons you can't see here, or whose bars look like another profile (a crash
--- right after a load): a big, clear question naming what it would do, never a silent refusal. Its spec and
--- profile are fixed when asked.
-function UI.AskUpdate(spec, name, question)
-  Ask(question, "Update", nil, function() return Bars.UpdateActive(spec, name, true) end)
-end
-
 function UI.AskRename(name)
   local current = Bars.Exists(name)
   if not current then
@@ -195,6 +192,25 @@ function UI.AskRename(name)
   end
   Ask(('Rename the profile "%s" to:'):format(current), "Rename", current,
     function(new) return Bars.Rename(current, new) end)
+end
+
+function UI.AskCopy(name)
+  local current = Bars.Exists(name)
+  if not current then
+    Helper.Print(('There is no profile named "%s".'):format(tostring(name)))
+    return
+  end
+  local defaultName
+  for number = 1, 99 do
+    local tail = " (copy)" .. (number > 1 and (" " .. number) or "")
+    local candidate = current:sub(1, Bars.NAME_LIMIT - #tail) .. tail
+    if not Bars.Exists(candidate) then
+      defaultName = candidate
+      break
+    end
+  end
+  Ask(('Save a copy of "%s" as:'):format(current), "Copy", defaultName or current,
+    function(new) return Bars.Copy(current, new) end)
 end
 
 function UI.AskDelete(name)
@@ -282,8 +298,38 @@ local function ShowTileTooltip(tile)
     if entry.spec ~= fanSpec then
       GameTooltip:AddLine("It was saved in your other spec.", 1, 0.82, 0, true)
     end
+    GameTooltip:AddLine("Right-click: copy, rename, or delete.", 0.6, 0.6, 0.6)
   end
   GameTooltip:Show()
+end
+
+local function OpenTileMenu(profileName)
+  if not MenuUtil and C_AddOns and C_AddOns.LoadAddOn then
+    pcall(C_AddOns.LoadAddOn, "Blizzard_Menu")
+  end
+  if not (MenuUtil and MenuUtil.CreateContextMenu) then
+    return
+  end
+  tileMenu = MenuUtil.CreateContextMenu(UIParent, function(_, root)
+    if root.AddMenuReleasedCallback then
+      root:AddMenuReleasedCallback(function(released)
+        if released == tileMenu then tileMenu = nil end
+      end)
+    end
+    if root.SetMinimumWidth then root:SetMinimumWidth(160) end
+    root:CreateButton("Create a copy", function()
+      UI.CloseFan()
+      UI.AskCopy(profileName)
+    end)
+    root:CreateButton("Rename", function()
+      UI.CloseFan()
+      UI.AskRename(profileName)
+    end)
+    root:CreateButton("Delete", function()
+      UI.CloseFan()
+      UI.AskDelete(profileName)
+    end)
+  end)
 end
 
 local fanPage                         -- the fan's page when there are more profiles than tiles
@@ -328,10 +374,19 @@ local function TileFor(index)
     highlight:SetAllPoints()
     highlight:SetColorTexture(0.3, 0.55, 1, 0.25)
   end
-  tile:RegisterForClicks("LeftButtonUp")
-  tile:SetScript("OnClick", function(self)
+  tile:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  tile:SetScript("OnClick", function(self, mouse)
     local entry, spec = self.entry, fanSpec
     if not entry then
+      return
+    end
+    if mouse == "RightButton" then
+      if not entry.more and not entry.save and not entry.update then
+        if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then
+          GameTooltip:Hide()
+        end
+        OpenTileMenu(entry.name)
+      end
       return
     end
     if entry.more then
@@ -460,6 +515,7 @@ function UI.CloseFan()
     return
   end
   fanOpen = false
+  tileMenu = nil
   fan:Hide()
   for _, tile in ipairs(tiles) do
     if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(tile) then
@@ -505,6 +561,12 @@ local function FanUpdate()
   for index = 1, shownTiles do
     over = over or tiles[index]:IsMouseOver()
   end
+  if tileMenu then
+    local manager = Menu and Menu.GetManager and Menu.GetManager()
+    if not manager or not manager.GetOpenMenu or manager:GetOpenMenu() == tileMenu then
+      over = true
+    end
+  end
   if over then
     awaySince = nil
   else
@@ -525,14 +587,20 @@ local function ShowButtonTooltip(self)
   GameTooltip:SetText("Bar profiles")
   if name then
     GameTooltip:AddLine(("On %s: %s"):format(Bars.SpecName(spec), name), 1, 1, 1, true)
-    local _, count, held = Bars.Updatable(spec)
+    local _, count = Bars.Updatable(spec)
     if count and count > 0 then
       GameTooltip:AddLine(("You have changed %d slot%s since: the fan can update it."):format(count,
         count == 1 and "" or "s"), 1, 0.82, 0, true)
     end
-    if held and held > 0 then
-      GameTooltip:AddLine(("%d change%s in slots where %s keeps buttons that weren't on these bars: those stay as saved (/rtw bars update says which)."):format(
-        held, held == 1 and " is" or "s are", name), 1, 0.5, 0.25, true)
+    local pending = Bars.PendingSpells and Bars.PendingSpells(spec)
+    if pending and #pending > 0 then
+      local shown = {}
+      for index = 1, math.min(#pending, 4) do
+        shown[index] = pending[index].label
+      end
+      local suffix = #pending > 4 and (", +" .. (#pending - 4) .. " more") or ""
+      GameTooltip:AddLine(("Waiting to place once learned: %s%s."):format(table.concat(shown, ", "), suffix),
+        0.45, 0.85, 1, true)
     end
   elseif spec then
     GameTooltip:AddLine(("No profile loaded on %s yet."):format(Bars.SpecName(spec)), 1, 1, 1, true)
@@ -598,7 +666,7 @@ local function BuildButton()
   end)
   button:SetScript("OnEnter", ShowButtonTooltip)
   button:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  Helper.MakeMovable(button, "barProfiles", true, "BOTTOMLEFT", "BOTTOMLEFT", 250, 130)
+  Helper.MakeMovable(button, "barProfiles", true, "BOTTOM", "BOTTOM", 355, 155)
 
   fan = CreateFrame("Frame", nil, UIParent)
   fan:Hide()
@@ -614,10 +682,193 @@ local function BuildButton()
   end
 end
 
+-- Unobtrusive respec card: appears when a talent wipe or server reset auto-creates a new profile ----------
+
+local function MakeCardButton(parent, width, height, text, style)
+  local W = Helper.Widgets
+  local btn
+  if W then
+    btn = W.Button(parent, text or "", style)
+    btn:SetSize(width, height)
+    btn.SetText = function(self, t) self.label:SetText(t) end
+    btn.GetText = function(self) return self.label:GetText() end
+    btn.label:ClearAllPoints()
+    btn.label:SetPoint("LEFT", 8, 0)
+    btn.label:SetPoint("RIGHT", -8, 0)
+    btn.label:SetJustifyH("CENTER")
+    if btn.label.SetWordWrap then btn.label:SetWordWrap(false) end
+  else
+    btn = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+    btn:SetSize(width, height)
+    if text then btn:SetText(text) end
+  end
+  return btn
+end
+
+local function BuildRespecCard()
+  if respecCard then return end
+  local W = Helper.Widgets
+  local card = CreateFrame("Frame", "ReadyToWorkBarRespecCard", UIParent,
+    (not W and BackdropTemplateMixin) and "BackdropTemplate" or nil)
+  card:SetSize(304, 150)
+  card:SetFrameStrata("DIALOG")
+  card:SetToplevel(true)
+  card:SetMovable(true)
+  card:SetClampedToScreen(true)
+  card:EnableMouse(true)
+  card:RegisterForDrag("LeftButton")
+  card:SetScript("OnDragStart", function(self) self:StartMoving() end)
+  card:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
+  card:SetPoint("TOP", UIParent, "TOP", 0, -96)
+
+  card.Close = CreateFrame("Button", nil, card)
+  card.Close:SetSize(20, 20)
+  card.Close:SetPoint("TOPRIGHT", -10, -10)
+  card.Close:SetScript("OnClick", function()
+    Bars.ClearRespec()
+    card:Hide()
+  end)
+
+  if W then
+    W.Shadow(card, 14, .48)
+    card.bg, card.border = W.Surface(card, "lg", W.colors.window, W.colors.accentBorder)
+    W.TopSheen(card, .03)
+    local setDot, dot = W.Dot(card)
+    dot:SetPoint("TOPLEFT", 14, -15)
+    setDot(true)
+    local closeGlyph = W.Glyph(card.Close, "icon_close.png", 10, W.colors.dim)
+    closeGlyph:SetPoint("CENTER")
+    card.Title = W.Font(card, "heading")
+    card.Title:SetPoint("LEFT", dot, "RIGHT", 6, 0)
+    card.Title:SetPoint("RIGHT", card.Close, "LEFT", -6, 0)
+    card.Subtitle = W.Font(card, "small")
+    card.Subtitle:SetPoint("TOPLEFT", 14, -34)
+    card.Subtitle:SetWidth(276)
+    if card.Subtitle.SetWordWrap then card.Subtitle:SetWordWrap(true) end
+    card.Hint = W.Font(card, "dim")
+    card.Hint:SetWidth(276)
+    if card.Hint.SetWordWrap then card.Hint:SetWordWrap(true) end
+  else
+    if card.SetBackdrop then
+      card:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        edgeSize = 14, insets = { left = 4, right = 4, top = 4, bottom = 4 } })
+      card:SetBackdropColor(0.05, 0.05, 0.08, 0.95)
+    end
+    local closeText = card.Close:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    closeText:SetPoint("CENTER")
+    closeText:SetText("x")
+    card.Title = card:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    card.Title:SetPoint("TOPLEFT", 14, -12)
+    card.Title:SetPoint("RIGHT", card.Close, "LEFT", -6, 0)
+    card.Subtitle = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    card.Subtitle:SetPoint("TOPLEFT", 14, -32)
+    card.Subtitle:SetWidth(276)
+    card.Hint = card:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    card.Hint:SetWidth(276)
+  end
+
+  card.ProfileButtons = {}
+  for i = 1, RESPEC_MAX_PROFILES do
+    local pbtn = MakeCardButton(card, 134, 24, "", nil)
+    pbtn:Hide()
+    pbtn:SetScript("OnClick", function(self)
+      if self.profileKey and self.targetSpec then
+        Bars.FinishRespecLoad(self.profileKey, self.targetSpec)
+      end
+    end)
+    card.ProfileButtons[i] = pbtn
+  end
+
+  card.NewBtn = MakeCardButton(card, 276, 26, "+ Name new profile", "primary")
+  card.NewBtn:SetScript("OnClick", function()
+    local session = Bars.RespecState()
+    if not session then
+      card:Hide()
+      return
+    end
+    Ask(('Name your new profile (replaces "%s"):'):format(session.newName), "Save", "",
+      function(name) return Bars.FinishRespecRename(name) end)
+  end)
+
+  card:Hide()
+  respecCard = card
+end
+
+RefreshRespecCard = function()
+  local session, unspent
+  if Bars.RespecState then
+    local respecSession, _, left = Bars.RespecState()
+    session, unspent = respecSession, left
+  end
+  if not session or not settings or not settings.enabled or Bars.ActiveSpec() ~= session.spec then
+    if respecCard then respecCard:Hide() end
+    return
+  end
+  BuildRespecCard()
+  local card = respecCard
+  card.Title:SetText(session.reason == "reset" and "Server talent reset" or "Talents reset")
+  card.Subtitle:SetText(('"%s" saved safely · auto-updating "%s"'):format(session.oldName, session.newName))
+  if type(unspent) == "number" and unspent > 0 then
+    card.Hint:SetText(("Spend your talents (%d left), then load a saved profile or click + to name this one."):format(unspent))
+  else
+    card.Hint:SetText("Pick a saved profile to load, or click + to name this new profile.")
+  end
+
+  local subH = card.Subtitle.GetStringHeight and card.Subtitle:GetStringHeight() or 14
+  if subH < 12 then subH = 14 end
+  local hintY = -(34 + subH + 6)
+  card.Hint:ClearAllPoints()
+  card.Hint:SetPoint("TOPLEFT", 14, hintY)
+  local hintH = card.Hint.GetStringHeight and card.Hint:GetStringHeight() or 24
+  if hintH < 12 then hintH = 24 end
+  local topY = -hintY + hintH + 10
+
+  local own, other = Bars.Profiles(session.spec)
+  local choices = {}
+  for _, list in ipairs({ own, other }) do
+    for _, entry in ipairs(list) do
+      if entry.key ~= session.newKey then
+        choices[#choices + 1] = entry
+      end
+    end
+  end
+
+  local shown = math.min(#choices, RESPEC_MAX_PROFILES)
+  for i = 1, RESPEC_MAX_PROFILES do
+    local pbtn = card.ProfileButtons[i]
+    local entry = i <= shown and choices[i] or nil
+    if entry then
+      pbtn.profileKey = entry.key
+      pbtn.targetSpec = session.spec
+      pbtn:SetText(entry.name)
+      local col = (i - 1) % 2
+      local row = math.floor((i - 1) / 2)
+      pbtn:ClearAllPoints()
+      pbtn:SetPoint("TOPLEFT", 14 + col * 142, -(topY + row * 30))
+      pbtn:Show()
+    else
+      pbtn.profileKey = nil
+      pbtn.targetSpec = nil
+      pbtn:Hide()
+    end
+  end
+
+  local rows = math.ceil(shown / 2)
+  local newY = topY + (rows > 0 and (rows * 30 + 6) or 2)
+  card.NewBtn:ClearAllPoints()
+  card.NewBtn:SetPoint("TOPLEFT", 14, -newY)
+  card:SetHeight(newY + 40)
+  card:Show()
+  card:Raise()
+end
+
 -- Shows or hides the button and names the profile loaded on this spec. A fan opened in another spec closes.
 function UI.Refresh()
   if not button then
     return
+  end
+  if respecCard or (Bars.RespecState and Bars.RespecState()) then
+    RefreshRespecCard()
   end
   local show = settings.enabled and settings.button
   button:SetShown(show)
@@ -637,7 +888,7 @@ function UI.Refresh()
   if not settings.buttonHint then
     -- Said once, the first time the button appears.
     settings.buttonHint = true
-    if settings.reportChat then
+    if settings.reportChat and not (Helper.ChatMuted and Helper.ChatMuted()) then
       Helper.Print("Click the blue book button to switch bar profiles. Right-click it for bar profile settings, Alt-drag to move it.")
     end
   end
@@ -660,6 +911,8 @@ Helper.Feature(function()
     UI.Refresh()
     if Helper.RefreshSettings then Helper.RefreshSettings("Bar profiles") end
   end
+  Bars.onRespec = RefreshRespecCard
+  Bars.onRespecUpdate = RefreshRespecCard
   Helper.On("PLAYER_ENTERING_WORLD", function(initialLogin, reloadingUI)
     if initialLogin or reloadingUI then UI.Refresh() end
   end)
