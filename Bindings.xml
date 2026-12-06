@@ -4,4 +4,7 @@
 	<Binding name="READYTOWORK_TALK_SKIP" category="ReadyToWork">ReadyToWork_Binding("talk skip")</Binding>
 	<Binding name="READYTOWORK_TALK_ACCEPT" category="ReadyToWork">ReadyToWork_Binding("talk accept")</Binding>
 	<Binding name="READYTOWORK_TALK_TURNIN" category="ReadyToWork">ReadyToWork_Binding("talk turnin")</Binding>
+	<Binding name="READYTOWORK_LOOT_NEED" category="ReadyToWork">ReadyToWork_Binding("loot need")</Binding>
+	<Binding name="READYTOWORK_LOOT_GREED" category="ReadyToWork">ReadyToWork_Binding("loot greed")</Binding>
+	<Binding name="READYTOWORK_LOOT_PASS" category="ReadyToWork">ReadyToWork_Binding("loot pass")</Binding>
 </Bindings>

@@ -31,6 +31,8 @@ local END_DELAY = 1.5   -- a conversation has ended when no dialogue or quest wi
 local ITEM_START_DELAY = 0.25
 local ITEM_RESUME_DELAY = 0.15
 local ITEM_USE_TIMEOUT = 2.0
+local DETAIL_LOAD_TIMEOUT = 2.0
+local AUTO_DETAIL_WINDOW = 1.0
 local WARBOUND_BINDS = { [7] = true, [8] = true, [9] = true }
 local DENY = { "unlearn", "reset", "home", "bind", "teleport", "duel", "buy", "purchase", "cost" }
 local SWITCHES = {
@@ -46,6 +48,7 @@ for _, switch in ipairs(SWITCHES) do BY_WORD[switch.word] = switch end
 
 local settings
 local steps, paused, seen, tried = 0, false, {}, {}
+local seenTrivial, pendingDetail, detailToken, autoDetail = {}, nil, 0, nil
 local last          -- the last conversation event, to act on at once when a switch is turned on mid-talk
 local strip
 local endToken = 0
@@ -89,7 +92,7 @@ local function Step()
 end
 
 local function Ended()
-  steps, paused, seen, tried, last = 0, false, {}, {}, nil
+  steps, paused, seen, tried, seenTrivial, pendingDetail, autoDetail, last = 0, false, {}, {}, {}, nil, nil, nil
 end
 
 -- A window closed: the conversation is over unless another window follows soon (handing in a quest from a
@@ -110,6 +113,107 @@ end
 
 local function Wanted(trivial, ignored)
   return not Plain(ignored) and (settings.acceptGrey or not Plain(trivial))
+end
+
+local function MarkTrivial(questID, title)
+  if type(questID) == "number" and questID > 0 then
+    seenTrivial[questID] = true
+  end
+  if type(title) == "string" and title ~= "" then
+    seenTrivial["title:" .. title] = true
+  end
+end
+
+local function DetailQuestTrivial(questID, forceLoaded, title)
+  if type(questID) == "number" and questID > 0 and seenTrivial[questID] == true then
+    return true
+  end
+  if type(title) == "string" and title ~= "" and seenTrivial["title:" .. title] == true then
+    return true
+  end
+  if type(questID) ~= "number" or questID <= 0 then return false end
+  local isTrivialFn = type(C_QuestLog) == "table" and rawget(C_QuestLog, "IsQuestTrivial") or nil
+  local getDiffFn = type(C_PlayerInfo) == "table" and rawget(C_PlayerInfo, "GetContentDifficultyQuestForPlayer") or nil
+  if type(isTrivialFn) ~= "function" and type(getDiffFn) ~= "function" then
+    return false
+  end
+  local haveDataFn = _G.HaveQuestData
+  local loaded = forceLoaded == true or type(haveDataFn) ~= "function" or Plain(Call(haveDataFn, questID)) == true
+  if not loaded then
+    if type(isTrivialFn) == "function" and Plain(Call(isTrivialFn, questID)) == true then
+      return true
+    end
+    return nil
+  end
+  if type(isTrivialFn) == "function" then
+    local trivial = Plain(Call(isTrivialFn, questID))
+    if type(trivial) == "boolean" then return trivial end
+  end
+  if type(getDiffFn) == "function" then
+    local diff = Plain(Call(getDiffFn, questID))
+    if type(diff) == "number" then
+      local enumTbl = type(Enum) == "table" and rawget(Enum, "RelativeContentDifficulty") or nil
+      local trivialVal = type(enumTbl) == "table" and rawget(enumTbl, "Trivial") or 0
+      return diff == trivialVal
+    end
+  end
+  return false
+end
+
+local function ListQuestTrivial(flag, questID, greetIndex, title)
+  if Plain(flag) == true then return true end
+  if greetIndex and type(_G.IsAvailableQuestTrivial) == "function"
+      and Plain(Call(_G.IsAvailableQuestTrivial, greetIndex)) == true then
+    return true
+  end
+  if DetailQuestTrivial(questID, false, title) == true then
+    return true
+  end
+  return false
+end
+
+local function CurrentQuestNPC()
+  return Plain(Call(_G.UnitGUID, "questnpc")) or Plain(Call(_G.UnitGUID, "npc"))
+end
+
+local function MarkAutoDetail(source, questID, title)
+  autoDetail = {
+    source = source,
+    questID = type(questID) == "number" and questID > 0 and questID or nil,
+    title = type(title) == "string" and title ~= "" and title or nil,
+    npcGUID = CurrentQuestNPC(),
+    at = Call(GetTime) or 0,
+  }
+end
+
+local function IsFreshAutoDetail(marker)
+  if not marker then return false end
+  local now = Call(GetTime) or 0
+  local at = marker.at or 0
+  if now < at or (now - at) > AUTO_DETAIL_WINDOW then return false end
+  local currentNPC = CurrentQuestNPC()
+  if marker.npcGUID and currentNPC and marker.npcGUID ~= currentNPC then
+    return false
+  end
+  return true
+end
+
+local function DeclineAutoGrey(questID, title)
+  MarkTrivial(questID, title)
+  if type(questID) == "number" and questID > 0 then
+    tried[questID] = true
+  end
+  if type(title) == "string" and title ~= "" then
+    tried["avail:" .. title] = true
+  end
+  if Call(QuestGetAutoAccept) then return end
+  last = nil
+  Step()
+  if type(_G.DeclineQuest) == "function" then
+    Call(_G.DeclineQuest)
+  elseif type(_G.CloseQuest) == "function" then
+    Call(_G.CloseQuest)
+  end
 end
 
 -- Dialogue windows -------------------------------------------------------------------------------------------
@@ -146,9 +250,27 @@ end
 
 local function OnGossip()
   last = OnGossip
+  pendingDetail = nil
+  autoDetail = nil
   if not Ready() then return end
   local G = C_GossipInfo
   if not G then return end
+  local pickID, pickTitle
+  if settings.accept then
+    for _, quest in ipairs(Call(G.GetAvailableQuests) or {}) do
+      local id = Plain(quest.questID)
+      if id then
+        local title = Plain(quest.title)
+        local trivial = ListQuestTrivial(quest.isTrivial, id, nil, title)
+        if trivial then
+          MarkTrivial(id, title)
+        end
+        if not pickID and Wanted(trivial, quest.isIgnored) and not tried[id] then
+          pickID, pickTitle = id, title
+        end
+      end
+    end
+  end
   if settings.turnIn then
     for _, quest in ipairs(Call(G.GetActiveQuests) or {}) do
       local id = Plain(quest.questID)
@@ -157,13 +279,12 @@ local function OnGossip()
       end
     end
   end
-  if settings.accept then
-    for _, quest in ipairs(Call(G.GetAvailableQuests) or {}) do
-      local id = Plain(quest.questID)
-      if id and Wanted(quest.isTrivial, quest.isIgnored) and not tried[id] then
-        tried[id] = true; Step(); G.SelectAvailableQuest(id); return
-      end
-    end
+  if pickID then
+    tried[pickID] = true
+    MarkAutoDetail("list", pickID, pickTitle)
+    Step()
+    G.SelectAvailableQuest(pickID)
+    return
   end
   if settings.skip then
     local option = Talk.SkipChoice()
@@ -180,24 +301,44 @@ end
 
 local function OnGreeting()
   last = OnGreeting
+  pendingDetail = nil
+  autoDetail = nil
   if not Ready() then return end
+  local pickIndex, pickID, pickQID, pickTitle
+  if settings.accept then
+    for i = 1, Call(GetNumAvailableQuests) or 0 do
+      local trivial, _, _, _, questID = Call(GetAvailableQuestInfo, i)
+      local qid = Plain(questID)
+      local title = Plain(Call(_G.GetAvailableTitle, i))
+      local isTrivial = ListQuestTrivial(trivial, qid, i, title)
+      if isTrivial then
+        MarkTrivial(qid, title)
+      end
+      if not pickIndex then
+        local id = qid or (type(title) == "string" and title ~= "" and ("avail:" .. title)) or ("available" .. i)
+        if Wanted(isTrivial) and not tried[id] then
+          pickIndex, pickID, pickQID, pickTitle = i, id, qid, title
+        end
+      end
+    end
+  end
   if settings.turnIn then
     for i = 1, Call(GetNumActiveQuests) or 0 do
-      local _, complete = Call(GetActiveTitle, i)
-      local id = Plain(Call(GetActiveQuestID, i)) or ("active" .. i)
+      local activeTitle, complete = Call(GetActiveTitle, i)
+      activeTitle = Plain(activeTitle)
+      local qid = Plain(Call(GetActiveQuestID, i))
+      local id = qid or (type(activeTitle) == "string" and activeTitle ~= "" and ("active:" .. activeTitle)) or ("active" .. i)
       if Plain(complete) and not tried[id] then
         tried[id] = true; Step(); SelectActiveQuest(i); return
       end
     end
   end
-  if settings.accept then
-    for i = 1, Call(GetNumAvailableQuests) or 0 do
-      local trivial, _, _, _, questID = Call(GetAvailableQuestInfo, i)
-      local id = Plain(questID) or ("available" .. i)
-      if Wanted(trivial) and not tried[id] then
-        tried[id] = true; Step(); SelectAvailableQuest(i); return
-      end
-    end
+  if pickIndex then
+    tried[pickID] = true
+    MarkAutoDetail("list", pickQID, pickTitle)
+    Step()
+    SelectAvailableQuest(pickIndex)
+    return
   end
 end
 
@@ -589,13 +730,16 @@ local function SharedQuestGiver()
   return false, nil
 end
 
-local function AcceptDetailQuest(fromLink, fromPopup, questID, sharedBy)
+local function AcceptDetailQuest(fromLink, fromPopup, questID, sharedBy, fromNPC)
   if Call(QuestFlagsPVP) then
     Say(("%s flags you for PvP: accept it yourself if you want it."):format(Title()))
     return false
   end
   local title = Title()
   last = nil
+  if fromNPC then
+    MarkAutoDetail("accept")
+  end
   Step()
   if Call(QuestGetAutoAccept) then
     AcknowledgeAutoAcceptQuest()
@@ -617,6 +761,9 @@ end
 
 local function OnDetail(startItemID)
   last = function() OnDetail(startItemID) end
+  pendingDetail = nil
+  local currentAuto = autoDetail
+  autoDetail = nil
   local questID = Plain(Call(_G.GetQuestID))
   if startItemID and startItemID ~= 0 then
     if settings.enabled and settings.acceptItems and not (paused or Call(IsShiftKeyDown) == true) then
@@ -694,7 +841,63 @@ local function OnDetail(startItemID)
 
   if not settings.accept or not Ready() then return end
   if Call(QuestGetAutoAccept) and Call(QuestIsFromAreaTrigger) then return end -- ditto
-  AcceptDetailQuest(nil, false, questID)
+  local title = Plain(Call(GetTitleText))
+  local fromAuto = IsFreshAutoDetail(currentAuto)
+  if not settings.acceptGrey then
+    local trivial = DetailQuestTrivial(questID, false, title)
+    if trivial == true then
+      MarkTrivial(questID, title)
+      if fromAuto then
+        DeclineAutoGrey(questID, title)
+      end
+      return
+    end
+    if trivial == nil then
+      local reqFn = type(C_QuestLog) == "table" and rawget(C_QuestLog, "RequestLoadQuestByID") or nil
+      if type(reqFn) == "function" then
+        detailToken = detailToken + 1
+        local pending = { questID = questID, title = title, auto = fromAuto, token = detailToken }
+        pendingDetail = pending
+        Call(reqFn, questID)
+        if pendingDetail == pending then
+          local tok = pending.token
+          C_Timer.After(DETAIL_LOAD_TIMEOUT, function()
+            if pendingDetail and pendingDetail.token == tok then
+              pendingDetail = nil
+            end
+          end)
+        end
+      end
+      return
+    end
+  end
+  AcceptDetailQuest(nil, false, questID, nil, true)
+end
+
+local function OnQuestDataLoadResult(loadedID, success)
+  if not pendingDetail then return end
+  local qid = Plain(loadedID)
+  if type(qid) ~= "number" or qid ~= pendingDetail.questID then return end
+  local pending = pendingDetail
+  pendingDetail = nil
+  if Plain(success) ~= true then return end
+  if not settings.accept or not Ready() then return end
+  if _G.QuestFrame and not IsPanelShown(_G.QuestFrame) then return end
+  if Plain(Call(_G.GetQuestID)) ~= qid then return end
+  if Call(QuestGetAutoAccept) and Call(QuestIsFromAreaTrigger) then return end
+  if not settings.acceptGrey then
+    local trivial = DetailQuestTrivial(qid, true, pending.title)
+    if trivial ~= false then
+      if trivial == true then
+        MarkTrivial(qid, pending.title)
+        if pending.auto then
+          DeclineAutoGrey(qid, pending.title)
+        end
+      end
+      return
+    end
+  end
+  AcceptDetailQuest(nil, false, qid, nil, true)
 end
 
 local function QuestLogFull()
@@ -746,6 +949,8 @@ end
 
 local function OnProgress()
   last = OnProgress
+  pendingDetail = nil
+  autoDetail = nil
   if not settings.turnIn or not Ready() then return end
   if not Call(IsQuestCompletable) or Costs() then return end
   Step()
@@ -754,6 +959,8 @@ end
 
 local function OnComplete()
   last = OnComplete
+  pendingDetail = nil
+  autoDetail = nil
   if not settings.turnIn or not Ready() or Costs() then return end
   local choices = Plain(Call(GetNumQuestChoices)) or 0
   if choices > 1 then
@@ -761,6 +968,7 @@ local function OnComplete()
     return
   end
   local title = Title()
+  MarkAutoDetail("turnin")
   Step()
   GetQuestReward(choices == 1 and 1 or 0)
   Say("Turned in " .. title .. ".")
@@ -1165,7 +1373,9 @@ Helper.Feature(function()
   Helper.On("QUEST_PROGRESS", function() Hosted(QuestFrame); OnProgress() end)
   Helper.On("QUEST_COMPLETE", function() Hosted(QuestFrame); OnComplete(); RefreshRewardBadges() end)
   Helper.On("QUEST_ACCEPT_CONFIRM", function(senderName, questTitle) OnAcceptConfirm(senderName, questTitle) end)
+  Helper.On("QUEST_DATA_LOAD_RESULT", function(questID, success) OnQuestDataLoadResult(questID, success) end)
   Helper.On("QUEST_FINISHED", function()
+    pendingDetail = nil
     HideRewardBadges()
     MaybeEnded()
     Talk.Refresh()
@@ -1269,6 +1479,10 @@ Helper.Feature(function()
     elseif word == "grey" and (arg == "on" or arg == "off") then
       settings.acceptGrey = arg == "on"
       Helper.Print("Accepting grey (low-level) quests " .. arg .. ".")
+      if settings.acceptGrey and settings.enabled and settings.accept
+          and (IsPanelShown(GossipFrame) or IsPanelShown(QuestFrame)) and last then
+        last()
+      end
     elseif word == "chat" and (arg == "on" or arg == "off") then
       settings.chat = arg == "on"
       Helper.Print("Chat lines for accepted and handed-in quests " .. arg .. ".")

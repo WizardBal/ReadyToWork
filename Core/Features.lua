@@ -190,7 +190,7 @@ end
 
 Helper.generalTips = {
   ["Open settings window"] = "Opens the full ReadyToWork settings window.",
-  ["Reset positions"] = "Puts the flight timer, destroy button and bar swap button back where they started.",
+  ["Reset positions"] = "Puts the flight timer, destroy button, bar swap button and loot roll window back where they started.",
   ["Introduction"] = "What ReadyToWork does, in a few lines.",
   ["Unlock frames"] = "Outlines every ReadyToWork frame on screen so you can drag, resize or reset it. Click Done, press Escape or type /rtw unlock again to finish.",
   ["Move frames"] = "Outlines every ReadyToWork frame on screen so you can drag, resize or reset it. Click Done, press Escape or type /rtw unlock again to finish.",
@@ -753,11 +753,12 @@ Declare{
   description = "Keeps your bars on the highest rank of each spell, and places new spells.",
   rowTip = "Keeps your action bars on the highest rank of each spell you know, and places newly learned spells in empty slots.",
   -- enabled: upgrade bar spells to the highest rank known. autoPlace: put newly learned spells in empty bar
-  -- slots. blockGamePush stays on silently by default so switching specs doesn't re-push dropped spells.
+  -- slots. placeFormBars: route form/stance-locked spells to their own bonus bar(s). blockGamePush stays on
+  -- silently by default so switching specs doesn't re-push dropped spells.
   -- keepLowerMulti: keep lower ranks untouched when a higher rank of the same spell is also on the bars.
   -- keepRanks: [spellID] = label for specific downranked spells pinned individually.
-  defaults = { enabled = true, autoPlace = true, reportChanges = false, keepLowerMulti = true, keepRanks = {} },
-  prefs = { "enabled", "autoPlace", "reportChanges", "keepLowerMulti", "keepRanks" },
+  defaults = { enabled = true, autoPlace = true, placeFormBars = true, reportChanges = false, keepLowerMulti = true, keepRanks = {} },
+  prefs = { "enabled", "autoPlace", "placeFormBars", "reportChanges", "keepLowerMulti", "keepRanks" },
   noReset = { keepRanks = true },
   status = function(db)
     return { db.enabled and "Upgrading bar spells" or "Rank upgrades off",
@@ -782,6 +783,10 @@ Declare{
   options = {
     { type = "toggle", key = "autoPlace", label = "Place new spells", cmd = "place",
       tip = "Puts spells new to this character in empty bar slots. Spells you had before, or that come back with a spec switch, stay off." },
+    { type = "toggle", key = "placeFormBars", label = "Place form/stance spells on their own bar", cmd = "formbars",
+      sub = true, requires = "Place new spells",
+      enabled = function(db) return db.autoPlace == true end,
+      tip = "Places newly learned Druid form spells, Warrior stance spells, and any other form-locked spells whose form pages Bar 1 onto their own form/stance bar (and onto every matching bar for multi-form spells), and keeps unshifted Druid caster spells on your Caster bar even if trained while shifted." },
     { type = "toggle", key = "keepLowerMulti", label = "Keep lower ranks when higher rank is on bars", cmd = "multi",
       tip = "When the same spell appears on your bars at two or more different ranks (such as max-rank Healing Wave and Rank 4), only the highest rank on your bars upgrades." },
     { type = "toggle", key = "reportChanges", label = "Report in chat",
@@ -961,9 +966,9 @@ Declare{
   key = "gather", title = "Gather tooltips", oldTitle = "Gathering skill", command = "gather",
   icon = "Trade_Herbalism", group = "World", section = true,
   description = "Shows required gathering skill on herb, ore, chest, pool, and corpse tooltips.",
-  rowTip = "Hover a herb, ore vein, locked chest, fishing pool or skinnable corpse: its tooltip shows the skill it needs beside yours, colored like a recipe. Auto mode shows only the skills your character has trained, or switch to Custom selection to pick kinds manually.",
-  defaults = { enabled = true, mode = "auto", herbs = true, ore = true, corpses = true, chests = true, fishing = true },
-  prefs = { "enabled", "mode", "herbs", "ore", "corpses", "chests", "fishing" },
+  rowTip = "Hover a herb, ore vein, locked chest, fishing pool or skinnable corpse: by default its tooltip shows the skill needed in red only when your skill is too low. Turn on Show all skill levels to also see orange, yellow, green, and gray bands.",
+  defaults = { enabled = true, mode = "auto", showAll = false, herbs = true, ore = true, corpses = true, chests = true, fishing = true },
+  prefs = { "enabled", "mode", "showAll", "herbs", "ore", "corpses", "chests", "fishing" },
   status = function()
     return Helper.Gather and Helper.Gather.Status() or {}
   end,
@@ -974,7 +979,7 @@ Declare{
     local raw = Helper.Gather and Helper.Gather.StatusChips and Helper.Gather.StatusChips() or {}
     local chips = {}
     for _, chip in ipairs(raw) do
-      if chip.label ~= "Mode" then
+      if chip.label ~= "Mode" and chip.label ~= "Showing" then
         chips[#chips + 1] = chip
       end
     end
@@ -987,6 +992,8 @@ Declare{
         { "auto", "Auto (trained skills)" },
         { "custom", "Custom selection" },
       } },
+    { type = "toggle", key = "showAll", label = "Show all skill levels", cmd = "all",
+      tip = "By default, tooltips only appear in red when your skill is too low to gather something. Turn this on to also show orange, yellow, green, and gray skill-up bands." },
     { type = "toggle", key = "herbs", label = "Herbs", cmd = "herbs",
       requires = "Custom selection",
       when = function(db) return db.mode == "custom" end,
@@ -1012,7 +1019,7 @@ Declare{
       when = function(db) return db.mode == "custom" end,
       enabled = function(db) return db.mode == "custom" end,
       tip = "Fishing pools show the Fishing this zone needs (below it nothing bites) and the skill at which every catch is sure." },
-    { type = "note", text = "Colors work like recipes: red, you can't yet; orange, a skill-up every time; yellow and green, less often; gray, no more skill-ups. For fishing: red, nothing is caught; yellow, some get away; green, every catch is sure." },
+    { type = "note", text = "Default shows red lines only when your skill is too low. With Show all skill levels on, colors work like recipes: red, you can't yet; orange, a skill-up every time; yellow and green, less often; gray, no more skill-ups. For fishing: red, nothing is caught; yellow, some get away; green, every catch is sure." },
   },
 }
 
@@ -1121,6 +1128,105 @@ Declare{
   },
   apply = function(changed)
     if Helper.RefreshFan then Helper.RefreshFan(changed.angle) end
+  end,
+}
+
+local function LootRollStats(db)
+  local h = type(db and db.history) == "table" and db.history or {}
+  local items = type(h.items) == "table" and h.items or {}
+  local won = 0
+  for _, item in ipairs(items) do
+    if type(item) == "table" and item.winnerIsMe then won = won + 1 end
+  end
+  return h.dungeon, #items, won
+end
+
+local function LootRollChips(db)
+  local dungeon, total, won = LootRollStats(db)
+  local active = Helper.LootRoll and Helper.LootRoll.ActiveCount and Helper.LootRoll.ActiveCount() or 0
+  local inDungeon = Helper.LootRoll and Helper.LootRoll.InDungeon and Helper.LootRoll.InDungeon() == true
+  return {
+    { label = "Dungeon", value = dungeon or "None yet", tone = dungeon and "accent" or "dim" },
+    { label = "Items rolled", value = tostring(total), tone = total > 0 and "accent" or "dim" },
+    { label = "Won", value = tostring(won), tone = won > 0 and "accent" or "dim" },
+    { label = "State",
+      value = active > 0 and ("%d active"):format(active) or (inDungeon and "In dungeon" or "Dungeons only"),
+      tone = (active > 0 or inDungeon) and "accent" or "dim" },
+  }
+end
+
+-- Accessibility -------------------------------------------------------------------------------------------
+
+Declare{
+  key = "lootRoll", title = "Loot rolls",
+  aliases = { "rolls", "roll", "lootroll", "lootrolls", "Loot roll", "Accessible loot rolls", "Dungeon loot rolls" },
+  command = "rolls",
+  icon = "INV_Misc_Dice_01", group = "Accessibility", section = true, position = "lootRoll",
+  frames = { lootRoll = "Loot roll window" },
+  description = "High-visibility dungeon loot roll cards with oversized Need, Greed and Pass buttons, plus current-dungeon roll history.",
+  rowTip = "Replaces Blizzard's dungeon loot roll popups with large, high-contrast Need, Greed and Pass buttons and keeps a roll history for your current dungeon.",
+  defaults = { enabled = false, buttonSize = 64, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
+  prefs = { "enabled", "buttonSize", "maxVisible", "growDirection", "showTimerText", "keybinds" },
+  status = function(db)
+    local dungeon, total = LootRollStats(db)
+    return {
+      ("%dpx buttons · up to %d shown"):format(db.buttonSize or 64, db.maxVisible or 3),
+      dungeon and ("%s: %d roll%s"):format(dungeon, total, total == 1 and "" or "s") or "No dungeon rolls yet",
+    }
+  end,
+  statusChips = LootRollChips,
+  strip = LootRollChips,
+  cardOrder = { "behaviour", "appearance", "lists" },
+  cardTitles = { appearance = "Layout & position", lists = "Current dungeon history" },
+  openCards = { appearance = true, lists = true },
+  cardSummary = {
+    appearance = function(db)
+      return ("%dpx buttons · %d visible · grow %s"):format(db.buttonSize or 64, db.maxVisible or 3, db.growDirection or "up")
+    end,
+    lists = function(db)
+      local dungeon, total = LootRollStats(db)
+      if not dungeon and total == 0 then return "No dungeon rolls yet" end
+      return ("%s · %d %s"):format(dungeon or "Dungeon", total, total == 1 and "roll" or "rolls")
+    end,
+  },
+  options = {
+    { type = "slider", key = "maxVisible", label = "Visible roll cards", cmd = "max",
+      min = 1, max = 6, step = 1,
+      tip = "How many large roll cards stack on screen at once. Extra simultaneous drops wait in a queue with a '+N more waiting' banner." },
+    { type = "toggle", key = "showTimerText", label = "Large countdown text", cmd = "timer",
+      tip = "Shows large remaining seconds next to each card's countdown bar." },
+    { type = "toggle", key = "keybinds", label = "Enable keybinds", cmd = "keybinds",
+      tip = "Lets your Need, Greed and Pass keybinds roll on item #1 in the queue. Turn off to pause keybinds without clearing your keys." },
+    { type = "custom", render = "lootRollBinds", card = "behaviour", label = "Roll keybinds",
+      when = function(db) return db.keybinds ~= false end,
+      tip = "Click a slot and press a key (or modifier + key) to bind it for item #1 in the queue. Right-click to clear." },
+    { type = "note", text = "Active only in 5-man dungeons. Blizzard's default Bind on Pickup confirmation popup is left intact. History resets automatically when you enter a new dungeon." },
+    { type = "slider", key = "buttonSize", label = "Roll button size (px)", cmd = "size", card = "appearance",
+      min = 48, max = 96, step = 4,
+      tip = "Icon and button size for Need, Greed and Pass. Use Preview rolls below to check readability in town." },
+    { type = "choice", key = "growDirection", label = "Stack direction", cmd = "grow", card = "appearance",
+      choices = { { "up", "Stack upward" }, { "down", "Stack downward" } },
+      tip = "Which way additional simultaneous roll cards stack from the anchor." },
+    { type = "action", name = "Preview rolls", label = "Preview rolls", card = "appearance",
+      labelFn = function()
+        return Helper.LootRoll and Helper.LootRoll.IsPreviewing and Helper.LootRoll.IsPreviewing() and "Hide preview" or "Preview rolls"
+      end,
+      tip = "Hides Settings and opens live preview rolls with floating sliders for button size, visible cards, and stack direction. Click Done or press Escape to return to Settings.",
+      run = function(_, command)
+        if Helper.LootRoll and Helper.LootRoll.IsPreviewing and Helper.LootRoll.IsPreviewing() then
+          Helper.LootRoll.HidePreview()
+        elseif Helper.OpenLootRollPreview then
+          Helper.OpenLootRollPreview()
+        else
+          command("test")
+        end
+      end },
+    Word("Reset position", "reset", "Puts the loot roll window back where it started.", { name = "Reset loot roll position", card = "appearance" }),
+    { type = "custom", render = "lootRollHistory", card = "lists", label = "Current dungeon history",
+      tip = "Items rolled in your current 5-man dungeon. Resets automatically when you enter a new dungeon." },
+  },
+  apply = function()
+    if Helper.LootRoll and Helper.LootRoll.Apply then Helper.LootRoll.Apply() end
   end,
 }
 

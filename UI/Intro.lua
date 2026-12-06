@@ -14,6 +14,16 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.1.0",
+    newModule = true,
+    moduleName = "Loot rolls",
+    notes = {
+      "New module — Loot rolls (Accessibility): off by default, 5-man dungeons only — oversized Need/Greed/Pass buttons with separated Pass, #1 queue numbering & queued keybinds (in Settings or Keybindings > ReadyToWork), live Preview sliders, Blizzard BoP popup compatibility, and per-dungeon roll history.",
+      "Spell ranks: routes newly learned Druid form, Warrior stance, Rogue Stealth, and Priest Shadowform spells onto their own form/stance bar (keeping caster spells on Page 1 when trained shifted, with secondary-bar fallback).",
+      "Quest markers, Gather tooltips & Talk: secret-preserving dungeon quest markers hiding finished objectives, Gather tooltips red-only by default (with Show all skill levels toggle), and gray-quest acceptance/turn-in fixes preserving manual clicks.",
+    },
+  },
+  {
     version = "2.0.0",
     newModule = true,
     moduleName = "Train all",

@@ -11,6 +11,9 @@ BINDING_NAME_READYTOWORK_UNLOCK = "Unlock frames (move, resize, reset)"
 BINDING_NAME_READYTOWORK_TALK_SKIP = "Switch Skip talk on or off"
 BINDING_NAME_READYTOWORK_TALK_ACCEPT = "Switch Accept (quests) on or off"
 BINDING_NAME_READYTOWORK_TALK_TURNIN = "Switch Turn in (quests) on or off"
+BINDING_NAME_READYTOWORK_LOOT_NEED = "Loot roll: Need (item #1 in queue)"
+BINDING_NAME_READYTOWORK_LOOT_GREED = "Loot roll: Greed (item #1 in queue)"
+BINDING_NAME_READYTOWORK_LOOT_PASS = "Loot roll: Pass (item #1 in queue)"
 
 -- Called by Bindings.xml.
 function ReadyToWork_Binding(which)
@@ -21,6 +24,8 @@ function ReadyToWork_Binding(which)
     Helper.commands.unlock()
   elseif type(which) == "string" and which:match("^talk ") and Helper.Talk then
     Helper.Talk.Flip(which:sub(6))
+  elseif type(which) == "string" and which:match("^loot ") and Helper.LootRoll and Helper.LootRoll.RollNext then
+    Helper.LootRoll.RollNext(which:sub(6))
   end
 end
 

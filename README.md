@@ -1,6 +1,6 @@
 # ReadyToWork
 
-Quality-of-life helpers for **World of Warcraft: Forever** (`v2.0.0`).
+Quality-of-life helpers for **World of Warcraft: Forever** (`v2.1.0`).
 
 Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over automatically, and `/bh`, `/balhelper`, `/minifan`, and `/mmfan` still work alongside `/rtw` and `/readytowork`.
 
@@ -20,12 +20,12 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
   - Footer with **Undo** (takes back the newest change made anywhere: window, `/rtw` command, or frame drag), **Revert visit**, and **Reload UI**.
   - **Per-character vs. account-wide settings:** **Sell & repair**, **Auto-open**, **Quick destroy**, **Spell ranks**, and **Talk & quests** are saved per character (existing characters keep their lists; new alts start clean). Copy settings between characters via **General settings > Character settings**, a page's **···** menu, or `/rtw copy [character] [helper]`.
 - **Unlock mode (`/rtw unlock`, **Move frames** button, or key binding):**
-  - Outlines ReadyToWork's movable frames (**Destroy button**, **Bar profile swap button**, **Flight timer**), even while hidden.
+  - Outlines ReadyToWork's movable frames (**Destroy button**, **Bar profile swap button**, **Flight timer**, **Loot roll window**), even while hidden.
   - Drag to move, mouse wheel to resize (in place around the center), right-click to reset. **Done**, Escape, or `/rtw unlock` ends it.
   - Alt-drag (**Destroy button**, **Bar profile swap button**) or plain drag (**Flight timer**) moves frames anytime, and **Alt + Mouse Wheel** resizes any HUD frame directly.
 - **Key bindings & AddOns entry:**
   - Listed under **Options > AddOns > ReadyToWork**.
-  - Bindings under **Options > Keybindings > ReadyToWork**: Settings window, Unlock frames, Skip talk, Accept quests, Turn in quests.
+  - Bindings under **Options > Keybindings > ReadyToWork**: Settings window, Unlock frames, Skip talk, Accept quests, Turn in quests, and Loot roll Need / Greed / Pass (item `#1` in queue).
 - **Introduction & What's new (`/rtw intro`, `/rtw updates`, or General settings > Introduction):**
   - The full **Introduction** opens automatically only for brand-new installs; new-module releases print a single short chat notice with a clickable **[What's New]** link, and full release notes live under **Settings > What's new**.
 - **Undo & Defaults:**
@@ -72,9 +72,10 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 
 ### Spell ranks (`/rtw spells`, `/bms`, `/mrb`)
 - Keeps action bars (including shaman totem bar slots) on the highest rank of each spell you know, and places newly learned spells into empty visible bar slots (**Place new spells**).
+- Routes newly learned form- and stance-locked abilities (such as Druid Cat/Bear spells, Warrior stance spells, and any other form that pages Bar 1 on Forever) directly onto their own form/stance bar — placing multi-form abilities onto each matching bar, keeping unshifted Druid caster spells on your Caster bar even if trained while shifted, and falling back to secondary bars when a target bar is full (**Place form/stance spells on their own bar**).
 - Automatically preserves lower-rank spells when a higher rank of the same spell is also on your bars (**Keep lower ranks when higher rank is on bars**), plus a per-character **Kept lower-rank spells** drop zone and spellbook picker under **Settings > Spell ranks** to pin exact ranks.
 - Suppresses Blizzard's `AutoPushSpellToActionBar` during spec switches (`/rtw spells gamepush on` to re-enable).
-- **Commands:** `/rtw spells [scan|on|off|place [on|off]|casts [on|off]|multi [on|off]|keep [id|clear]|unkeep <id>|gamepush [on|off]|status]`.
+- **Commands:** `/rtw spells [scan|on|off|place [on|off]|formbars [on|off]|casts [on|off]|multi [on|off]|keep [id|clear]|unkeep <id>|gamepush [on|off]|status]`.
 
 ### Quest markers (`/rtw questkills`)
 - Marks living, attackable quest mobs on nameplates (and distant hovered creatures above your cursor) with customizable icons for kill and loot objectives, showing both side-by-side when a mob satisfies both.
@@ -93,9 +94,9 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 - **Commands:** `/rtw train [on|off|all|chat]`.
 
 ### Gather tooltips (`/rtw gather`)
-- Adds required skill vs. your current skill (with gear/racial bonuses) to tooltips of herbs, ore veins, locked chests, fishing pools, and skinnable/gatherable corpses, colored by recipe difficulty (`red` / `orange` / `yellow` / `green` / `gray`).
+- Adds required skill vs. your current skill (with gear/racial bonuses) to tooltips of herbs, ore veins, locked chests, fishing pools, and skinnable/gatherable corpses — **red-only by default** (only shown when your skill is too low), with a **Show all skill levels** toggle (`all on|off`) if you also want orange / yellow / green / gray skill-up bands.
 - **Auto (trained skills)** mode (default) shows tooltips only for your character's trained skills; switch to **Custom selection** to toggle **Herbs**, **Ore**, **Corpses**, **Locked chests**, and **Fishing pools** individually.
-- **Commands:** `/rtw gather [on|off|auto|custom|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off]`.
+- **Commands:** `/rtw gather [on|off|auto|custom|all [on|off]|red [on|off]|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off]`.
 
 ### Flight timer (`/rtw flight`)
 - Displays a countdown bar while on a flight path, using your own timed flights first, then ForeverDungeonJournal / InFlight Classic Era estimates (`FlightTimes.lua`), then continent-pace distance estimates, adjusting for the Frequent Flier perk.
@@ -107,10 +108,17 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 - Collects third-party minimap buttons into a customizable **Fan**, **Grid**, or **Line** flyout with per-page sizing, drag-and-drop button ordering in Settings (with live button artwork preview), and per-button ignore checkboxes.
 - **Commands:** `/rtw fan [on|off|reset|scan|list|status|autoclose|ignore <name>|include <name>]`, `/rtw minimap [on|off]`.
 
+### Loot rolls (`/rtw rolls`)
+- Low-vision accessibility helper (**off by default**, active only in 5-man dungeons) that replaces Blizzard's dungeon loot roll popups with high-contrast, movable cards featuring oversized **NEED**, **GREED**, and **PASS** icons + bold labels (with **PASS** physically separated to prevent misclicks), large countdown timers, and clear queue order numbers (`#1`, `#2`, `#3` and `1 of N`).
+- **Queued keybinds:** set Need, Greed, and Pass keybinds directly under **Settings > Loot rolls** (or **Options > Keybindings > ReadyToWork**). Card `#1` is highlighted as the active keybind target and displays your bound keys right on its buttons; pressing a keybind always rolls on item `#1` (working in combat and in **Preview rolls** mode), refuses unavailable Need/Greed without skipping ahead, and advances item `#2` into `#1` as soon as `#1` completes.
+- Shows strictly Need, Greed, and Pass (dimming unavailable Need/Greed with the ineligibility reason on hover), leaves Blizzard's default Bind on Pickup confirmation popup intact, and stacks up to **Visible roll cards** (`1–6`, default `3`) with a **+N more waiting** queue banner.
+- Records a per-dungeon roll history under **Settings > Loot rolls** (surviving `/reload` and corpse runs, resetting automatically whenever you enter a new dungeon or reset the instance), and includes a **Preview rolls** button in Settings so you can tune button size (`48–96px`), test keybinds, and drag the window into place in town.
+- **Commands:** `/rtw rolls [on|off|test|size <48-96>|max <1-6>|grow up|down|timer [on|off]|keybinds [on|off]|bind <need|greed|pass> [<key>|clear]|clear|reset|status]`.
+
 ---
 
 ## Combat behavior
 
 Everything ReadyToWork can safely do in combat keeps working during fights:
-- **Works normally in combat:** Gather tooltips on corpses (using cached skill ranks/bonuses and tooltip corpse levels when Blizzard hides live unit/skill APIs; on Forever `1.60.1`, Blizzard secret-locks hovered 3D world-object names during combat until combat ends), Quest markers, Settings window, Unlock mode (for ReadyToWork's own frames), Minimap button dragging/toggling, Quick destroy, Flight timer, Sell & repair, Talk & quests, and saving/auto-updating Bar profiles.
+- **Works normally in combat:** Gather tooltips on corpses (using cached skill ranks/bonuses and tooltip corpse levels when Blizzard hides live unit/skill APIs; on Forever `1.60.1`, Blizzard secret-locks hovered 3D world-object names during combat until combat ends), Quest markers, Settings window, Unlock mode (for ReadyToWork's own frames), Minimap button dragging/toggling, Quick destroy, Flight timer, Loot rolls, Sell & repair, Talk & quests, and saving/auto-updating Bar profiles.
 - **Deferred by WoW combat lockdown until combat ends:** Loading bar profiles, upgrading/placing spells on action bars, auto-opening bag containers, and reparenting third-party addon minimap buttons into/out of the fan.

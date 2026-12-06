@@ -226,26 +226,32 @@ local function KindAllowed(settingKey, skillKind)
   return settings[settingKey] == true
 end
 
+local function FilterLine(text, color)
+  if not text then return nil end
+  if color ~= "red" and not (settings and settings.showAll == true) then return nil end
+  return text, color
+end
+
 -- The line a world object's tooltip gets, by its name (and ID, for chests).
 function Gather.ObjectLine(name, guid)
   local data = Helper.GatherData
   if type(name) ~= "string" or not data then return nil end
   if data.herbs[name] then
-    if KindAllowed("herbs", "herb") then return Gather.Line("herb", data.herbs[name]) end
+    if KindAllowed("herbs", "herb") then return FilterLine(Gather.Line("herb", data.herbs[name])) end
     return nil
   end
   if data.mine[name] then
-    if KindAllowed("ore", "mine") then return Gather.Line("mine", data.mine[name]) end
+    if KindAllowed("ore", "mine") then return FilterLine(Gather.Line("mine", data.mine[name])) end
     return nil
   end
   local id = guid and ObjectID(guid) or nil
   local lockNeed = (id and data.lockIDs[id]) or data.lock[name]
   if lockNeed then
-    if KindAllowed("chests", "lock") then return Gather.Line("lock", lockNeed) end
+    if KindAllowed("chests", "lock") then return FilterLine(Gather.Line("lock", lockNeed)) end
     return nil
   end
   if data.pools[name] then
-    if KindAllowed("fishing", "fish") then return Gather.FishingLine() end
+    if KindAllowed("fishing", "fish") then return FilterLine(Gather.FishingLine()) end
     return nil
   end
 end
@@ -265,9 +271,9 @@ function Gather.CorpseLine(lines, level)
           local need = Gather.CorpseNeed(level)
           if not need then
             local rank, bonus, name = Gather.Skill(pair[2])
-            return ("%s: level unknown · %s"):format(name or SKILL_NAMES[pair[2]], You(rank, bonus)), "grey"
+            return FilterLine(("%s: level unknown · %s"):format(name or SKILL_NAMES[pair[2]], You(rank, bonus)), "grey")
           end
-          return Gather.Line(pair[2], need)
+          return FilterLine(Gather.Line(pair[2], need))
         end
       end
     end
@@ -282,23 +288,33 @@ function Gather.Status()
     if rank then known[#known + 1] = ("%s %d%s"):format(name, rank, bonus ~= 0 and (" (%+d)"):format(bonus) or "") end
   end
   local skillLine = #known > 0 and ("Your skills: " .. table.concat(known, " · ")) or "No gathering skill learned yet"
+  local showAll = settings and settings.showAll == true
   if settings and settings.mode == "auto" then
-    return { skillLine, "Tooltips: auto (trained skills only)" }
+    return { skillLine, showAll and "Tooltips: auto (trained skills only)" or "Tooltips: auto (trained skills, red only)" }
   end
   local shown = {}
   for _, pair in ipairs({ { "herbs", "herbs" }, { "ore", "ore" }, { "corpses", "corpses" }, { "chests", "chests" }, { "fishing", "fishing" } }) do
     if settings and settings[pair[1]] then shown[#shown + 1] = pair[2] end
   end
-  return { skillLine, #shown > 0 and ("Tooltips: " .. table.concat(shown, ", ")) or "Every kind is switched off" }
+  if #shown == 0 then
+    return { skillLine, "Every kind is switched off" }
+  end
+  return { skillLine, "Tooltips: " .. table.concat(shown, ", ") .. (showAll and "" or " (red only)") }
 end
 
 function Gather.StatusChips()
   local isAuto = settings and settings.mode == "auto"
+  local showAll = settings and settings.showAll == true
   local chips = {
     {
       label = "Mode",
       value = isAuto and "Auto (trained)" or "Custom",
       tone = isAuto and "accent" or nil,
+    },
+    {
+      label = "Showing",
+      value = showAll and "All levels" or "Red only",
+      tone = showAll and nil or "accent",
     },
   }
   local knownCount = 0
@@ -471,6 +487,18 @@ Helper.Feature(function()
       Helper.Print(arg == "auto"
         and "Gather tooltips: Auto (trained skills only)."
         or "Gather tooltips: Custom selection (using the individual switches).")
+    elseif word == "all" and (arg == "on" or arg == "off" or arg == "") then
+      if arg == "" then settings.showAll = settings.showAll ~= true
+      else settings.showAll = arg == "on" end
+      Helper.Print(settings.showAll
+        and "Gather tooltips: showing all skill levels (red, orange, yellow, green, gray)."
+        or "Gather tooltips: showing red only (when your skill is too low).")
+    elseif word == "red" and (arg == "on" or arg == "off" or arg == "") then
+      if arg == "" then settings.showAll = settings.showAll ~= true
+      else settings.showAll = arg == "off" end
+      Helper.Print(settings.showAll
+        and "Gather tooltips: showing all skill levels (red, orange, yellow, green, gray)."
+        or "Gather tooltips: showing red only (when your skill is too low).")
     elseif WORDS[word] and (arg == "on" or arg == "off") then
       settings[word] = arg == "on"
       local suffix = settings.mode == "auto"
@@ -479,7 +507,7 @@ Helper.Feature(function()
     elseif word == "on" or word == "off" or word == "" then
       Helper.Toggle(settings, word, "Gathering skill on tooltips")
     else
-      Helper.Print("/rtw gather [on|off|auto|custom|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off]")
+      Helper.Print("/rtw gather [on|off|auto|custom|all [on|off]|red [on|off]|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off]")
     end
   end
   Helper.help[#Helper.help + 1] = "/rtw gather [on|off] - the skill herbs, ore, chests, fishing pools and corpses need, on their tooltips"

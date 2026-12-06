@@ -21,6 +21,7 @@ local y, X, CW = 0, 0, 620          -- the layout cursor, and the current card's
 local drag, draw, open
 local undoButton, revertButton, editStatus, resize, sliderEdit
 local inWindowEdit, bagDrawPending, pageDimmed = false, false, false
+local bindState = {}
 local questSampleIcons
 local questionMark = "Interface\\Icons\\INV_Misc_Bag_10"
 local CARD_TITLES = { status = "Status", behaviour = "Behavior", appearance = "Appearance & position", lists = "Lists" }
@@ -91,6 +92,24 @@ local function startMoveFrames(onlyKey)
   end
 end
 Helper.OpenMoveFrames = function(onlyKey) startMoveFrames(onlyKey) end
+
+local function startLootRollPreview()
+  if not (Helper.LootRoll and Helper.LootRoll.Preview) then
+    if Helper.commands.rolls then Helper.commands.rolls("test") end
+    return
+  end
+  local returnPage, returnFocused = current, focused
+  local savedExpanded = cardExpanded
+  local restoreOpen = window and window:IsShown()
+  local ok = Helper.LootRoll.Preview(restoreOpen and function()
+    cardExpanded = savedExpanded
+    open(returnPage, returnFocused)
+  end or nil)
+  if ok and restoreOpen then
+    window:Hide()
+  end
+end
+Helper.OpenLootRollPreview = startLootRollPreview
 
 local function footer()
   if not editStatus then return end
@@ -1270,6 +1289,367 @@ editors.characterCopy = function(_, _, _, card)
   tiles(rows, #rows == 1 and 1 or 2)
 end
 
+function bindState.stop()
+  local cap = bindState.capture
+  if cap and cap.frame then
+    local f = cap.frame
+    if f.EnableKeyboard then pcall(f.EnableKeyboard, f, false) end
+    if f.SetPropagateKeyboardInput then
+      if not (type(InCombatLockdown) == "function" and InCombatLockdown() == true) then
+        pcall(f.SetPropagateKeyboardInput, f, true)
+      else
+        bindState.restoreProp = f
+      end
+    end
+  end
+  bindState.capture = nil
+end
+
+local MODIFIER_KEYS = {
+  LSHIFT = true, RSHIFT = true, LCTRL = true, RCTRL = true,
+  LALT = true, RALT = true, LMETA = true, RMETA = true,
+}
+
+local BIND_SLOTS = {
+  { kind = "need", title = "Need (#1)", cmd = "READYTOWORK_LOOT_NEED", border = { 0.22, 0.92, 0.48, 0.72 }, labelColor = { 0.72, 1.0, 0.80, 1 } },
+  { kind = "greed", title = "Greed (#1)", cmd = "READYTOWORK_LOOT_GREED", border = { 1.00, 0.82, 0.22, 0.72 }, labelColor = { 1.0, 0.92, 0.65, 1 } },
+  { kind = "pass", title = "Pass (#1)", cmd = "READYTOWORK_LOOT_PASS", border = { 0.98, 0.34, 0.36, 0.72 }, labelColor = { 1.0, 0.76, 0.76, 1 } },
+}
+
+local function buildBindCombo(key)
+  local parts = {}
+  if type(IsControlKeyDown) == "function" and IsControlKeyDown() then parts[#parts + 1] = "CTRL" end
+  if type(IsShiftKeyDown) == "function" and IsShiftKeyDown() then parts[#parts + 1] = "SHIFT" end
+  if type(IsAltKeyDown) == "function" and IsAltKeyDown() then parts[#parts + 1] = "ALT" end
+  parts[#parts + 1] = key:upper()
+  return table.concat(parts, "-")
+end
+
+local function readLootBind(slot)
+  if Helper.LootRoll and Helper.LootRoll.GetBind then
+    return Helper.LootRoll.GetBind(slot.kind)
+  end
+  if type(GetBindingKey) == "function" then
+    local ok, k = pcall(GetBindingKey, slot.cmd)
+    if ok and type(k) == "string" and k ~= "" then return k, k end
+  end
+  return nil, nil
+end
+
+editors.lootRollBinds = function(_, option)
+  subtitle(option.label)
+  local tileW = columnSize(3)
+  local tileH = 54
+  for idx, slot in ipairs(BIND_SLOTS) do
+    local x = X + (idx - 1) * (tileW + GAP)
+    local tile = widget("lootRollBindTile", function()
+      local b = CreateFrame("Button", nil, content)
+      b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+      b.bg, b.border = W.Surface(b, "md", W.colors.surface, W.colors.border)
+      W.Highlight(b, "md")
+      b.title = W.Font(b, "small")
+      b.title:SetPoint("TOP", 0, -9)
+      b.title:SetJustifyH("CENTER")
+      b.key = W.Font(b, "body")
+      b.key:SetPoint("BOTTOM", 0, 9)
+      b.key:SetJustifyH("CENTER")
+      b:SetScript("OnHide", function(self)
+        if bindState.capture and bindState.capture.frame == self then bindState.stop() end
+      end)
+      return b
+    end, x, y, tileW, tileH)
+
+    local capturingThis = bindState.capture ~= nil and bindState.capture.kind == slot.kind
+    local _, pretty = readLootBind(slot)
+    tile.title:SetText(slot.title)
+    tile.title:SetTextColor(unpack(slot.labelColor))
+
+    if capturingThis then
+      bindState.capture.frame = tile
+      tile.key:SetText("Press a key...")
+      tile.key:SetTextColor(1.0, 0.86, 0.25)
+      if tile.border then W.SetColor(tile.border, 1.0, 0.86, 0.25, 0.95) end
+      if tile.EnableKeyboard then pcall(tile.EnableKeyboard, tile, true) end
+      if tile.SetPropagateKeyboardInput and not (type(InCombatLockdown) == "function" and InCombatLockdown() == true) then
+        pcall(tile.SetPropagateKeyboardInput, tile, false)
+      end
+    else
+      if tile.EnableKeyboard then pcall(tile.EnableKeyboard, tile, false) end
+      if tile.SetPropagateKeyboardInput and not (type(InCombatLockdown) == "function" and InCombatLockdown() == true) then
+        pcall(tile.SetPropagateKeyboardInput, tile, true)
+      end
+      if pretty then
+        tile.key:SetText(pretty)
+        tile.key:SetTextColor(unpack(W.colors.text))
+        if tile.border then W.SetColor(tile.border, unpack(slot.border)) end
+      else
+        tile.key:SetText("Not bound")
+        tile.key:SetTextColor(unpack(W.colors.dim))
+        if tile.border then W.SetColor(tile.border, unpack(W.colors.border)) end
+      end
+    end
+
+    local kind = slot.kind
+    tile:SetScript("OnClick", function(self, mouse)
+      if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
+        Helper.Print("Cannot change keybinds during combat.")
+        return
+      end
+      if mouse == "RightButton" then
+        bindState.stop()
+        if Helper.LootRoll and Helper.LootRoll.ClearBind then Helper.LootRoll.ClearBind(kind) end
+        draw()
+        return
+      end
+      if bindState.capture and bindState.capture.kind == kind then
+        bindState.stop()
+        draw()
+        return
+      end
+      bindState.stop()
+      bindState.capture = { kind = kind, frame = self, pending = nil }
+      draw()
+    end)
+
+    tile:SetScript("OnKeyDown", function(_, key)
+      local cap = bindState.capture
+      if not cap or cap.kind ~= kind or type(key) ~= "string" then return end
+      if key == "ESCAPE" then
+        bindState.stop()
+        draw()
+        return
+      end
+      if key == "BACKSPACE" or key == "DELETE" then
+        bindState.stop()
+        if Helper.LootRoll and Helper.LootRoll.ClearBind then Helper.LootRoll.ClearBind(kind) end
+        draw()
+        return
+      end
+      if MODIFIER_KEYS[key] then return end
+      cap.pending = { combo = buildBindCombo(key), key = key }
+    end)
+
+    tile:SetScript("OnKeyUp", function(_, key)
+      local cap = bindState.capture
+      if not cap or cap.kind ~= kind or not cap.pending then return end
+      if key ~= cap.pending.key then return end
+      local combo = cap.pending.combo
+      bindState.stop()
+      if Helper.LootRoll and Helper.LootRoll.SetBind then Helper.LootRoll.SetBind(kind, combo) end
+      draw()
+    end)
+
+    tile:SetScript("OnMouseDown", function(_, mouse)
+      local cap = bindState.capture
+      if not cap or cap.kind ~= kind then return end
+      if mouse == "MiddleButton" or mouse == "Button4" or mouse == "Button5" then
+        local combo = buildBindCombo(mouse)
+        bindState.stop()
+        if Helper.LootRoll and Helper.LootRoll.SetBind then Helper.LootRoll.SetBind(kind, combo) end
+        draw()
+      end
+    end)
+
+    W.Tooltip(tile, slot.title, "Left-click and press a key (or modifier + key) to bind item #1 in the roll queue. Right-click to clear. Esc cancels.", "ANCHOR_TOP")
+  end
+  y = y + tileH + 8
+
+  local bar = widget("lootRollBindFooter", function()
+    local f = CreateFrame("Frame", nil, content)
+    f.hint = W.Font(f, "dim")
+    f.hint:SetPoint("LEFT", 0, 0); f.hint:SetPoint("RIGHT", -168, 0)
+    f.hint:SetJustifyH("LEFT")
+    f.openBtn = W.Button(f, "Blizzard keybindings")
+    f.openBtn:SetSize(156, 24); f.openBtn:SetPoint("RIGHT", 0, 0)
+    f.openBtn:SetScript("OnClick", function()
+      bindState.stop()
+      if Helper.OpenKeyBindings then Helper.OpenKeyBindings() end
+    end)
+    return f
+  end, X, y, CW, 28)
+  bar.hint:SetText("Click a slot to bind · Right-click to clear · Always rolls on item #1")
+  y = y + 32
+end
+
+local CHOICE_LABELS = {
+  need = { "NEED", 0.24, 0.92, 0.50 },
+  greed = { "GREED", 1.00, 0.82, 0.25 },
+  pass = { "PASS", 0.96, 0.42, 0.44 },
+  autopass = { "AUTO-PASS", 0.62, 0.66, 0.72 },
+}
+
+local function formatPartyRolls(rolls)
+  if type(rolls) ~= "table" or #rolls == 0 then return "" end
+  local parts = {}
+  for _, r in ipairs(rolls) do
+    if type(r) == "table" and type(r.name) == "string" and r.name ~= "" then
+      local tag = (r.choice == "need" and "Need") or (r.choice == "greed" and "Greed")
+        or (r.choice == "pass" and "Pass") or (r.choice == "autopass" and "Auto-pass") or "Rolled"
+      local label = r.isMe and "You" or r.name
+      if type(r.roll) == "number" and r.roll > 0 then
+        parts[#parts + 1] = ("%s: %s (%d)"):format(label, tag, r.roll)
+      else
+        parts[#parts + 1] = ("%s: %s"):format(label, tag)
+      end
+    end
+  end
+  return table.concat(parts, "  ·  ")
+end
+
+editors.lootRollHistory = function(_, option, _, card)
+  if not card or card.titleText ~= option.label then subtitle(option.label) end
+  local history = (Helper.LootRoll and Helper.LootRoll.History and Helper.LootRoll.History())
+    or (Helper.db and Helper.db.lootRoll and Helper.db.lootRoll.history)
+    or {}
+  local items = type(history.items) == "table" and history.items or {}
+  local dungeon = type(history.dungeon) == "string" and history.dungeon ~= "" and history.dungeon or nil
+
+  local header = widget("lootRollHistoryHeader", function()
+    local bar = CreateFrame("Frame", nil, content)
+    bar.title = W.Font(bar, "body"); bar.title:SetPoint("LEFT")
+    bar.clear = W.Button(bar, "Clear history"); bar.clear:SetSize(112, 26); bar.clear:SetPoint("RIGHT")
+    return bar
+  end, X, y, CW, 28)
+  if dungeon then
+    header.title:SetText(("%s  ·  %d %s"):format(dungeon, #items, #items == 1 and "item rolled" or "items rolled"))
+  else
+    header.title:SetText("No dungeon rolls recorded yet")
+  end
+  local canClear = #items > 0 or dungeon ~= nil
+  header.clear:SetEnabled(canClear)
+  header.clear:SetAlpha(canClear and 1 or 0.42)
+  header.clear:SetScript("OnClick", function()
+    if Helper.LootRoll and Helper.LootRoll.ClearHistory then
+      Helper.LootRoll.ClearHistory()
+    elseif Helper.db and Helper.db.lootRoll then
+      Helper.db.lootRoll.history = { items = {} }
+    end
+    draw()
+  end)
+  y = y + 34
+
+  if #items == 0 then
+    note("Items rolled in your current 5-man dungeon appear here and clear automatically when you enter a new dungeon.")
+    return
+  end
+
+  for i = #items, 1, -1 do
+    local item = items[i]
+    local summary = formatPartyRolls(item.rolls)
+    local rowH = summary ~= "" and 54 or 40
+    local row = widget("lootRollHistoryRow", function()
+      local part = CreateFrame("Button", nil, content)
+      local c = W.colors.divider
+      local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
+      line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+      part.icon = W.Icon(part, questionMark, 26); part.icon:SetPoint("LEFT", 4, 0)
+      part.name = W.Font(part, "body")
+      part.name:SetJustifyH("LEFT")
+      if part.name.SetWordWrap then part.name:SetWordWrap(false) end
+      part.choice = W.Font(part, "small")
+      part.choice:SetJustifyH("RIGHT")
+      part.outcome = W.Font(part, "small")
+      part.outcome:SetJustifyH("RIGHT")
+      part.rolls = W.Font(part, "dim")
+      part.rolls:SetJustifyH("LEFT")
+      if part.rolls.SetWordWrap then part.rolls:SetWordWrap(false) end
+      part:SetScript("OnEnter", function(self)
+        local rec = self.record
+        if not (GameTooltip and rec) then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        local shown = false
+        if type(rec.link) == "string" and type(GameTooltip.SetHyperlink) == "function" then
+          shown = pcall(GameTooltip.SetHyperlink, GameTooltip, rec.link)
+        end
+        if not shown then
+          GameTooltip:SetText(rec.name or "Item", 1, 1, 1)
+        end
+        if type(rec.rolls) == "table" and #rec.rolls > 0 then
+          GameTooltip:AddLine(" ")
+          GameTooltip:AddLine("Party rolls:", 0.22, 0.84, 0.62)
+          for _, r in ipairs(rec.rolls) do
+            if type(r) == "table" and type(r.name) == "string" then
+              local tag = (r.choice == "need" and "Need") or (r.choice == "greed" and "Greed")
+                or (r.choice == "pass" and "Pass") or (r.choice == "autopass" and "Auto-pass") or "Rolled"
+              local who = r.isMe and "You" or r.name
+              local right = (type(r.roll) == "number" and r.roll > 0) and ("%s (%d)"):format(tag, r.roll) or tag
+              GameTooltip:AddDoubleLine(who, right, 0.92, 0.94, 0.96, 1, 0.88, 0.45)
+            end
+          end
+        end
+        GameTooltip:Show()
+      end)
+      part:SetScript("OnLeave", function(self)
+        if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+      end)
+      part:SetScript("OnClick", function(self)
+        local rec = self.record
+        if rec and type(rec.link) == "string" and type(HandleModifiedItemClick) == "function" then
+          pcall(HandleModifiedItemClick, rec.link)
+        end
+      end)
+      return part
+    end, X, y, CW, rowH)
+
+    row.record = item
+    local tex = item.icon or (item.itemID and C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(item.itemID)) or questionMark
+    row.icon:SetTexture(tex)
+
+    local displayName = item.link or item.name or ("Item #" .. tostring(item.itemID or "?"))
+    if (item.count or 1) > 1 then displayName = displayName .. " x" .. tostring(item.count) end
+    if item.bop then displayName = displayName .. "  |cffff8533[BoP]|r" end
+
+    row.name:ClearAllPoints()
+    row.choice:ClearAllPoints()
+    row.outcome:ClearAllPoints()
+    row.rolls:ClearAllPoints()
+    if summary ~= "" then
+      row.name:SetPoint("TOPLEFT", 38, -7); row.name:SetPoint("RIGHT", -165, 0)
+      row.rolls:SetPoint("BOTTOMLEFT", 38, 7); row.rolls:SetPoint("RIGHT", -165, 0)
+      row.rolls:SetText(summary); row.rolls:Show()
+    else
+      row.name:SetPoint("LEFT", 38, 0); row.name:SetPoint("RIGHT", -165, 0)
+      row.rolls:Hide()
+    end
+    row.name:SetText(displayName)
+
+    row.choice:SetPoint("TOPRIGHT", -4, -7)
+    local ci = item.myChoice and CHOICE_LABELS[item.myChoice]
+    if ci then
+      local label = ci[1]
+      if type(item.myRoll) == "number" and item.myRoll > 0 then
+        label = ("%s (%d)"):format(label, item.myRoll)
+      end
+      row.choice:SetText(label)
+      row.choice:SetTextColor(ci[2], ci[3], ci[4])
+    else
+      row.choice:SetText("ROLLING")
+      row.choice:SetTextColor(1.0, 0.82, 0.28)
+    end
+
+    row.outcome:SetPoint("BOTTOMRIGHT", -4, 7)
+    if item.allPassed then
+      row.outcome:SetText("All passed")
+      row.outcome:SetTextColor(0.55, 0.59, 0.66)
+    elseif item.winner then
+      local who = item.winnerIsMe and "You" or item.winner
+      local text = (type(item.winnerRoll) == "number" and item.winnerRoll > 0)
+        and ("Won: %s (%d)"):format(who, item.winnerRoll)
+        or ("Won: %s"):format(who)
+      row.outcome:SetText(text)
+      if item.winnerIsMe then
+        row.outcome:SetTextColor(0.22, 0.86, 0.60)
+      else
+        row.outcome:SetTextColor(0.86, 0.89, 0.94)
+      end
+    else
+      row.outcome:SetText("Pending...")
+      row.outcome:SetTextColor(0.55, 0.59, 0.66)
+    end
+    y = y + rowH
+  end
+end
+
 -- Options --------------------------------------------------------------------------------------------------
 
 -- Draws the options of `spec` that belong on `cardName` (or all of `list`, for search results). Actions are
@@ -1820,6 +2200,10 @@ draw = function()
   if lastDrawnPage == "questKills" and activePage ~= "questKills" and Helper.QuestMarkers and Helper.QuestMarkers.hidePreview then
     Helper.QuestMarkers.hidePreview()
   end
+  if lastDrawnPage == "lootRoll" and activePage ~= "lootRoll" then
+    bindState.stop()
+    if Helper.LootRoll and Helper.LootRoll.HidePreview then Helper.LootRoll.HidePreview(true) end
+  end
   lastDrawnPage = activePage
   orderCanvas, refreshFaces, questSampleIcons = nil, nil, nil
   used = {}; y = 4
@@ -2265,6 +2649,7 @@ local function build()
   ghost.label = W.Font(ghost, "body"); ghost.label:SetPoint("LEFT", ghost.icon, "RIGHT", 8, 0); ghost.label:SetPoint("RIGHT", -6, 0); ghost:Hide()
 
   window:SetScript("OnHide", function()
+    bindState.stop()
     if Helper.Unlock and Helper.Unlock.Preview then Helper.Unlock.Preview(false) end
     if Helper.Flight and Helper.Flight.HidePreview then Helper.Flight.HidePreview() end
     if Helper.QuestMarkers and Helper.QuestMarkers.hidePreview then Helper.QuestMarkers.hidePreview() end
@@ -2293,19 +2678,31 @@ local function build()
       end
     end
   end)
-  for _, event in ipairs({ "PLAYER_REGEN_ENABLED", "ACTIVE_TALENT_GROUP_CHANGED", "BAG_UPDATE_DELAYED", "MERCHANT_SHOW",
+  for _, event in ipairs({ "PLAYER_REGEN_ENABLED", "PLAYER_REGEN_DISABLED", "UPDATE_BINDINGS", "ACTIVE_TALENT_GROUP_CHANGED", "BAG_UPDATE_DELAYED", "MERCHANT_SHOW",
       "MERCHANT_CLOSED", "MAIL_SHOW", "MAIL_CLOSED", "MAIL_INBOX_UPDATE", "TRAINER_SHOW", "TRAINER_UPDATE",
       "TRAINER_CLOSED", "GET_ITEM_INFO_RECEIVED" }) do
     pcall(window.RegisterEvent, window, event)
   end
   window:SetScript("OnEvent", function(self, event, itemID, success)
+    if event == "PLAYER_REGEN_ENABLED" and bindState.restoreProp then
+      local f = bindState.restoreProp
+      bindState.restoreProp = nil
+      if f and f.SetPropagateKeyboardInput then pcall(f.SetPropagateKeyboardInput, f, true) end
+    end
+    if event == "PLAYER_REGEN_DISABLED" and bindState.capture then
+      bindState.stop()
+      if self:IsShown() then draw() end
+      return
+    end
     if not self:IsShown() then return end
     local key = current
     if event == "PLAYER_REGEN_ENABLED" or (event == "ACTIVE_TALENT_GROUP_CHANGED" and (key == "barProfiles" or key == "home")) then draw()
+    elseif event == "UPDATE_BINDINGS" and key == "lootRoll" then draw()
     elseif (event == "MERCHANT_SHOW" or event == "MERCHANT_CLOSED") and (key == "vendor" or key == "home") then draw()
     elseif (event == "MAIL_SHOW" or event == "MAIL_CLOSED" or event == "MAIL_INBOX_UPDATE") and (key == "mailbox" or key == "home") then draw()
     elseif (event == "TRAINER_SHOW" or event == "TRAINER_UPDATE" or event == "TRAINER_CLOSED") and (key == "trainAll" or key == "home") then draw()
     elseif event == "GET_ITEM_INFO_RECEIVED" and success and key == "destroy" and Helper.db.destroy.keep and Helper.db.destroy.keep[itemID] == true then draw()
+    elseif event == "GET_ITEM_INFO_RECEIVED" and success and key == "lootRoll" and Helper.db.lootRoll and type(Helper.db.lootRoll.history) == "table" and type(Helper.db.lootRoll.history.items) == "table" and #Helper.db.lootRoll.history.items > 0 then draw()
     elseif event == "BAG_UPDATE_DELAYED" and (key == "open" or key == "destroy" or key == "home" or (key == "vendor" and bagPickerOpen)) then
       if not bagDrawPending then
         bagDrawPending = true

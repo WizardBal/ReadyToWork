@@ -25,10 +25,10 @@ local PLACEMENTS = {
 local DUAL_GAP = 6
 local DEFAULT_BADGE_COLOR = { 0.95, 0.95, 0.95 }
 local settings, lineTypes, refreshTimer
-local questByID, idByTitle = {}, {}
+local questByID, idByTitle, secretCandidates = {}, {}, {}
 local questRevision=0
 local reindex
-local markers, unitsByPlate, spareMarkers, retries = {}, {}, {}, {}
+local markers, unitsByPlate, spareMarkers, spareSecretMarkers, retries = {}, {}, {}, {}, {}
 local LOG_SIZE, LOG_REPEAT = 30, 60
 local NO_MATCH = "No enabled unfinished kill or loot objective of yours matches this mob."
 local SWITCHED_OFF = "WoW links this mob to one of your quests, but its kind of objective is switched off."
@@ -36,18 +36,45 @@ local PARTY_UNSURE = "In a group the game doesn't say whether this quest mob is 
 local logged = {}               -- name|outcome -> when it may be logged again
 local preview, previewTimer
 
+local function IsSecret(value)
+  if issecretvalue and issecretvalue(value) then
+    return true
+  end
+  if canaccessvalue and not canaccessvalue(value) then
+    return true
+  end
+  return false
+end
+
 local function Readable(value)
   if canaccessvalue then
     if not canaccessvalue(value) then
       return false
     end
     -- (a table can be readable itself and still hold hidden values: then it can't be indexed)
-    if type(value) == "table" and canaccesstable then
-      return canaccesstable(value) == true
+    if type(value) == "table" then
+      if canaccesstable then
+        return canaccesstable(value) == true
+      end
+      if issecrettable and issecrettable(value) then
+        return false
+      end
     end
     return true
   end
-  return not issecretvalue or not issecretvalue(value)
+  if issecretvalue and issecretvalue(value) then
+    return false
+  end
+  if type(value) == "table" and issecrettable and issecrettable(value) then
+    return false
+  end
+  return true
+end
+
+local function IsPublicTable(value)
+  return not IsSecret(value) and type(value) == "table"
+    and not (issecrettable and issecrettable(value))
+    and (not canaccesstable or canaccesstable(value) == true)
 end
 
 local function Public(value)
@@ -125,13 +152,17 @@ end
 
 -- Rebuilds the index of your unfinished objectives. Returns whether it changed.
 local function IndexObjectives()
-  local previousByID, previousTitles = questByID, idByTitle
-  questByID, idByTitle = {}, {}
+  local previousByID, previousTitles, previousCandidates = questByID, idByTitle, secretCandidates
+  questByID, idByTitle, secretCandidates = {}, {}, {}
   local active=LibQuestieDB and LibQuestieDB.ActiveQuests and LibQuestieDB.ActiveQuests(activeRowsReady)
   for index = 1, active and #active or Read(C_QuestLog.GetNumQuestLogEntries) or 0 do
     local info = active and active[index] or Read(C_QuestLog.GetInfo, index)
     if type(info) == "table" and Public(info.isHeader) == false then
       local id, title = Public(info.questID), Normalize(info.title)
+      local rawTitle = Public(info.title)
+      if type(rawTitle) ~= "string" or rawTitle == "" then
+        rawTitle = nil
+      end
       if type(id) == "number" and id > 0 then
         if title then
           if idByTitle[title] == nil then idByTitle[title] = id
@@ -141,6 +172,7 @@ local function IndexObjectives()
           local objectives = Read(C_QuestLog.GetQuestObjectives, id)
           if type(objectives) == "table" then
             local labels = {}
+            local candByText, candObjectives, maxRem = {}, {}, -1
             for _, objective in ipairs(objectives) do
               if Readable(objective) and type(objective) == "table" then
                 local label, textHave, textNeed = ObjectiveLabel(objective.text)
@@ -163,6 +195,33 @@ local function IndexObjectives()
                     elseif remaining and (not existing.remaining or remaining > existing.remaining) then
                       existing.remaining = remaining
                     end
+                    local rawText = Public(objective.text)
+                    if type(rawText) == "string" and rawText ~= "" then
+                      local candEntry = candByText[rawText]
+                      if not candEntry then
+                        local texts = { rawText }
+                        if type(have) == "number" and type(need) == "number" and need > 0 then
+                          local colonBody = rawText:match("^(.-)%s*:%s*%d+%s*/%s*%d+$")
+                          if colonBody and colonBody ~= "" then
+                            texts[2] = ("%d/%d %s"):format(have, need, colonBody)
+                          end
+                        end
+                        candEntry = {
+                          texts = texts,
+                          kind = kind,
+                          remaining = remaining,
+                          label = remaining and (remaining > 99 and "99+" or tostring(remaining)) or nil,
+                        }
+                        candByText[rawText] = candEntry
+                        candObjectives[#candObjectives + 1] = candEntry
+                      elseif remaining and (not candEntry.remaining or remaining > candEntry.remaining) then
+                        candEntry.remaining = remaining
+                        candEntry.label = remaining > 99 and "99+" or tostring(remaining)
+                      end
+                      if remaining and remaining > maxRem then
+                        maxRem = remaining
+                      end
+                    end
                   elseif labels[label] == nil then
                     labels[label] = false
                   end
@@ -175,6 +234,18 @@ local function IndexObjectives()
                 break
               end
             end
+            if #candObjectives > 0 then
+              table.sort(candObjectives, function(a, b)
+                return (a.remaining or -1) > (b.remaining or -1)
+              end)
+              secretCandidates[#secretCandidates + 1] = {
+                id = id,
+                idText = string.format("%d", id),
+                rawTitle = rawTitle,
+                objectives = candObjectives,
+                maxRem = maxRem,
+              }
+            end
           end
         end
       end
@@ -182,8 +253,14 @@ local function IndexObjectives()
   end
   local signature = Signature(questByID)
   if signature == indexSignature and previousByID then
-    questByID, idByTitle = previousByID, previousTitles
+    questByID, idByTitle, secretCandidates = previousByID, previousTitles, previousCandidates
     return false
+  end
+  if #secretCandidates > 1 then
+    table.sort(secretCandidates, function(a, b)
+      if a.maxRem ~= b.maxRem then return a.maxRem > b.maxRem end
+      return a.id < b.id
+    end)
   end
   indexSignature = signature
   questRevision = questRevision + 1
@@ -263,6 +340,145 @@ end
 --     game's own related-to-your-quest check decides, or failing that your log does (GuessKind).
 -- A readable objective you have finished (20/20) still means not needed.
 local QUEST_HIDDEN = "The game hides which quest this unit's tooltip lists."
+local NON_NFC_MARKER = "e\204\129" -- decomposed e + combining acute accent (non-NFC)
+
+local function CanMatchSecret()
+  return type(Enum) == "table"
+    and type(Enum.CollationStrength) == "table" and Enum.CollationStrength.Identical ~= nil
+    and type(Enum.NormalizationForm) == "table" and Enum.NormalizationForm.Nfc ~= nil
+    and type(C_Intl) == "table" and type(C_Intl.CompareStrings) == "function" and type(C_Intl.IsNormalized) == "function"
+    and type(C_StringUtil) == "table" and type(C_StringUtil.TruncateWhenZero) == "function" and type(C_StringUtil.WrapString) == "function"
+    and type(C_CurveUtil) == "table" and type(C_CurveUtil.EvaluateColorValueFromBoolean) == "function"
+end
+
+-- Equal text compares as 0 (empty NFC-normalized string); any mismatch retains NON_NFC_MARKER so
+-- concatenated markers stay NFC if and only if every comparison matched. Results may be secret and
+-- must never reach a Lua branch.
+local function MismatchMarker(text, publicText)
+  local comparison = C_Intl.CompareStrings(text, publicText, Enum.CollationStrength.Identical)
+  if not IsSecret(comparison) and type(comparison) ~= "number" then
+    error("Quest text comparison unavailable")
+  end
+  return C_StringUtil.WrapString(C_StringUtil.TruncateWhenZero(comparison), NON_NFC_MARKER, "")
+end
+
+local function DisplayFragment(gate, text)
+  local token = C_StringUtil.TruncateWhenZero(gate)
+  -- A matching "1" completes a glyph-free color code; an empty token suppresses the entire fragment.
+  return C_StringUtil.WrapString(token, "|c0000000", "|r" .. text)
+end
+
+-- Matches secret QuestTitle + QuestObjective tooltip lines against only your unfinished public
+-- quest-log objectives using Blizzard's secret-capable presentation helpers. Never inspects or
+-- branches on any secret value in Lua.
+local function MatchSecretTooltip(lines)
+  local hasKillSlot, hasLootSlot = false, false
+  local wantKills, wantLoot = settings.kills == true, settings.loot == true
+  for _, cand in ipairs(secretCandidates) do
+    for _, obj in ipairs(cand.objectives) do
+      if obj.kind == "monster" and wantKills then
+        hasKillSlot = true
+      elseif obj.kind == "item" and wantLoot then
+        hasLootSlot = true
+      end
+    end
+  end
+  if not hasKillSlot and not hasLootSlot then
+    return false
+  end
+
+  local titleMarkers
+  local objRows = {}
+  local questPlayerType = lineTypes.QuestPlayer
+
+  for _, line in ipairs(lines) do
+    if not IsPublicTable(line) then
+      titleMarkers = nil
+    else
+      local lineType = Public(line.type)
+      if not lineType then
+        titleMarkers = nil
+      elseif lineType == lineTypes.QuestTitle then
+        titleMarkers = nil
+        local rawId, rawTitle = line.id, line.leftText
+        if IsSecret(rawId) or type(rawId) == "number" then
+          local idText = string.format("%d", rawId)
+          titleMarkers = {}
+          for ci, cand in ipairs(secretCandidates) do
+            titleMarkers[ci] = MismatchMarker(idText, cand.idText)
+          end
+        elseif IsSecret(rawTitle) or (type(rawTitle) == "string" and rawTitle ~= "") then
+          titleMarkers = {}
+          for ci, cand in ipairs(secretCandidates) do
+            titleMarkers[ci] = cand.rawTitle and MismatchMarker(rawTitle, cand.rawTitle) or NON_NFC_MARKER
+          end
+        end
+      elseif questPlayerType and lineType == questPlayerType then
+        -- Party-member QuestPlayer rows sit between QuestTitle and QuestObjective; keep titleMarkers.
+      elseif lineType == lineTypes.QuestObjective and titleMarkers then
+        local rawText = line.leftText
+        if IsSecret(rawText) or (type(rawText) == "string" and rawText ~= "") then
+          objRows[#objRows + 1] = { titleMarkers = titleMarkers, rawText = rawText }
+        end
+      end
+    end
+  end
+
+  if #objRows == 0 then
+    return nil
+  end
+
+  local killAlpha, lootAlpha = 0, 0
+  local killHasCount, lootHasCount = 0, 0
+  local killPicked, lootPicked = "", ""
+  local killCountText, lootCountText = "", ""
+
+  -- Evaluate candidates in descending remaining-count order so the largest remaining count wins first.
+  for ci, cand in ipairs(secretCandidates) do
+    for _, obj in ipairs(cand.objectives) do
+      if (obj.kind == "monster" and hasKillSlot) or (obj.kind == "item" and hasLootSlot) then
+        for _, row in ipairs(objRows) do
+          local tMark = row.titleMarkers[ci]
+          for _, candText in ipairs(obj.texts) do
+            local oMark = MismatchMarker(row.rawText, candText)
+            local combined = tMark .. oMark
+            local matched = C_Intl.IsNormalized(combined, Enum.NormalizationForm.Nfc)
+            if obj.kind == "monster" then
+              killAlpha = C_CurveUtil.EvaluateColorValueFromBoolean(matched, 1, killAlpha)
+              if obj.label then
+                local first = C_Intl.IsNormalized(killPicked .. combined, Enum.NormalizationForm.Nfc)
+                local gate = C_CurveUtil.EvaluateColorValueFromBoolean(first, 1, 0)
+                killHasCount = C_CurveUtil.EvaluateColorValueFromBoolean(first, 1, killHasCount)
+                killCountText = killCountText .. DisplayFragment(gate, obj.label)
+                killPicked = killPicked .. C_StringUtil.WrapString(C_StringUtil.TruncateWhenZero(gate), NON_NFC_MARKER, "")
+              end
+            else
+              lootAlpha = C_CurveUtil.EvaluateColorValueFromBoolean(matched, 1, lootAlpha)
+              if obj.label then
+                local first = C_Intl.IsNormalized(lootPicked .. combined, Enum.NormalizationForm.Nfc)
+                local gate = C_CurveUtil.EvaluateColorValueFromBoolean(first, 1, 0)
+                lootHasCount = C_CurveUtil.EvaluateColorValueFromBoolean(first, 1, lootHasCount)
+                lootCountText = lootCountText .. DisplayFragment(gate, obj.label)
+                lootPicked = lootPicked .. C_StringUtil.WrapString(C_StringUtil.TruncateWhenZero(gate), NON_NFC_MARKER, "")
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  return {
+    hasKillSlot = hasKillSlot,
+    hasLootSlot = hasLootSlot,
+    killAlpha = killAlpha,
+    lootAlpha = lootAlpha,
+    killHasCount = killHasCount,
+    lootHasCount = lootHasCount,
+    killCountText = killCountText,
+    lootCountText = lootCountText,
+  }
+end
 
 local function MatchTooltip(data)
   if type(data) ~= "table" then
@@ -334,6 +550,14 @@ local function MatchTooltip(data)
   end
   local detail = #shown > 0 and ("its tooltip showed: " .. table.concat(shown, ", ")) or nil
   if hidden or unnamedQuest then
+    if CanMatchSecret() then
+      local ok, secretPayload = pcall(MatchSecretTooltip, lines)
+      if ok and type(secretPayload) == "table" then
+        return "secret", "secret", nil, secretPayload
+      elseif ok and secretPayload == false then
+        return false, NO_MATCH, detail
+      end
+    end
     -- A quest of yours the game named, with what it says under it hidden: that quest's own unfinished
     -- objectives decide.
     local kind, rem, rem2 = KindOfQuests(named)
@@ -573,13 +797,14 @@ local function DifficultyColor(unit)
 end
 
 -- High-contrast remaining count pill layered on top of a marker or preview icon.
-local function AttachBadge(frame, anchor)
+local function AttachBadge(frame, anchor, parent)
+  local host = parent or frame
   local W = Helper.Widgets
-  frame.countBg = frame:CreateTexture(nil, "OVERLAY", nil, 1)
+  frame.countBg = host:CreateTexture(nil, "OVERLAY", nil, 1)
   if W then
     W.Slice(frame.countBg, "pill_fill.png", 12, 6, 12, 6)
     W.SetColor(frame.countBg, 0.04, 0.05, 0.07, 0.94)
-    frame.countBorder = frame:CreateTexture(nil, "OVERLAY", nil, 2)
+    frame.countBorder = host:CreateTexture(nil, "OVERLAY", nil, 2)
     W.Slice(frame.countBorder, "pill_border.png", 12, 6, 12, 6)
     W.SetColor(frame.countBorder, DEFAULT_BADGE_COLOR[1], DEFAULT_BADGE_COLOR[2], DEFAULT_BADGE_COLOR[3], 0.85)
     frame.countBorder:SetAllPoints(frame.countBg)
@@ -590,7 +815,7 @@ local function AttachBadge(frame, anchor)
   frame.countBg:SetPoint("BOTTOMRIGHT", anchor or frame, "BOTTOMRIGHT", 4, -3)
   frame.countBg:Hide()
 
-  frame.countText = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  frame.countText = host:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   if frame.countText.SetDrawLayer then frame.countText:SetDrawLayer("OVERLAY", 3) end
   frame.countText:SetPoint("CENTER", frame.countBg, "CENTER", 0, 0)
   frame.countText:SetJustifyH("CENTER")
@@ -628,24 +853,73 @@ local function UpdateBadge(frame, count, iconSize, show, r, g, b)
   frame.countColor = { r, g, b }
   frame.countText:SetText(label)
   local pillH = math.max(13, fontSize + 4)
-  local textW = (frame.countText.GetStringWidth and frame.countText:GetStringWidth()) or 0
+  local rawW = frame.countText.GetStringWidth and frame.countText:GetStringWidth()
+  local textW = (Readable(rawW) and type(rawW) == "number") and rawW or 0
   local pillW = math.max(pillH, math.ceil(math.max(textW, #label * fontSize * 0.58)) + 6)
   frame.countBg:SetSize(pillW, pillH)
+  frame.countBg:SetAlpha(1)
   frame.countBg:Show()
-  if frame.countBorder then frame.countBorder:Show() end
+  if frame.countBorder then
+    frame.countBorder:SetAlpha(1)
+    frame.countBorder:Show()
+  end
+  frame.countText:SetAlpha(1)
   frame.countText:Show()
   frame.count = count
 end
 
+local function UpdateBadgeSecret(frame, hasCountAlpha, countText, iconSize, show, r, g, b)
+  if show == false then
+    frame.count = nil
+    frame.countColor = nil
+    if frame.countBg then frame.countBg:Hide() end
+    if frame.countBorder then frame.countBorder:Hide() end
+    if frame.countText then frame.countText:Hide() end
+    return
+  end
+  iconSize = type(iconSize) == "number" and iconSize or 22
+  local fontSize = math.max(9, math.min(16, math.floor(iconSize * 0.48 + 0.5)))
+  if frame.countFontSize ~= fontSize and frame.countText.SetFont then
+    local face = (frame.countText.GetFont and frame.countText:GetFont()) or "Fonts\\FRIZQT__.TTF"
+    pcall(frame.countText.SetFont, frame.countText, face, fontSize, "OUTLINE")
+    frame.countFontSize = fontSize
+  end
+  r = type(r) == "number" and r or DEFAULT_BADGE_COLOR[1]
+  g = type(g) == "number" and g or DEFAULT_BADGE_COLOR[2]
+  b = type(b) == "number" and b or DEFAULT_BADGE_COLOR[3]
+  frame.countText:SetTextColor(r, g, b, 1)
+  if frame.countBorder and Helper.Widgets then
+    Helper.Widgets.SetColor(frame.countBorder, r, g, b, 0.85)
+  end
+  frame.countColor = { r, g, b }
+  frame.count = nil
+  frame.countText:SetText(countText)
+  local pillH = math.max(13, fontSize + 4)
+  -- Never call GetStringWidth() or # on secret text; size cleanly for 1-2 digits.
+  local pillW = math.max(pillH, math.ceil(fontSize * 1.45) + 6)
+  frame.countBg:SetSize(pillW, pillH)
+  frame.countBg:SetAlpha(hasCountAlpha)
+  frame.countBg:Show()
+  if frame.countBorder then
+    frame.countBorder:SetAlpha(hasCountAlpha)
+    frame.countBorder:Show()
+  end
+  frame.countText:SetAlpha(hasCountAlpha)
+  frame.countText:Show()
+end
+
 local function NewMarker(parent)
   local marker = CreateFrame("Frame", nil, parent)
-  marker.icon = marker:CreateTexture(nil, "ARTWORK")
-  marker.icon:SetPoint("LEFT", marker, "LEFT", 0, 0)
-  AttachBadge(marker, marker.icon)
+  local first = CreateFrame("Frame", nil, marker)
+  first:SetPoint("LEFT", marker, "LEFT", 0, 0)
+  marker.first = first
+  marker.icon = first:CreateTexture(nil, "ARTWORK")
+  marker.icon:SetAllPoints(first)
+  AttachBadge(marker, marker.icon, first)
   local second = CreateFrame("Frame", nil, marker)
   second.icon = second:CreateTexture(nil, "ARTWORK")
   second.icon:SetAllPoints()
-  AttachBadge(second, second.icon)
+  AttachBadge(second, second.icon, second)
   second:Hide()
   marker.second = second
   return marker
@@ -653,6 +927,64 @@ end
 
 local function SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
   local size = settings.size
+  if kind == "secret" then
+    local payload = remaining
+    local dual = payload.hasKillSlot and payload.hasLootSlot
+    local firstIsLoot = not payload.hasKillSlot and payload.hasLootSlot
+    local firstArt = iconsByKey[firstIsLoot and settings.lootIcon or settings.killIcon]
+    if marker.art ~= firstArt then
+      marker.icon:SetTexture(firstArt.texture)
+      marker.icon:SetTexCoord(0, 1, 0, 1)
+      marker.art = firstArt
+    end
+    if marker.iconSize ~= size then
+      marker.first:SetSize(size, size)
+      marker.icon:SetSize(size, size)
+      marker.iconSize = size
+    end
+    marker.first:SetAlpha(firstIsLoot and payload.lootAlpha or payload.killAlpha)
+    UpdateBadgeSecret(marker,
+      firstIsLoot and payload.lootHasCount or payload.killHasCount,
+      firstIsLoot and payload.lootCountText or payload.killCountText,
+      size, settings.showCount ~= false, r, g, b)
+    if dual then
+      local second = marker.second
+      local lootArt = iconsByKey[settings.lootIcon]
+      if second.art ~= lootArt then
+        second.icon:SetTexture(lootArt.texture)
+        second.icon:SetTexCoord(0, 1, 0, 1)
+        second.art = lootArt
+      end
+      if second.size ~= size then
+        second:SetSize(size, size)
+        second.size = size
+      end
+      if not second.anchored or second.gap ~= DUAL_GAP then
+        second:ClearAllPoints()
+        second:SetPoint("LEFT", marker.first, "RIGHT", DUAL_GAP, 0)
+        second.anchored, second.gap = true, DUAL_GAP
+      end
+      second:SetAlpha(payload.lootAlpha)
+      UpdateBadgeSecret(second, payload.lootHasCount, payload.lootCountText, size, settings.showCount ~= false, r, g, b)
+      second:Show()
+      if marker.width ~= size * 2 + DUAL_GAP or marker.size ~= size then
+        marker:SetSize(size * 2 + DUAL_GAP, size)
+        marker.width, marker.size = size * 2 + DUAL_GAP, size
+      end
+    else
+      if marker.second then
+        marker.second:Hide()
+        marker.second.count = nil
+        marker.second.countColor = nil
+      end
+      if marker.width ~= size or marker.size ~= size then
+        marker:SetSize(size, size)
+        marker.width, marker.size = size, size
+      end
+    end
+    return
+  end
+
   local dual = kind == "both"
   local art = iconsByKey[kind == "item" and settings.lootIcon or settings.killIcon]
   if marker.art ~= art then
@@ -661,9 +993,11 @@ local function SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
     marker.art = art
   end
   if marker.iconSize ~= size then
+    marker.first:SetSize(size, size)
     marker.icon:SetSize(size, size)
     marker.iconSize = size
   end
+  marker.first:SetAlpha(1)
   UpdateBadge(marker, remaining, size, settings.showCount ~= false, r, g, b)
   if dual then
     local second = marker.second
@@ -679,9 +1013,10 @@ local function SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
     end
     if not second.anchored or second.gap ~= DUAL_GAP then
       second:ClearAllPoints()
-      second:SetPoint("LEFT", marker.icon, "RIGHT", DUAL_GAP, 0)
+      second:SetPoint("LEFT", marker.first, "RIGHT", DUAL_GAP, 0)
       second.anchored, second.gap = true, DUAL_GAP
     end
+    second:SetAlpha(1)
     UpdateBadge(second, extraRemaining, size, settings.showCount ~= false, r, g, b)
     second:Show()
     if marker.width ~= size * 2 + DUAL_GAP or marker.size ~= size then
@@ -721,13 +1056,18 @@ local function HideMarker(unit)
     marker:ClearAllPoints()
     marker:SetParent(UIParent)
     marker.anchor, marker.count, marker.extraCount = nil, nil, nil
+    if marker.first then
+      marker.first:SetAlpha(1)
+    end
     if marker.second then
+      marker.second:SetAlpha(1)
       marker.second:Hide()
       marker.second.count = nil
       marker.second.countColor = nil
     end
     markers[unit] = nil
-    spareMarkers[#spareMarkers + 1] = marker
+    local pool = marker.secretMode and spareSecretMarkers or spareMarkers
+    pool[#pool + 1] = marker
   end
 end
 
@@ -767,7 +1107,7 @@ end
 
 -- A distant world mouseover can have quest data without a nameplate. One mouse-transparent
 -- frame follows the pointer only for that case. Quest matching stays off the animation path.
-local cursorMarker, hoverRequest
+local cursorMarker, secretCursorMarker, hoverRequest
 local function WantsCursor(plate)
   if not settings.enabled or settings.cursorHover==false or settings.targetOnly or
       not Read(UnitExists,"mouseover") or (Read(UnitExists,"target") and SameUnit("mouseover","target")) then return false end
@@ -775,16 +1115,25 @@ local function WantsCursor(plate)
   return not HealthBar(plate) and WorldHover(plate)
 end
 
-local function HideCursorMarker()
-  if cursorMarker then
-    cursorMarker:Hide()
-    cursorMarker.guid, cursorMarker.plate, cursorMarker.extraCount = nil, nil, nil
-    if cursorMarker.second then
-      cursorMarker.second:Hide()
-      cursorMarker.second.count = nil
-      cursorMarker.second.countColor = nil
+local function HideOneCursorMarker(marker)
+  if marker then
+    marker:Hide()
+    marker.guid, marker.plate, marker.extraCount = nil, nil, nil
+    if marker.first then
+      marker.first:SetAlpha(1)
+    end
+    if marker.second then
+      marker.second:SetAlpha(1)
+      marker.second:Hide()
+      marker.second.count = nil
+      marker.second.countColor = nil
     end
   end
+end
+
+local function HideCursorMarker()
+  HideOneCursorMarker(cursorMarker)
+  HideOneCursorMarker(secretCursorMarker)
 end
 
 local function PositionAtCursor(marker)
@@ -814,10 +1163,13 @@ local function FollowCursor(marker,elapsed)
 end
 
 local function ShowMarker(unit, plate, kind, remaining, extraRemaining)
+  local wantSecret = kind == "secret"
   local marker = markers[unit]
-  if not marker or marker:GetParent() ~= plate then
+  if not marker or marker:GetParent() ~= plate or (marker.secretMode == true) ~= wantSecret then
     HideMarker(unit)
-    marker = table.remove(spareMarkers) or NewMarker(UIParent)
+    local pool = wantSecret and spareSecretMarkers or spareMarkers
+    marker = table.remove(pool) or NewMarker(UIParent)
+    marker.secretMode = wantSecret or nil
     marker:SetParent(plate)
     marker:EnableMouse(false)
     markers[unit], unitsByPlate[plate] = marker, unit
@@ -875,31 +1227,50 @@ local function UpdateCursor(plate,data)
   local guid=Read(UnitGUID,"mouseover")
   if not kind then
     local active = cursorMarker and (
-      (cursorMarker.kind == "both" and settings.kills and settings.loot)
-      or (cursorMarker.kind ~= "both" and settings[cursorMarker.kind == "item" and "loot" or "kills"])
+      (cursorMarker.kind == "secret" and (settings.kills or settings.loot))
+      or (cursorMarker.kind == "both" and settings.kills and settings.loot)
+      or (cursorMarker.kind ~= "both" and cursorMarker.kind ~= "secret" and settings[cursorMarker.kind == "item" and "loot" or "kills"])
     )
     if kind~=nil or not guid or not active or cursorMarker.guid~=guid or cursorMarker.revision~=questRevision then
       HideCursorMarker()
     end
     return kind
   end
-  if not cursorMarker then
-    cursorMarker=NewMarker(UIParent)
-    cursorMarker:EnableMouse(false)
-    cursorMarker:SetFrameStrata("TOOLTIP")
-    cursorMarker:SetClampedToScreen(true)
-    cursorMarker:SetScript("OnUpdate",FollowCursor)
+  local wantSecret = kind == "secret"
+  local targetMarker
+  if wantSecret then
+    HideOneCursorMarker(cursorMarker)
+    if not secretCursorMarker then
+      secretCursorMarker = NewMarker(UIParent)
+      secretCursorMarker.secretMode = true
+      secretCursorMarker:EnableMouse(false)
+      secretCursorMarker:SetFrameStrata("TOOLTIP")
+      secretCursorMarker:SetClampedToScreen(true)
+      secretCursorMarker:SetScript("OnUpdate", FollowCursor)
+    end
+    targetMarker = secretCursorMarker
+  else
+    HideOneCursorMarker(secretCursorMarker)
+    if not cursorMarker then
+      cursorMarker=NewMarker(UIParent)
+      cursorMarker:EnableMouse(false)
+      cursorMarker:SetFrameStrata("TOOLTIP")
+      cursorMarker:SetClampedToScreen(true)
+      cursorMarker:SetScript("OnUpdate",FollowCursor)
+    end
+    targetMarker = cursorMarker
   end
-  local newlyMarked=not cursorMarker:IsShown() or cursorMarker.guid~=guid or cursorMarker.kind~=kind
-  cursorMarker.kind,cursorMarker.guid,cursorMarker.plate,cursorMarker.revision,cursorMarker.extraCount=kind,guid,plate,questRevision,extra
-  cursorMarker.checkIn=0
+  local newlyMarked=not targetMarker:IsShown() or targetMarker.guid~=guid or targetMarker.kind~=kind
+  targetMarker.kind,targetMarker.guid,targetMarker.plate,targetMarker.revision,targetMarker.extraCount=kind,guid,plate,questRevision,extra
+  targetMarker.checkIn=0
   local r, g, b = DifficultyColor("mouseover")
-  SetMarkerArt(cursorMarker, kind, remaining, extra, r, g, b)
-  if PositionAtCursor(cursorMarker) then
-    cursorMarker:Show()
+  SetMarkerArt(targetMarker, kind, remaining, extra, r, g, b)
+  if PositionAtCursor(targetMarker) then
+    targetMarker:Show()
     if newlyMarked and settings.recordLog~=false then
-      local what = kind == "both" and "kill and loot icons shown above cursor"
-        or (kind == "item" and "loot icon shown above cursor" or "kill icon shown above cursor")
+      local what = kind == "secret" and "evaluated above cursor via secret-safe quest match"
+        or (kind == "both" and "kill and loot icons shown above cursor"
+        or (kind == "item" and "loot icon shown above cursor" or "kill icon shown above cursor"))
       Log(UnitLabel("mouseover"), what)
     end
   else HideCursorMarker() end
@@ -915,12 +1286,16 @@ local function UpdateUnit(unit,plate,data)
   local needed, reason, detail, remaining, extra = NeededObjective(unit, data)
   if needed then
     ShowMarker(unit, plate, needed, remaining, extra)
-    local label = needed == "both" and "marked as a kill and loot objective"
-      or (needed == "item" and "marked as a loot source" or "marked as a kill objective")
-    Log(UnitLabel(unit), label
-      .. (reason == "related" and " (the game links it to your quest; its tooltip named none)" or "")
-      .. (reason == "hidden" and " (the game hid its objective lines; decided by the quest its tooltip names)" or "")
-      .. (reason == "listed" and " (its tooltip lists a quest the game won't name; decided by your log)" or ""))
+    if needed == "secret" then
+      Log(UnitLabel(unit), "evaluated via secret-safe quest match (visible only if an unfinished objective of yours matches)")
+    else
+      local label = needed == "both" and "marked as a kill and loot objective"
+        or (needed == "item" and "marked as a loot source" or "marked as a kill objective")
+      Log(UnitLabel(unit), label
+        .. (reason == "related" and " (the game links it to your quest; its tooltip named none)" or "")
+        .. (reason == "hidden" and " (the game hid its objective lines; decided by the quest its tooltip names)" or "")
+        .. (reason == "listed" and " (its tooltip lists a quest the game won't name; decided by your log)" or ""))
+    end
     return true
   end
   if needed == false and (reason == NO_MATCH or reason == SWITCHED_OFF or reason == PARTY_UNSURE) then
@@ -1160,13 +1535,15 @@ local function CheckTarget()
   UpdateFocus("target")
   for unit, marker in pairs(markers) do
     if SameUnit(unit, "target") then
-      Helper.Print(marker.kind == "both" and "Matched unfinished kill and loot objectives."
-        or (marker.kind == "item" and "Matched an unfinished loot objective." or "Matched an unfinished kill objective."))
+      Helper.Print(marker.kind == "secret" and "Using secret-safe quest matching in this instance (icon shows only if an unfinished objective of yours matches)."
+        or (marker.kind == "both" and "Matched unfinished kill and loot objectives."
+        or (marker.kind == "item" and "Matched an unfinished loot objective." or "Matched an unfinished kill objective.")))
       return
     end
   end
   local kind, reason = NeededObjective("target")
-  Helper.Print(kind and "Matched a quest objective. Forever currently exposes no visible nameplate anchor for the target." or reason)
+  Helper.Print(kind == "secret" and "Using secret-safe quest matching in this instance (icon shows only if an unfinished objective of yours matches)."
+    or (kind and "Matched a quest objective. Forever currently exposes no visible nameplate anchor for the target." or reason))
 end
 
 Helper.Feature(function()

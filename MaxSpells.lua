@@ -16,6 +16,31 @@ local LEARN_LIMIT = 64
 local SPEC_QUIET, SPEC_LIMIT = 3, 15
 local placementBars = { "MainActionBar", "MultiBarBottomLeft", "MultiBarBottomRight",
     "MultiBarRight", "MultiBarLeft", "MultiBar5", "MultiBar6", "MultiBar7" }
+-- Forever 1.60.1 structured spell tooltip requirements (TooltipInfoSharedDocumentation):
+-- UsageRequirement (43) + ShapeshiftForm (10) identifies form/stance-locked abilities.
+local USAGE_REQ_LINE = Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.UsageRequirement or 43
+local SHAPESHIFT_REQ = Enum and Enum.TooltipDataUsageRequirementType and Enum.TooltipDataUsageRequirementType.ShapeshiftForm or 10
+-- Verified static bonus-bar defaults for classes whose forms/stances reliably page Bar 1 on Forever 1.60.1.
+-- Rogue Stealth, Priest Shadowform, and Druid Moonkin/Aquatic/Travel intentionally have NO static default;
+-- live observation (ObserveShapeshiftBar) records db.formBars whenever the client actually pages Bar 1.
+local DEFAULT_FORM_PAGES = {
+    DRUID = {
+        { spellID = 768,  fallback = "Cat Form",       page = 7 },
+        { spellID = 5487, fallback = "Bear Form",      page = 9 },
+        { spellID = 9634, fallback = "Dire Bear Form", page = 9 },
+    },
+    WARRIOR = {
+        { spellID = 2457, fallback = "Battle Stance",    page = 7 },
+        { spellID = 71,   fallback = "Defensive Stance", page = 8 },
+        { spellID = 2458, fallback = "Berserker Stance", page = 9 },
+    },
+}
+-- Classes with an unshifted Page 1 (slots 1-12) that gets hidden when a bonus bar is active.
+-- Warriors are intentionally excluded because slots 1-12 are unreachable for them (they are always in a stance).
+local BASE_PAGE_LABELS = {
+    DRUID = "Caster",
+    ROGUE = "Normal",
+}
 local db, ready
 local driver = CreateFrame("Frame")
 local rankWanted = false
@@ -290,14 +315,68 @@ local function FirstEmptySlot()
     end
 end
 
+local function MainBarButtonCount()
+    local bar = _G.MainActionBar
+    if not Secret(bar) and type(bar) == "table" and Number(bar.numButtonsShowable)
+        and bar.numButtonsShowable >= 1 and bar.numButtonsShowable <= 12 then
+        return math.floor(bar.numButtonsShowable)
+    end
+    return 12
+end
+
+local function PageSlotRange(page)
+    local first = (page - 1) * 12 + 1
+    return first, first + MainBarButtonCount() - 1
+end
+
+local function SlotHasSpell(slot, entry)
+    local kind, id = Action(slot)
+    if kind == "spell" and Number(id) then
+        if id == entry.id then return true end
+        local other = spells[id] or Spell(id)
+        if other and other.name == entry.name then return true end
+    end
+    return false
+end
+
+local function AlreadyInSlotRange(entry, firstSlot, lastSlot)
+    for slot = firstSlot, lastSlot do
+        if SlotHasSpell(slot, entry) then return true end
+    end
+    return false
+end
+
+local function FirstEmptyPageSlot(page)
+    local firstSlot, lastSlot = PageSlotRange(page)
+    for slot = firstSlot, lastSlot do
+        if not IsTotemSlot(slot) and SlotMatches(slot) then return slot end
+    end
+end
+
+local function FirstEmptySharedSlot()
+    for barIndex = 2, #placementBars do
+        local bar = _G[placementBars[barIndex]]
+        for index = 1, 12 do
+            local slot = VisibleSlot(bar, index)
+            if slot and SlotMatches(slot) then return slot, bar, index end
+        end
+    end
+end
+
+local function AlreadyOnSharedBar(entry)
+    for barIndex = 2, #placementBars do
+        local bar = _G[placementBars[barIndex]]
+        for index = 1, 12 do
+            local slot = VisibleSlot(bar, index)
+            if slot and SlotHasSpell(slot, entry) then return true end
+        end
+    end
+    return false
+end
+
 local function AlreadyOnBar(entry)
     for slot = 1, SLOT_LIMIT do
-        local kind, id = Action(slot)
-        if kind == "spell" and Number(id) then
-            if id == entry.id then return true end
-            local other = spells[id] or Spell(id)
-            if other and other.name == entry.name then return true end
-        end
+        if SlotHasSpell(slot, entry) then return true end
     end
     return false
 end
@@ -397,7 +476,7 @@ local function ReleaseOwnedCursor()
     end
 end
 
-local function SetSpellNow(slot, old, highest, bar, index)
+local function SetSpellNow(slot, old, highest, bar, index, targetPage, barLabel)
     if Locked() then return false, true, "waiting for combat to end" end
     if Cursor() ~= nil then return false, true, "waiting for an empty cursor" end
     if not SlotMatches(slot, old) then return false, true, "action changed during scan" end
@@ -418,8 +497,24 @@ local function SetSpellNow(slot, old, highest, bar, index)
     end
     ownedCursorID = highest.id
     if Locked() then return false, true, "waiting for combat to end" end
-    if (not old and (not db.autoPlace or TemporaryBar() or VisibleSlot(bar, index) ~= slot or AlreadyOnBar(highest)))
-        or not SlotMatches(slot, old) then
+    local invalidNew = false
+    if not old then
+        if not db.autoPlace or TemporaryBar() then
+            invalidNew = true
+        elseif targetPage ~= nil then
+            local firstSlot, lastSlot = PageSlotRange(targetPage)
+            if slot < firstSlot or slot > lastSlot
+                or (targetPage == 1 and AlreadyOnBar(highest))
+                or (targetPage ~= 1 and (AlreadyInSlotRange(highest, firstSlot, lastSlot) or AlreadyOnSharedBar(highest))) then
+                invalidNew = true
+            end
+        elseif bar ~= nil and barLabel == "secondary" then
+            if VisibleSlot(bar, index) ~= slot or AlreadyOnSharedBar(highest) then invalidNew = true end
+        elseif VisibleSlot(bar, index) ~= slot or AlreadyOnBar(highest) then
+            invalidNew = true
+        end
+    end
+    if invalidNew or not SlotMatches(slot, old) then
         ReleaseOwnedCursor()
         return false, true, "action changed during pickup"
     end
@@ -446,10 +541,11 @@ local function SetSpellNow(slot, old, highest, bar, index)
             end
             Log(Literal(highest.name) .. ": Rank " .. old.rank .. " -> Rank " .. highest.rank .. " in slot " .. slot)
         else
+            local barNote = (targetPage ~= nil and Text(barLabel)) and (" (" .. Literal(barLabel) .. " bar)") or ""
             if db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted()) then
-                Say("Placed " .. Literal(highest.name) .. " in empty slot " .. slot .. ".")
+                Say("Placed " .. Literal(highest.name) .. " in empty slot " .. slot .. barNote .. ".")
             end
-            Log(Literal(highest.name) .. " (" .. highest.id .. "): placed in slot " .. slot .. ", never on your bars before")
+            Log(Literal(highest.name) .. " (" .. highest.id .. "): placed in slot " .. slot .. barNote .. ", never on your bars before")
         end
         return true, blocked, blocked and "waiting for combat/cursor" or nil
     end
@@ -583,6 +679,160 @@ local function QueueLearned(id)
     end)
 end
 
+local function PlayerClass()
+    if type(UnitClass) ~= "function" then return nil end
+    local ok, _, classTag = pcall(UnitClass, "player")
+    if ok and Text(classTag) then return classTag end
+end
+
+local function NormalizeFormName(name)
+    if not Text(name) then return nil end
+    local trimmed = name:match("^%s*(.-)%s*$")
+    if trimmed and trimmed ~= "" then return trimmed:lower() end
+end
+
+local function SpellNameByID(id)
+    if not Number(id) or id <= 0 or not C_Spell then return nil end
+    if type(C_Spell.GetSpellName) == "function" then
+        local ok, name = pcall(C_Spell.GetSpellName, id)
+        if ok and Text(name) then return name end
+    end
+    if type(C_Spell.GetSpellInfo) == "function" then
+        local ok, info = pcall(C_Spell.GetSpellInfo, id)
+        if ok and not Secret(info) and type(info) == "table" and Text(info.name) then return info.name end
+    end
+end
+
+local function DefaultFormPage(formKey)
+    local classTag = PlayerClass()
+    local list = classTag and DEFAULT_FORM_PAGES[classTag]
+    if not list then return nil end
+    for _, spec in ipairs(list) do
+        local localized = NormalizeFormName(SpellNameByID(spec.spellID))
+        if (localized and localized == formKey) or NormalizeFormName(spec.fallback) == formKey then
+            return spec.page
+        end
+    end
+end
+
+local function ResolveFormPage(formKey)
+    if db and type(db.formBars) == "table" then
+        local observed = db.formBars[formKey]
+        if observed == 0 then return 0 end
+        if Number(observed) and observed >= 7 and observed <= SLOT_LIMIT / 12 and observed % 1 == 0 then
+            return observed
+        end
+    end
+    return DefaultFormPage(formKey)
+end
+
+local function ShowingBonusBar()
+    if not C_ActionBar or type(C_ActionBar.GetBonusBarOffset) ~= "function" then return false end
+    local offOK, offset = pcall(C_ActionBar.GetBonusBarOffset)
+    if not offOK or not Number(offset) or offset < 1 then return false end
+    if type(C_ActionBar.GetActionBarPage) == "function" then
+        local pgOK, page = pcall(C_ActionBar.GetActionBarPage)
+        if pgOK and Number(page) and page ~= 1 then return false end
+    end
+    return true
+end
+
+-- Observes the live bonus-bar page for whichever form/stance/stealth is currently active.
+-- Records 0 when a form does not page Bar 1 (overriding any static default) and records page >= 7
+-- when it does (enabling routing for any form/stealth that actually pages Bar 1 on this client).
+local function ObserveShapeshiftBar()
+    if not ready or not db or TemporaryBar() or Switching() then return end
+    if type(GetShapeshiftForm) ~= "function" or type(GetShapeshiftFormInfo) ~= "function" then return end
+    if not C_ActionBar or type(C_ActionBar.GetBonusBarOffset) ~= "function"
+        or type(C_ActionBar.GetBonusBarIndex) ~= "function" then
+        return
+    end
+    local formOK, formSlot = pcall(GetShapeshiftForm)
+    if not formOK or not Number(formSlot) or formSlot < 1 then return end
+    -- Druid Cat + Prowl keeps Cat Form's stance slot; never let stealth state overwrite Cat Form's page.
+    if PlayerClass() == "DRUID" and type(IsStealthed) == "function" then
+        local stealthOK, stealthed = pcall(IsStealthed)
+        if stealthOK and True(stealthed) then return end
+    end
+    local infoOK, _, _, _, spellID = pcall(GetShapeshiftFormInfo, formSlot)
+    if not infoOK or not Number(spellID) or spellID <= 0 then return end
+    local key = NormalizeFormName(SpellNameByID(spellID))
+    if not key then return end
+    local offOK, offset = pcall(C_ActionBar.GetBonusBarOffset)
+    local idxOK, index = pcall(C_ActionBar.GetBonusBarIndex)
+    if not offOK or not Number(offset) then return end
+    local page
+    if offset >= 1 and idxOK and Number(index) and index >= 7 and index <= SLOT_LIMIT / 12 and index % 1 == 0 then
+        page = index
+    elseif offset == 0 then
+        page = 0
+    else
+        return
+    end
+    if type(db.formBars) ~= "table" then db.formBars = {} end
+    if db.formBars[key] ~= page then db.formBars[key] = page end
+end
+
+local function StripFormPrefix(text)
+    local fmt = _G.SPELL_REQUIRED_FORM
+    if not Text(fmt) then fmt = "Requires %s" end
+    local pat = "^" .. fmt:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"):gsub("%%%%s", "(.-)") .. "$"
+    return text:match(pat) or text
+end
+
+local function RequiredFormNames(spellID)
+    if not (C_TooltipInfo and type(C_TooltipInfo.GetSpellByID) == "function") then return nil, false end
+    local ok, data = pcall(C_TooltipInfo.GetSpellByID, spellID)
+    local lines = ok and not Secret(data) and type(data) == "table" and not Secret(data.lines)
+        and type(data.lines) == "table" and data.lines or nil
+    if not lines or #lines == 0 then
+        if C_Spell and type(C_Spell.IsSpellDataCached) == "function" then
+            local cachedOK, cached = pcall(C_Spell.IsSpellDataCached, spellID)
+            if cachedOK and not Secret(cached) and cached == false then
+                RequestData(spellID)
+                return nil, true
+            end
+        end
+        return nil, false
+    end
+    local forms, seenKey = {}, {}
+    for _, line in ipairs(lines) do
+        if not Secret(line) and type(line) == "table" and not Secret(line.type) and not Secret(line.requirementType)
+            and line.type == USAGE_REQ_LINE and line.requirementType == SHAPESHIFT_REQ and Text(line.leftText) then
+            local stripped = StripFormPrefix(line.leftText):gsub("、", ","):gsub("，", ",")
+            for part in stripped:gmatch("[^,]+") do
+                local label = part:match("^%s*(.-)%s*$")
+                local key = NormalizeFormName(label)
+                if key and not seenKey[key] then
+                    seenKey[key] = true
+                    forms[#forms + 1] = { key = key, label = label }
+                end
+            end
+        end
+    end
+    return #forms > 0 and forms or nil, false
+end
+
+local function TargetFormBars(spellID)
+    if not db or db.placeFormBars == false then return nil, false, false end
+    local forms, needsData = RequiredFormNames(spellID)
+    if needsData then return nil, true, false end
+    if not forms then return nil, false, false end
+    local targets, seenPage, hasUnpaged = {}, {}, false
+    for _, form in ipairs(forms) do
+        local page = ResolveFormPage(form.key)
+        if Number(page) and page >= 7 and page <= SLOT_LIMIT / 12 and page % 1 == 0 then
+            if not seenPage[page] then
+                seenPage[page] = true
+                targets[#targets + 1] = { page = page, label = form.label }
+            end
+        else
+            hasUnpaged = true
+        end
+    end
+    return #targets > 0 and targets or nil, false, hasUnpaged
+end
+
 local function ProcessLearned()
     CheckGroup()   -- (a switch not yet reported drops what it taught before this runs)
     local index = 1
@@ -615,24 +865,105 @@ local function ProcessLearned()
             NotPlaced(entry.id, "reserved by your active bar profile")
         elseif not queued.fresh then
             NotPlaced(queued.id, "you had it before (spellbook or bars, either spec)")
-        elseif (not entry.rank or entry.rank == 1) and not AlreadyOnBar(entry) then
+        elseif not entry.rank or entry.rank == 1 then
             local family = families[entry.name]
             if not family or not family.ambiguous then
                 local best = family and family.highest or entry
-                local slot, bar, button = FirstEmptySlot()
-                if slot then
-                    local changed, blocked, reason = SetSpell(slot, nil, best, bar, button)
-                    if changed then
-                        stats.placed = stats.placed + 1
-                        if Helper.BarLayouts and Helper.BarLayouts.NoteAutoPlace then Helper.BarLayouts.NoteAutoPlace(slot) end
+                local targets, needsFormData, hasUnpaged = TargetFormBars(best.id)
+                if needsFormData then
+                    defer = true
+                elseif targets then
+                    if not AlreadyOnSharedBar(best) and (queued.placedPartial or not AlreadyOnBar(entry)) then
+                        local anyFull, fullLabel, stopLoop = false, nil, false
+                        for _, target in ipairs(targets) do
+                            local firstSlot, lastSlot = PageSlotRange(target.page)
+                            if not AlreadyInSlotRange(best, firstSlot, lastSlot) then
+                                local slot = FirstEmptyPageSlot(target.page)
+                                if slot then
+                                    local changed, blocked, reason = SetSpell(slot, nil, best, nil, nil, target.page, target.label)
+                                    if changed then
+                                        stats.placed = stats.placed + 1
+                                        queued.placedPartial = true
+                                        if Helper.BarLayouts and Helper.BarLayouts.NoteAutoPlace then
+                                            Helper.BarLayouts.NoteAutoPlace(slot)
+                                        end
+                                    end
+                                    if reason then stats.status = reason end
+                                    if blocked then stopLoop = true; break end
+                                else
+                                    anyFull = true
+                                    fullLabel = fullLabel or target.label
+                                end
+                            end
+                        end
+                        if stopLoop then break end
+                        if (anyFull or hasUnpaged) and not AlreadyOnSharedBar(best) then
+                            local slot, bar, button = FirstEmptySharedSlot()
+                            if slot then
+                                local changed, blocked, reason = SetSpell(slot, nil, best, bar, button, nil, "secondary")
+                                if changed then
+                                    stats.placed = stats.placed + 1
+                                    queued.placedPartial = true
+                                    if Helper.BarLayouts and Helper.BarLayouts.NoteAutoPlace then
+                                        Helper.BarLayouts.NoteAutoPlace(slot)
+                                    end
+                                end
+                                if reason then stats.status = reason end
+                                if not changed and blocked then break end
+                            elseif anyFull then
+                                if db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted()) then
+                                    Say("No empty slot on the " .. Literal(fullLabel) .. " bar or secondary bars for " .. Literal(entry.name) .. ".")
+                                end
+                                NotPlaced(queued.id, "no empty slot on the " .. Literal(fullLabel) .. " bar or secondary bars")
+                            end
+                        end
                     end
-                    if reason then stats.status = reason end
-                    if not changed and blocked then break end
-                else
-                    if db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted()) then
-                        Say("No empty slot on the visible action bars for " .. Literal(entry.name) .. ".")
+                elseif not AlreadyOnBar(entry) then
+                    local baseLabel = (db.placeFormBars ~= false and ShowingBonusBar()) and BASE_PAGE_LABELS[PlayerClass()] or nil
+                    if baseLabel then
+                        local slot = FirstEmptyPageSlot(1)
+                        if slot then
+                            local changed, blocked, reason = SetSpell(slot, nil, best, nil, nil, 1, baseLabel)
+                            if changed then
+                                stats.placed = stats.placed + 1
+                                if Helper.BarLayouts and Helper.BarLayouts.NoteAutoPlace then Helper.BarLayouts.NoteAutoPlace(slot) end
+                            end
+                            if reason then stats.status = reason end
+                            if not changed and blocked then break end
+                        else
+                            local sharedSlot, bar, button = FirstEmptySharedSlot()
+                            if sharedSlot then
+                                local changed, blocked, reason = SetSpell(sharedSlot, nil, best, bar, button, nil, "secondary")
+                                if changed then
+                                    stats.placed = stats.placed + 1
+                                    if Helper.BarLayouts and Helper.BarLayouts.NoteAutoPlace then Helper.BarLayouts.NoteAutoPlace(sharedSlot) end
+                                end
+                                if reason then stats.status = reason end
+                                if not changed and blocked then break end
+                            else
+                                if db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted()) then
+                                    Say("No empty slot on the " .. baseLabel .. " bar or secondary bars for " .. Literal(entry.name) .. ".")
+                                end
+                                NotPlaced(queued.id, "no empty slot on the " .. baseLabel .. " bar or secondary bars")
+                            end
+                        end
+                    else
+                        local slot, bar, button = FirstEmptySlot()
+                        if slot then
+                            local changed, blocked, reason = SetSpell(slot, nil, best, bar, button)
+                            if changed then
+                                stats.placed = stats.placed + 1
+                                if Helper.BarLayouts and Helper.BarLayouts.NoteAutoPlace then Helper.BarLayouts.NoteAutoPlace(slot) end
+                            end
+                            if reason then stats.status = reason end
+                            if not changed and blocked then break end
+                        else
+                            if db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted()) then
+                                Say("No empty slot on the visible action bars for " .. Literal(entry.name) .. ".")
+                            end
+                            NotPlaced(queued.id, "no empty slot on the visible action bars")
+                        end
                     end
-                    NotPlaced(queued.id, "no empty slot on the visible action bars")
                 end
             end
         end
@@ -892,11 +1223,20 @@ local function Debug()
     Say("max-rank spells, ReadyToWork v" .. Helper.version .. "; client=" .. Literal(version) .. "; build=" .. Literal(build) ..
         "; interface=" .. (Number(interface) and interface or "unknown") .. ".")
     Say("enabled=" .. tostring(db.enabled) .. "; cast checks=" .. tostring(db.castCheck) ..
-        "; new-spell placement=" .. tostring(db.autoPlace) .. "; learned queue=" .. #learnQueue ..
+        "; new-spell placement=" .. tostring(db.autoPlace) .. "; form/stance bars=" .. tostring(db.placeFormBars ~= false) ..
+        "; learned queue=" .. #learnQueue ..
         "; pending=" .. tostring(pending) .. "; status=" .. (stats.status or "waiting") ..
         "; ranked families=" .. (stats.families or 0) .. "; ambiguous=" .. (stats.ambiguous or 0) ..
         "; spell buttons=" .. (stats.spellButtons or 0) .. "; macros=" .. (stats.macros or 0) ..
         "; unresolved/unranked=" .. (stats.unresolved or 0) .. "; slots=1-" .. SLOT_LIMIT .. ".")
+    if type(db.formBars) == "table" and next(db.formBars) ~= nil then
+        local seenBars = {}
+        for formKey, page in pairs(db.formBars) do
+            seenBars[#seenBars + 1] = Literal(formKey) .. "=" .. (page == 0 and "none" or ("page " .. tostring(page)))
+        end
+        table.sort(seenBars)
+        Say("Observed form/stance bars: " .. table.concat(seenBars, ", ") .. ".")
+    end
     Say("learned spells not placed=" .. (stats.notPlaced or 0) ..
         (stats.lastNotPlaced and ("; last: " .. stats.lastNotPlaced) or "") .. ".")
     local log = type(db.learnLog) == "table" and db.learnLog or {}
@@ -939,6 +1279,11 @@ local function Command(message)
         else Say("Use /rtw spells place on or /rtw spells place off."); return end
         if not db.autoPlace then learnQueue, learnedByID = {}, {} end
         Say("Place newly learned spells on your bars = " .. (db.autoPlace and "on" or "off") .. ".")
+    elseif command == "formbars" then
+        if argument == "" or argument == "toggle" then db.placeFormBars = db.placeFormBars == false
+        elseif argument == "on" or argument == "off" then db.placeFormBars = argument == "on"
+        else Say("Use /rtw spells formbars on or /rtw spells formbars off."); return end
+        Say("Place form/stance spells on their own bar = " .. (db.placeFormBars ~= false and "on" or "off") .. ".")
     elseif command == "multi" then
         if argument == "" or argument == "toggle" then db.keepLowerMulti = db.keepLowerMulti == false
         elseif argument == "on" then db.keepLowerMulti = true
@@ -995,7 +1340,7 @@ local function Command(message)
         Say("Spell ranks settings are in ReadyToWork's settings window: /rtw settings spells.")
         if Helper.OpenSettings and command ~= "minimap" then Helper.OpenSettings("maxSpells") end
     else
-        Say("/rtw spells scan | on | off | multi [on|off] | keep [id|clear] | place [on|off] | casts [on|off] | status  (/bms and /mrb still work)")
+        Say("/rtw spells scan | on | off | multi [on|off] | keep [id|clear] | place [on|off] | formbars [on|off] | casts [on|off] | status  (/bms and /mrb still work)")
         Say("Rank upgrades are on by default. Lower ranks stay untouched when a higher rank is on your bars or pinned under Settings > Spell ranks.")
     end
 end
@@ -1007,7 +1352,7 @@ SLASH_BALMAXSPELLS4 = "/maxrankbars"
 SlashCmdList.BALMAXSPELLS = Command
 Helper.commands.spells = Command
 Helper.commands.maxspells = Command
-Helper.help[#Helper.help + 1] = "/rtw spells [scan|on|off|multi|keep|place|status] - keep your bars on max ranks while protecting chosen downranks"
+Helper.help[#Helper.help + 1] = "/rtw spells [scan|on|off|multi|keep|place|formbars|status] - keep your bars on max ranks while protecting chosen downranks"
 
 -- Shared with BarLayouts.lua, so saving and restoring bars reads spells, the cursor and combat exactly as
 -- the rank upgrades do.
@@ -1090,6 +1435,8 @@ Helper.Feature(function()
     end
     if type(db.castCheck) ~= "boolean" then db.castCheck = false end
     if Secret(db.autoPlace) or type(db.autoPlace) ~= "boolean" then db.autoPlace = true end
+    if Secret(db.placeFormBars) or type(db.placeFormBars) ~= "boolean" then db.placeFormBars = true end
+    if type(db.formBars) ~= "table" then db.formBars = {} end
     if Secret(db.blockGamePush) or type(db.blockGamePush) ~= "boolean" then db.blockGamePush = true end
     if Secret(db.keepLowerMulti) or type(db.keepLowerMulti) ~= "boolean" then db.keepLowerMulti = true end
     if type(db.keepRanks) ~= "table" then db.keepRanks = {} end
@@ -1119,9 +1466,10 @@ Helper.Feature(function()
     for name in pairs(bookEvents) do driver:RegisterEvent(name) end
     for _, name in ipairs(barEvents) do driver:RegisterEvent(name) end
     for _, name in ipairs({ "ACTIVE_TALENT_GROUP_CHANGED", "ACTIVE_COMBAT_CONFIG_CHANGED", "PLAYER_TALENT_UPDATE",
-        "SPELL_PUSHED_TO_ACTIONBAR", "CVAR_UPDATE" }) do
+        "SPELL_PUSHED_TO_ACTIONBAR", "CVAR_UPDATE", "UPDATE_SHAPESHIFT_FORMS" }) do
         pcall(driver.RegisterEvent, driver, name)
     end
+    ObserveShapeshiftBar()
     syncCastEvent()
     ApplyGamePush()
     Request(true,nil,true)
@@ -1130,7 +1478,10 @@ end)
 driver:SetScript("OnEvent", function(self, event, arg1, arg2, guildPerk)
     if not ready then return end
     -- World entry only matters while the initial spellbook is becoming available.
-    if event == "PLAYER_ENTERING_WORLD" and not True(arg1) and not True(arg2) then return end
+    if event == "PLAYER_ENTERING_WORLD" then
+        if not True(arg1) and not True(arg2) then return end
+        ObserveShapeshiftBar()
+    end
     if specGroup == nil then specGroup = ActiveGroup() end   -- (spec groups may not be ready at login)
     if bookEvents[event] then
         if (event == "SPELL_DATA_LOAD_RESULT" or event == "SPELL_TEXT_UPDATE") and
@@ -1210,8 +1561,13 @@ driver:SetScript("OnEvent", function(self, event, arg1, arg2, guildPerk)
             if Switching() then SpecSwitch() end
             if pending or #learnQueue > 0 then Request(false) end
         end
+    elseif event == "UPDATE_SHAPESHIFT_FORMS" then
+        ObserveShapeshiftBar()
+    elseif event == "UPDATE_SHAPESHIFT_FORM" or event == "UPDATE_BONUS_ACTIONBAR" then
+        ObserveShapeshiftBar()
+        if pending or #learnQueue > 0 then Request(event == "UPDATE_SHAPESHIFT_FORM") end
     else
         if event == "PLAYER_REGEN_ENABLED" and pushWaiting then pushWaiting = false; ApplyGamePush() end
-        if pending or #learnQueue > 0 then Request(event == "UPDATE_SHAPESHIFT_FORM") end
+        if pending or #learnQueue > 0 then Request(false) end
     end
 end)

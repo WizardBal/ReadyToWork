@@ -44,9 +44,10 @@ local function HideTarget(name, target)
   end
   if not target or not target.SetAlpha then return end
   if not rec then
+    local cur = target.GetAlpha and target:GetAlpha()
     hiddenTargets[name] = {
       frame = target,
-      alpha = (target.GetAlpha and target:GetAlpha()) or 1,
+      alpha = (type(cur) == "number" and cur > 0) and cur or 1,
     }
   end
   target:SetAlpha(0)
@@ -288,7 +289,11 @@ function Unlock.Preview(show)
   if not previewing then return false, 0 end
   previewing = false
   if not active then
-    for _, overlay in pairs(overlays) do overlay:Hide() end
+    for _, overlay in pairs(overlays) do
+      if overlay.EnableMouse then overlay:EnableMouse(false) end
+      if overlay.EnableMouseWheel then overlay:EnableMouseWheel(false) end
+      overlay:Hide()
+    end
     RestoreAllTargets()
   end
   return false, 0
@@ -355,7 +360,11 @@ end
 function Unlock.Stop()
   active = false
   previewing = false
-  for _, overlay in pairs(overlays) do overlay:Hide() end
+  for _, overlay in pairs(overlays) do
+    if overlay.EnableMouse then overlay:EnableMouse(false) end
+    if overlay.EnableMouseWheel then overlay:EnableMouseWheel(false) end
+    overlay:Hide()
+  end
   RestoreAllTargets()
   if bar and bar:IsShown() then bar:Hide() end
   local cb = stopCallback
