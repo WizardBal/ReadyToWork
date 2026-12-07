@@ -1,6 +1,6 @@
 # ReadyToWork
 
-Quality-of-life helpers for **World of Warcraft: Forever** (`v2.1.0`).
+Quality-of-life helpers for **World of Warcraft: Forever** (`v2.2.0`).
 
 Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over automatically, and `/bh`, `/balhelper`, `/minifan`, and `/mmfan` still work alongside `/rtw` and `/readytowork`.
 
@@ -18,7 +18,7 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
   - Left rail with **Search**, **Home** (live summary cards with toggles), **General settings**, every page grouped by category with live on/off status dots, and **What's new** (`CHANGELOG`) at the bottom (`/rtw updates`).
   - Each page shows live summary strips, **Behavior**, **Lists**, and **Appearance & position** (including **Move**), plus a **···** menu (**Restore defaults...**, **Copy from character** on per-character pages, **Undo this page's last change**, **Undo this page's changes since opening**).
   - Footer with **Undo** (takes back the newest change made anywhere: window, `/rtw` command, or frame drag), **Revert visit**, and **Reload UI**.
-  - **Per-character vs. account-wide settings:** **Sell & repair**, **Auto-open**, **Quick destroy**, **Spell ranks**, and **Talk & quests** are saved per character (existing characters keep their lists; new alts start clean). Copy settings between characters via **General settings > Character settings**, a page's **···** menu, or `/rtw copy [character] [helper]`.
+  - **Per-character vs. account-wide settings:** **Auto-sell & auto-repair**, **Auto-open**, **Quick destroy**, **Spell ranks**, and **Talk & quests** are saved per character (existing characters keep their lists; new alts start clean). Copy settings between characters via **General settings > Character settings**, a page's **···** menu, or `/rtw copy [character] [helper]`.
 - **Unlock mode (`/rtw unlock`, **Move frames** button, or key binding):**
   - Outlines ReadyToWork's movable frames (**Destroy button**, **Bar profile swap button**, **Flight timer**, **Loot roll window**), even while hidden.
   - Drag to move, mouse wheel to resize (in place around the center), right-click to reset. **Done**, Escape, or `/rtw unlock` ends it.
@@ -36,9 +36,9 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 
 ## Helpers
 
-### Sell & repair (`/rtw vendor`)
+### Auto-sell & auto-repair (`/rtw vendor`)
 - **Auto-repair:** repairs your gear when a repair-capable vendor opens (**Repair at vendors**), optionally using guild funds first when allowed (**Use guild funds first**). Hold **Shift** while opening a vendor to skip both repair and selling once.
-- **Auto-sell:** sells paid gray items and any white items you add via **Drop to auto-vendor** on the merchant bar or the **Sell & repair** page.
+- **Auto-sell:** sells paid gray items and any white or green items you add via **Drop to auto-vendor** on the merchant bar or the **Auto-sell & auto-repair** page.
 - **Sell preview & Buy back:** hover **Sell items** under the merchant frame for an itemized preview; click **Buy back sale** to buy back only what ReadyToWork sold during that visit.
 - **Commands:** `/rtw vendor [on|off|now|log|total|buyback]`, `/rtw vendor repair [on|off|now|guild on|guild off]`, `/rtw vendor chat [on|off]`.
 
@@ -120,5 +120,5 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 ## Combat behavior
 
 Everything ReadyToWork can safely do in combat keeps working during fights:
-- **Works normally in combat:** Gather tooltips on corpses (using cached skill ranks/bonuses and tooltip corpse levels when Blizzard hides live unit/skill APIs; on Forever `1.60.1`, Blizzard secret-locks hovered 3D world-object names during combat until combat ends), Quest markers, Settings window, Unlock mode (for ReadyToWork's own frames), Minimap button dragging/toggling, Quick destroy, Flight timer, Loot rolls, Sell & repair, Talk & quests, and saving/auto-updating Bar profiles.
+- **Works normally in combat:** Gather tooltips on corpses (using cached skill ranks/bonuses and tooltip corpse levels when Blizzard hides live unit/skill APIs; on Forever `1.60.1`, Blizzard secret-locks hovered 3D world-object names during combat until combat ends), Quest markers, Settings window, Unlock mode (for ReadyToWork's own frames), Minimap button dragging/toggling, Quick destroy, Flight timer, Loot rolls, Auto-sell & auto-repair, Talk & quests, and saving/auto-updating Bar profiles.
 - **Deferred by WoW combat lockdown until combat ends:** Loading bar profiles, upgrading/placing spells on action bars, auto-opening bag containers, and reparenting third-party addon minimap buttons into/out of the fan.

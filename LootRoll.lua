@@ -11,11 +11,13 @@ local _, Helper = ...
 local LootRoll = {}
 Helper.LootRoll = LootRoll
 
-local MIN_BTN_SIZE, MAX_BTN_SIZE = 48, 96
+local MIN_BTN_SIZE, MAX_BTN_SIZE = 24, 96
 local MIN_VISIBLE, MAX_VISIBLE = 1, 6
 local OUTSIDE_GRACE = 15 * 60
+local MAX_HISTORY_DUNGEONS = 10
 local MAX_HISTORY_ITEMS = 200
-local CARD_GAP = 10
+local CARD_GAP = 8
+local runSeq = 0
 
 local ICON_NEED = "Interface\\Buttons\\UI-GroupLoot-Dice-Up"
 local ICON_GREED = "Interface\\Buttons\\UI-GroupLoot-Coin-Up"
@@ -499,17 +501,57 @@ end
 local function EnsureHistoryTable()
   if not settings then return nil end
   if type(settings.history) ~= "table" then settings.history = {} end
-  if type(settings.history.items) ~= "table" then settings.history.items = {} end
-  return settings.history
+  local h = settings.history
+  if type(h.items) ~= "table" then h.items = {} end
+  if type(h.runs) ~= "table" then h.runs = {} end
+  if #h.runs == 0 and type(h.dungeon) == "string" and h.dungeon ~= "" and #h.items > 0 then
+    local id = h.runId or (tostring(h.startedAt or Now()) .. "-0")
+    h.runId = id
+    h.runs[1] = {
+      id = id,
+      dungeon = h.dungeon,
+      mapID = h.mapID or 0,
+      startedAt = h.startedAt or Now(),
+      items = h.items,
+    }
+  end
+  return h
+end
+
+local function EnsureActiveRunArchived(h)
+  if not h or #h.items == 0 then return end
+  if type(h.runs) ~= "table" then h.runs = {} end
+  if h.runId and h.runs[1] and h.runs[1].id == h.runId then
+    h.runs[1].dungeon = h.dungeon or h.runs[1].dungeon
+    h.runs[1].items = h.items
+    return
+  end
+  runSeq = runSeq + 1
+  local started = h.startedAt or Now()
+  local id = tostring(started) .. "-" .. tostring(runSeq)
+  h.runId = id
+  table.insert(h.runs, 1, {
+    id = id,
+    dungeon = h.dungeon or "Dungeon",
+    mapID = h.mapID or 0,
+    startedAt = started,
+    items = h.items,
+  })
+  while #h.runs > MAX_HISTORY_DUNGEONS do
+    table.remove(h.runs)
+  end
 end
 
 local function ResetHistoryForDungeon(dungeonName, mapID)
   if not settings then return nil end
+  local prev = EnsureHistoryTable()
+  local runs = prev and type(prev.runs) == "table" and prev.runs or {}
   settings.history = {
     dungeon = dungeonName,
     mapID = mapID or 0,
     startedAt = Now(),
     items = {},
+    runs = runs,
   }
   CoalesceSettingsRefresh()
   return settings.history
@@ -566,6 +608,7 @@ local function RecordHistoryStart(roll)
   while #h.items > MAX_HISTORY_ITEMS do
     table.remove(h.items, 1)
   end
+  EnsureActiveRunArchived(h)
   CoalesceSettingsRefresh()
   return entry
 end
@@ -964,7 +1007,7 @@ end
 -- Accessible UI -------------------------------------------------------------------------------------------
 
 local function ButtonSize()
-  local s = settings and tonumber(settings.buttonSize) or 64
+  local s = settings and tonumber(settings.buttonSize) or 48
   return math.max(MIN_BTN_SIZE, math.min(MAX_BTN_SIZE, math.floor(s + 0.5)))
 end
 
@@ -979,27 +1022,29 @@ end
 
 local function CardMetrics()
   local s = ButtonSize()
-  local pad = 12
-  local ngGap = 10
-  local passGap = math.max(28, math.floor(s * 0.45))
-  local btnW = math.max(92, math.floor(s * 1.45))
-  local btnH = s + math.max(28, math.floor(s * 0.34))
-  local iconSize = math.max(48, math.floor(s * 0.85))
-  local queueH = math.max(24, math.floor(s * 0.38))
-  local headerH = math.max(58, math.floor(s * 0.92))
-  local barH = 11
+  local pad = math.max(5, math.floor(2 + s * 0.13))
+  local ngGap = math.max(4, math.floor(2 + s * 0.09))
+  local passGap = math.max(10, math.floor(4 + s * 0.24))
+  local btnW = math.floor(28 + s * 0.85)
+  local btnIcon = math.max(14, math.floor(s * 0.65))
+  local btnH = btnIcon + math.max(14, math.floor(10 + s * 0.18))
+  local iconSize = math.max(22, math.floor(s * 0.72))
+  local queueH = math.max(14, math.floor(10 + s * 0.17))
+  local headerH = math.max(26, math.floor(12 + s * 0.56))
+  local barH = math.max(5, math.floor(3 + s * 0.09))
   local cardW = pad * 2 + btnW * 3 + ngGap + passGap
-  local cardH = pad + queueH + 6 + headerH + 8 + barH + 10 + btnH + pad
+  local cardH = pad + queueH + 3 + headerH + 4 + barH + 5 + btnH + pad
   return {
     s = s, pad = pad, ngGap = ngGap, passGap = passGap,
-    btnW = btnW, btnH = btnH, iconSize = iconSize, queueH = queueH, headerH = headerH, barH = barH,
+    btnW = btnW, btnH = btnH, btnIcon = btnIcon, iconSize = iconSize,
+    queueH = queueH, headerH = headerH, barH = barH,
     cardW = cardW, cardH = cardH,
-    queueFont = math.max(14, math.floor(s * 0.24)),
-    nameFont = math.max(16, math.floor(s * 0.28)),
-    subFont = math.max(12, math.floor(s * 0.20)),
-    timerFont = math.max(18, math.floor(s * 0.31)),
-    btnFont = math.max(14, math.floor(s * 0.23)),
-    keyFont = math.max(11, math.floor(s * 0.19)),
+    queueFont = math.max(9, math.floor(7 + s * 0.09)),
+    nameFont = math.max(10, math.floor(7 + s * 0.13)),
+    subFont = math.max(9, math.floor(6 + s * 0.10)),
+    timerFont = math.max(11, math.floor(7 + s * 0.15)),
+    btnFont = math.max(9, math.floor(6 + s * 0.11)),
+    keyFont = math.max(9, math.floor(6 + s * 0.09)),
   }
 end
 
@@ -1186,10 +1231,10 @@ local function BuildActionButton(card, kind)
 
   btn.icon = btn:CreateTexture(nil, "ARTWORK")
   btn.icon:SetTexture(style.icon)
-  btn.icon:SetPoint("TOP", 0, -6)
+  btn.icon:SetPoint("TOP", 0, -5)
 
   btn.label = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  btn.label:SetPoint("BOTTOM", 0, 5)
+  btn.label:SetPoint("BOTTOM", 0, 4)
   btn.label:SetText(style.label)
   btn.label:SetTextColor(unpack(style.text))
 
@@ -1296,7 +1341,7 @@ local function EnsureAnchor()
 
   overflowBanner = CreateFrame("Frame", "ReadyToWorkLootRollOverflow", anchor)
   if overflowBanner.EnableMouse then overflowBanner:EnableMouse(false) end
-  overflowBanner:SetHeight(32)
+  overflowBanner:SetHeight(24)
   overflowBanner.bg = overflowBanner:CreateTexture(nil, "BACKGROUND")
   overflowBanner.bg:SetAllPoints()
   SetSolid(overflowBanner.bg, 0.06, 0.08, 0.11, 0.96)
@@ -1304,7 +1349,7 @@ local function EnsureAnchor()
   overflowBanner.setBorder(0.22, 0.84, 0.62, 0.95)
   overflowBanner.text = overflowBanner:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   overflowBanner.text:SetPoint("CENTER")
-  ApplyFont(overflowBanner.text, 15)
+  ApplyFont(overflowBanner.text, 13)
   overflowBanner.text:SetTextColor(1.0, 0.88, 0.34)
   overflowBanner:Hide()
 
@@ -1439,22 +1484,23 @@ local function ApplyCardGeometry(card, m)
   card.queueBg:ClearAllPoints()
   card.queueBg:SetPoint("TOPLEFT", 3, -3)
   card.queueBg:SetPoint("TOPRIGHT", -3, -3)
-  card.queueBg:SetHeight(m.queueH + 6)
+  card.queueBg:SetHeight(m.queueH + 3)
 
   card.queueLine:ClearAllPoints()
-  card.queueLine:SetPoint("TOPLEFT", 3, -(m.queueH + 9))
-  card.queueLine:SetPoint("TOPRIGHT", -3, -(m.queueH + 9))
+  card.queueLine:SetPoint("TOPLEFT", 3, -(m.queueH + 6))
+  card.queueLine:SetPoint("TOPRIGHT", -3, -(m.queueH + 6))
   card.queueLine:SetHeight(1)
 
   card.queueBadge:ClearAllPoints()
-  card.queueBadge:SetPoint("LEFT", card.queueBg, "LEFT", m.pad - 2, 0)
+  card.queueBadge:SetPoint("LEFT", card.queueBg, "LEFT", m.pad - 1, 0)
   ApplyFont(card.queueBadge, m.queueFont)
 
   card.queuePos:ClearAllPoints()
-  card.queuePos:SetPoint("RIGHT", card.queueBg, "RIGHT", -(m.pad - 2), 0)
-  ApplyFont(card.queuePos, math.max(12, m.queueFont - 2))
+  card.queuePos:SetPoint("RIGHT", card.queueBg, "RIGHT", -(m.pad - 1), 0)
+  ApplyFont(card.queuePos, math.max(9, m.queueFont - 1))
 
-  local contentTop = -(m.pad + m.queueH + 6)
+  local contentTop = -(m.pad + m.queueH + 3)
+  local iconGap = m.pad <= 6 and 6 or 8
 
   card.iconBtn:ClearAllPoints()
   card.iconBtn:SetPoint("TOPLEFT", m.pad, contentTop)
@@ -1464,18 +1510,20 @@ local function ApplyCardGeometry(card, m)
   card.timerText:SetPoint("TOPRIGHT", -m.pad, contentTop)
   ApplyFont(card.timerText, m.timerFont)
 
-  local timerSpace = (settings and settings.showTimerText == false) and 0 or math.max(58, m.timerFont * 3)
+  local timerSpace = (settings and settings.showTimerText == false) and 0 or math.max(30, math.floor(m.timerFont * 2.5))
   card.nameText:ClearAllPoints()
-  card.nameText:SetPoint("TOPLEFT", card.iconBtn, "TOPRIGHT", 10, 0)
+  card.nameText:SetPoint("TOPLEFT", card.iconBtn, "TOPRIGHT", iconGap, 0)
   card.nameText:SetPoint("TOPRIGHT", card, "TOPRIGHT", -(m.pad + timerSpace), contentTop)
+  if card.nameText.SetMaxLines then card.nameText:SetMaxLines(m.headerH <= 32 and 1 or 2) end
   ApplyFont(card.nameText, m.nameFont)
 
   card.subText:ClearAllPoints()
-  card.subText:SetPoint("BOTTOMLEFT", card.iconBtn, "BOTTOMRIGHT", 10, 0)
+  card.subText:SetPoint("BOTTOMLEFT", card.iconBtn, "BOTTOMRIGHT", iconGap, 0)
   card.subText:SetPoint("BOTTOMRIGHT", card, "TOPRIGHT", -m.pad, contentTop - m.headerH)
+  if card.subText.SetWordWrap then card.subText:SetWordWrap(false) end
   ApplyFont(card.subText, m.subFont)
 
-  local barY = contentTop - m.headerH - 8
+  local barY = contentTop - m.headerH - 4
   card.barBg:ClearAllPoints()
   card.barBg:SetPoint("TOPLEFT", m.pad, barY)
   card.barBg:SetPoint("TOPRIGHT", -m.pad, barY)
@@ -1487,28 +1535,37 @@ local function ApplyCardGeometry(card, m)
   card.bar:SetHeight(m.barH)
 
   local btnY = m.pad
+  local topIn = m.btnH <= 36 and -3 or -5
+  local botIn = m.btnH <= 36 and 2 or 4
+
   card.needBtn:ClearAllPoints()
   card.needBtn:SetPoint("BOTTOMLEFT", m.pad, btnY)
   card.needBtn:SetSize(m.btnW, m.btnH)
-  card.needBtn.icon:SetSize(m.s, m.s)
+  card.needBtn.icon:ClearAllPoints(); card.needBtn.icon:SetPoint("TOP", 0, topIn)
+  card.needBtn.icon:SetSize(m.btnIcon, m.btnIcon)
+  card.needBtn.label:ClearAllPoints(); card.needBtn.label:SetPoint("BOTTOM", 0, botIn)
   ApplyFont(card.needBtn.label, m.btnFont)
   ApplyFont(card.needBtn.keyText, m.keyFont)
 
   card.greedBtn:ClearAllPoints()
   card.greedBtn:SetPoint("BOTTOMLEFT", card.needBtn, "BOTTOMRIGHT", m.ngGap, 0)
   card.greedBtn:SetSize(m.btnW, m.btnH)
-  card.greedBtn.icon:SetSize(m.s, m.s)
+  card.greedBtn.icon:ClearAllPoints(); card.greedBtn.icon:SetPoint("TOP", 0, topIn)
+  card.greedBtn.icon:SetSize(m.btnIcon, m.btnIcon)
+  card.greedBtn.label:ClearAllPoints(); card.greedBtn.label:SetPoint("BOTTOM", 0, botIn)
   ApplyFont(card.greedBtn.label, m.btnFont)
   ApplyFont(card.greedBtn.keyText, m.keyFont)
 
   card.passDivider:ClearAllPoints()
   card.passDivider:SetPoint("LEFT", card.greedBtn, "RIGHT", math.floor(m.passGap / 2), 0)
-  card.passDivider:SetSize(2, m.btnH - 12)
+  card.passDivider:SetSize(2, math.max(12, m.btnH - 8))
 
   card.passBtn:ClearAllPoints()
   card.passBtn:SetPoint("BOTTOMRIGHT", -m.pad, btnY)
   card.passBtn:SetSize(m.btnW, m.btnH)
-  card.passBtn.icon:SetSize(m.s, m.s)
+  card.passBtn.icon:ClearAllPoints(); card.passBtn.icon:SetPoint("TOP", 0, topIn)
+  card.passBtn.icon:SetSize(m.btnIcon, m.btnIcon)
+  card.passBtn.label:ClearAllPoints(); card.passBtn.label:SetPoint("BOTTOM", 0, botIn)
   ApplyFont(card.passBtn.label, m.btnFont)
   ApplyFont(card.passBtn.keyText, m.keyFont)
 end
@@ -1563,7 +1620,13 @@ local function PopulateCard(card, roll, m, queueIndex, queueTotal)
   if isNext then
     SetSolid(card.queueBg, 0.09, 0.30, 0.20, 0.98)
     SetSolid(card.queueLine, 0.22, 0.88, 0.58, 0.90)
-    local tag = (bindsActive and LootRoll.HasAnyBind()) and "#1  ·  NEXT (KEYBINDS)" or "#1  ·  NEXT IN QUEUE"
+    local hasBinds = bindsActive and LootRoll.HasAnyBind()
+    local tag
+    if m.cardW < 280 then
+      tag = hasBinds and "#1 · NEXT (KEYS)" or "#1 · NEXT"
+    else
+      tag = hasBinds and "#1  ·  NEXT (KEYBINDS)" or "#1  ·  NEXT IN QUEUE"
+    end
     card.queueBadge:SetText(tag)
     card.queueBadge:SetTextColor(1.0, 0.90, 0.36)
     card.queuePos:SetText(("1 of %d"):format(queueTotal or 1))
@@ -1747,7 +1810,8 @@ LayoutCards = function()
 
   local extra = #queue - visible
   if extra > 0 then
-    overflowBanner:SetWidth(m.cardW)
+    overflowBanner:SetSize(m.cardW, m.s <= 36 and 20 or 24)
+    ApplyFont(overflowBanner.text, math.max(10, m.queueFont + 1))
     overflowBanner.text:SetText(("+%d more %s waiting"):format(extra, extra == 1 and "item" or "items"))
     overflowBanner:ClearAllPoints()
     if grow == "down" then
@@ -1961,16 +2025,21 @@ function LootRoll.RollNext(kind)
 end
 
 function LootRoll.History()
-  return EnsureHistoryTable() or { items = {} }
+  return EnsureHistoryTable() or { items = {}, runs = {} }
+end
+
+function LootRoll.Runs()
+  local h = EnsureHistoryTable()
+  return (h and type(h.runs) == "table") and h.runs or {}
 end
 
 function LootRoll.ClearHistory()
   if not settings then return end
   local inDungeon, dungeonName, mapID = InPartyDungeon()
   if inDungeon then
-    settings.history = { dungeon = dungeonName, mapID = mapID, startedAt = Now(), items = {} }
+    settings.history = { dungeon = dungeonName, mapID = mapID, startedAt = Now(), items = {}, runs = {} }
   else
-    settings.history = { items = {} }
+    settings.history = { items = {}, runs = {} }
   end
   CoalesceSettingsRefresh()
 end
@@ -2122,9 +2191,13 @@ SyncPreviewBar = function()
   local sz = ButtonSize()
   local mv = MaxVisible()
   local dir = GrowDirection()
-  previewBar.sizeSlider.slider:SetValue(sz)
+  if math.abs((previewBar.sizeSlider.slider:GetValue() or 0) - sz) > 0.01 then
+    previewBar.sizeSlider.slider:SetValue(sz)
+  end
   previewBar.sizeSlider.valueText:SetText(("%dpx"):format(sz))
-  previewBar.maxSlider.slider:SetValue(mv)
+  if math.abs((previewBar.maxSlider.slider:GetValue() or 0) - mv) > 0.01 then
+    previewBar.maxSlider.slider:SetValue(mv)
+  end
   previewBar.maxSlider.valueText:SetText(tostring(mv))
   previewBar.growBtn.label:SetText(dir == "down" and "Stack: Down" or "Stack: Up")
   if #previewRolls == 0 then
@@ -2140,7 +2213,7 @@ local function EnsurePreviewBar()
   local W = Helper.Widgets
   local bar = CreateFrame("Frame", "ReadyToWorkLootRollPreviewBar", UIParent)
   bar:SetFrameStrata("FULLSCREEN_DIALOG")
-  bar:SetSize(660, 108)
+  bar:SetSize(580, 120)
   bar:SetPoint("TOP", UIParent, "TOP", 0, -28)
   bar:SetMovable(true)
   bar:SetClampedToScreen(true)
@@ -2160,12 +2233,14 @@ local function EnsurePreviewBar()
   end
 
   local title = W and W.Font and W.Font(bar, "heading") or bar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  title:SetPoint("TOPLEFT", 16, -12)
+  title:SetPoint("TOPLEFT", 16, -15)
   title:SetText("Loot roll preview")
 
   local hint = W and W.Font and W.Font(bar, "dim") or bar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  hint:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -4)
-  hint:SetPoint("RIGHT", bar, "RIGHT", -16, 0)
+  hint:SetPoint("TOPLEFT", bar, "TOPLEFT", 16, -44)
+  hint:SetPoint("TOPRIGHT", bar, "TOPRIGHT", -16, -44)
+  hint:SetJustifyH("LEFT")
+  if hint.SetWordWrap then hint:SetWordWrap(false) end
   bar.hint = hint
 
   local doneBtn = MakePreviewButton(bar, "Done", "primary", 68, 26)
@@ -2203,7 +2278,7 @@ local function EnsurePreviewBar()
     if previewBar then previewBar.sizeSlider.valueText:SetText(("%dpx"):format(val)) end
   end)
   sizeSlider:SetPoint("BOTTOMLEFT", 16, 12)
-  sizeSlider:SetWidth(304)
+  sizeSlider:SetWidth(264)
   bar.sizeSlider = sizeSlider
 
   local maxSlider = MakePreviewSlider(bar, "Visible roll cards", MIN_VISIBLE, MAX_VISIBLE, 1, function(val)
@@ -2213,7 +2288,7 @@ local function EnsurePreviewBar()
     if previewBar then previewBar.maxSlider.valueText:SetText(tostring(val)) end
   end)
   maxSlider:SetPoint("BOTTOMRIGHT", -16, 12)
-  maxSlider:SetWidth(304)
+  maxSlider:SetWidth(264)
   bar.maxSlider = maxSlider
 
   bar:Hide()
@@ -2267,11 +2342,18 @@ function LootRoll.Preview(onStop)
   return true
 end
 
-function LootRoll.Apply()
+function LootRoll.Apply(changed)
   if not settings then return end
   if settings.enabled ~= true then
-    LootRoll.HidePreview(true)
-    ReleaseAllToBlizzard()
+    if not changed or changed.enabled then
+      LootRoll.HidePreview(true)
+      ReleaseAllToBlizzard()
+      return
+    end
+    if previewActive then
+      LayoutCards()
+      SyncPreviewBar()
+    end
     return
   end
   EnsureAnchor()
@@ -2412,7 +2494,7 @@ Helper.Feature(function()
     if first == "size" then
       local n = tonumber(second)
       if not n then
-        Helper.Print(("Roll button size: %dpx (48-96)."):format(ButtonSize()))
+        Helper.Print(("Roll button size: %dpx (24-96)."):format(ButtonSize()))
         return
       end
       settings.buttonSize = math.max(MIN_BTN_SIZE, math.min(MAX_BTN_SIZE, math.floor(n + 0.5)))
@@ -2483,7 +2565,7 @@ Helper.Feature(function()
     end
     if first == "clear" then
       LootRoll.ClearHistory()
-      Helper.Print("Current dungeon roll history cleared.")
+      Helper.Print("Dungeon roll history cleared.")
       return
     end
     if first == "reset" then
@@ -2507,7 +2589,7 @@ Helper.Feature(function()
   Helper.commands.lootroll = command
   Helper.commands.lootrolls = command
   Helper.help[#Helper.help + 1] =
-    "/rtw rolls [on|off|test|size <48-96>|max <1-6>|grow up|down|timer|keybinds|bind|clear|reset] - large dungeon loot roll window"
+    "/rtw rolls [on|off|test|size <24-96>|max <1-6>|grow up|down|timer|keybinds|bind|clear|reset] - dungeon loot roll window"
 
   if settings.enabled then
     SyncDungeonState(true)

@@ -1,7 +1,7 @@
 -- Vendors: when a vendor opens, repair (if it can), then sell grey items through the merchant's bulk action
--- and the white items you chose one stack at a time. Hold Shift while opening the vendor to skip both once.
+-- and the white or green items you chose one stack at a time. Hold Shift while opening the vendor to skip both once.
 -- The vendor window gets a Sell items button (hover it to see what will be sold), a drop target for
--- choosing white items, and a Buy back button that takes back what ReadyToWork sold this visit.
+-- choosing white or green items, and a Buy back button that takes back what ReadyToWork sold this visit.
 --
 -- Every gold figure comes from the game: a sale counts once the items have left your bags (and, one stack at
 -- a time, once the vendor's buyback list shows them), a repair once the game's repair cost has dropped, a
@@ -114,8 +114,11 @@ end
 
 -- A pending item price is requested by SellPrice and may resolve before
 -- the merchant batch runs again.
-local function saleableWhite(info, bag, slot)
-  if not info or info.quality ~= 1 or info.hasNoValue or not info.itemID then return false end
+local COMMON = Enum and Enum.ItemQuality and Enum.ItemQuality.Common or 1
+local UNCOMMON = Enum and Enum.ItemQuality and Enum.ItemQuality.Uncommon or 2
+
+local function saleableChoice(info, bag, slot)
+  if not info or (info.quality ~= COMMON and info.quality ~= UNCOMMON) or info.hasNoValue or not info.itemID then return false end
   local quest = C_Container.GetContainerItemQuestInfo and C_Container.GetContainerItemQuestInfo(bag, slot)
   return type(quest) == "table" and quest.isQuestItem == false and quest.questID == nil
 end
@@ -123,21 +126,22 @@ end
 local function eligible(info, bag, slot)
   if not info or info.hasNoValue or info.isLocked then return false end
   if info.quality == Helper.POOR then return true end
-  return info.itemID and Helper.db.vendor.included[info.itemID] and saleableWhite(info, bag, slot)
+  return info.itemID and Helper.db.vendor.included[info.itemID] and saleableChoice(info, bag, slot)
 end
 
--- White items you could choose: those in your bags (as links) and those already chosen.
+-- White or green items you could choose: those in your bags (as links) and those already chosen.
 function Vendor.WhiteItems()
   local choices={}
   for id in pairs(Helper.db.vendor.included) do choices[id]=Vendor.Label(id) end
   for _,bag in ipairs(Helper.Bags()) do
     for slot=1,C_Container.GetContainerNumSlots(bag) or 0 do
       local info=C_Container.GetContainerItemInfo(bag,slot)
-      if saleableWhite(info, bag, slot) and info.hyperlink then choices[info.itemID] = info.hyperlink end
+      if saleableChoice(info, bag, slot) and info.hyperlink then choices[info.itemID] = info.hyperlink end
     end
   end
   return choices
 end
+Vendor.SaleableItems = Vendor.WhiteItems
 function Vendor.SetIncluded(id, label)
   local included = Helper.db.vendor.included
   if label and not included[id] and open then addedThisVisit[id] = true end
@@ -165,15 +169,15 @@ function Vendor.DropBagItem()
       else Helper.Print("The item could not be verified in its original bag slot.") end
       return
     end
-    local white = saleableWhite(info, bag, slot) and info.hyperlink
-    local price = white and Helper.SellPrice(info.hyperlink)
-    if white and price == nil and not waitedForPrice and Item and Item.CreateFromItemID then
+    local okChoice = saleableChoice(info, bag, slot) and info.hyperlink
+    local price = okChoice and Helper.SellPrice(info.hyperlink)
+    if okChoice and price == nil and not waitedForPrice and Item and Item.CreateFromItemID then
       waitedForPrice = true
       Item:CreateFromItemID(id):ContinueOnItemLoad(function() confirm(true) end)
       return
     end
-    if not white or (price or 0) <= 0 then
-      Helper.Print("Choose a white item with a vendor price that is clear of quest requirements.")
+    if not okChoice or (price or 0) <= 0 then
+      Helper.Print("Choose a white or green item with a vendor price that is clear of quest requirements.")
       return
     end
     local included = Helper.db.vendor.included
@@ -463,7 +467,7 @@ local function LayoutButtons()
     elseif showSell or showBuyback then
       dropButton:SetText("Drop to auto-vendor")
     else
-      dropButton:SetText("Drop white item to auto-vendor")
+      dropButton:SetText("Drop white/green item to auto-vendor")
     end
   end
 end
@@ -505,7 +509,7 @@ local function ShowPreview(owner)
     GameTooltip:AddDoubleLine(("%d item%s"):format(count, count == 1 and "" or "s"), Helper.Money(total), .5, .9, .6, .5, .9, .6)
   end
   if loading then GameTooltip:AddLine("Some prices are still loading.", .8, .8, .8) end
-  GameTooltip:AddLine("Paid gray items, and white items you chose. Hold Shift while opening a vendor to skip the automatic sale.", .6, .6, .6, true)
+  GameTooltip:AddLine("Paid gray items, and white or green items you chose. Hold Shift while opening a vendor to skip the automatic sale.", .6, .6, .6, true)
   GameTooltip:Show()
 end
 Vendor.ShowPreview = ShowPreview
@@ -571,7 +575,7 @@ local function BuildButton()
   buybackButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
   buybackButton:Hide()
 
-  dropButton = MakeMerchantButton("ReadyToWorkVendorDrop", "Drop white item to auto-vendor", nil)
+  dropButton = MakeMerchantButton("ReadyToWorkVendorDrop", "Drop white/green item to auto-vendor", nil)
   if W then
     W.SetColor(dropButton.bg, unpack(W.colors.input))
     W.SetColor(dropButton.border, unpack(W.colors.accentBorder))
@@ -590,7 +594,7 @@ local function BuildButton()
   dropButton:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     GameTooltip:SetText("Add to auto-vendor")
-    GameTooltip:AddLine("Drop a white item from your bags to remember it for future visits.", 1, 1, 1, true)
+    GameTooltip:AddLine("Drop a white or green item from your bags to remember it for future visits.", 1, 1, 1, true)
     GameTooltip:Show()
   end)
   dropButton:SetScript("OnLeave", function() GameTooltip:Hide() end)

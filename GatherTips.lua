@@ -177,6 +177,32 @@ function Gather.Line(kind, need)
   return text, color
 end
 
+local function ZoneFishingNeed(data, zone, sub)
+  if type(zone) == "string" and zone ~= "" then
+    local need = type(sub) == "string" and sub ~= "" and data.fishSubzones[zone .. "\t" .. sub] or nil
+    if need ~= nil then return need end
+    need = data.fishZones[zone]
+    if need ~= nil then return need end
+  end
+  if C_Map and C_Map.GetBestMapForUnit and C_Map.GetMapInfo then
+    local mapID = Call(C_Map.GetBestMapForUnit, "player")
+    local hops = 0
+    while type(mapID) == "number" and mapID > 0 and hops < 4 do
+      hops = hops + 1
+      local info = Call(C_Map.GetMapInfo, mapID)
+      if type(info) ~= "table" then break end
+      local mapName = Plain(info.name)
+      if type(mapName) == "string" and mapName ~= "" then
+        local need = data.fishZones[mapName]
+        if need ~= nil then return need end
+      end
+      local parentID = Plain(info.parentMapID)
+      if type(parentID) ~= "number" or parentID <= 0 or parentID == mapID then break end
+      mapID = parentID
+    end
+  end
+end
+
 -- The fishing line for the zone you're in, nil when the zone's skill isn't known.
 function Gather.FishingLine()
   local data = Helper.GatherData
@@ -192,9 +218,8 @@ function Gather.FishingLine()
   else
     zone, sub = cachedZone, cachedSub
   end
-  if type(zone) ~= "string" then return nil end
-  local need = type(sub) == "string" and sub ~= "" and data.fishSubzones[zone .. "\t" .. sub] or data.fishZones[zone]
-  if not need then return nil end
+  local need = ZoneFishingNeed(data, zone, sub)
+  if need == nil then return nil end
   local rank, bonus, name = Gather.Skill("fish")
   name = name or SKILL_NAMES.fish
   local have = rank and rank + (bonus or 0)
@@ -471,6 +496,28 @@ Helper.Feature(function()
       local text, color = Gather.CorpseLine(lines, level)
       if text and not HasLine(tooltip, text) then
         Add(tooltip, text, color)
+      end
+    end)
+  end
+
+  if Helper.GatherData and GameTooltip and GameTooltip.HookScript then
+    local inShow = false
+    GameTooltip:HookScript("OnShow", function(tooltip)
+      if inShow or tooltip ~= GameTooltip or not settings or not settings.enabled then return end
+      if tooltip.IsForbidden and tooltip:IsForbidden() then return end
+      if tooltip.NumLines and Call(tooltip.NumLines, tooltip) ~= 1 then return end
+      if tooltip.GetItem and Call(tooltip.GetItem, tooltip) ~= nil then return end
+      if tooltip.GetSpell and Call(tooltip.GetSpell, tooltip) ~= nil then return end
+      if tooltip.GetUnit and Call(tooltip.GetUnit, tooltip) ~= nil then return end
+      local left1 = _G and _G.GameTooltipTextLeft1
+      local name = left1 and left1.GetText and Call(left1.GetText, left1) or nil
+      if type(name) ~= "string" or name == "" then return end
+      local text, color = Gather.ObjectLine(name, nil)
+      if text and not HasLine(tooltip, text) then
+        inShow = true
+        Add(tooltip, text, color)
+        if tooltip.Show then pcall(tooltip.Show, tooltip) end
+        inShow = false
       end
     end)
   end

@@ -14,6 +14,16 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.2.0",
+    newModule = false,
+    notes = {
+      "Settings UI: wider 2-column dashboard (1034x700 default with narrow 1-column fallback), removed the redundant disabled-page banner, wrapped card action rows, and preserved Revert visit when returning from Preview rolls or Move frames.",
+      "Loot rolls: smoothly scaling compact cards (24-96px, default 48px), collapsible 10-dungeon roll history (newest to oldest, empty visits skipped), fixed resizing in preview while disabled, and fixed overlapping preview-bar and keybind-footer text.",
+      "Auto-sell & auto-repair: renamed from Sell & repair and added opt-in support for saleable green (Uncommon) items via drag-and-drop or Choose from bags.",
+      "Quest markers & Gather tooltips: streamlined Quest markers to 4 crisp icons (Sword, Target, Bag, Chest) in 2x2 grids, added Greater Sagefish School / Stonescale Eel Swarm / Dalaran (130) fishing data, plus parent-map and 1-line world-object tooltip fallbacks.",
+    },
+  },
+  {
     version = "2.1.0",
     newModule = true,
     moduleName = "Loot rolls",

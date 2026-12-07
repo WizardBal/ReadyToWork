@@ -15,9 +15,10 @@ local headerBadge, scopeBadge, railDivider, footerBg, footerLine, updatesTab
 local moreButton, moveFramesButton, showAllButton, closeButton, searchBox, confirmBar
 local current, focused, searchText, lastDrawnPage = "home", false, "", nil
 local minHeight = 540   -- raised to fit the rail when it holds more pages
-local tabs, pools, used, cardExpanded = {}, {}, {}, {}
-local WIDTH, GAP, RAIL = 620, 10, 214
-local y, X, CW = 0, 0, 620          -- the layout cursor, and the current card's inner left edge and width
+local tabs, pools, used, cardExpanded, lootRunExpanded = {}, {}, {}, {}, {}
+local WIDTH, GAP, RAIL = 760, 10, 214
+local colX, colW = 0, 760
+local y, X, CW = 0, 0, 760          -- the layout cursor, and the current card's inner left edge and width
 local drag, draw, open
 local undoButton, revertButton, editStatus, resize, sliderEdit
 local inWindowEdit, bagDrawPending, pageDimmed = false, false, false
@@ -85,7 +86,7 @@ local function startMoveFrames(onlyKey)
   local restoreOpen = window and window:IsShown()
   local ok = Helper.Unlock.Start(onlyKey, restoreOpen and function()
     cardExpanded = savedExpanded
-    open(returnPage, returnFocused)
+    open(returnPage, returnFocused, true)
   end or nil)
   if ok and restoreOpen then
     window:Hide()
@@ -103,7 +104,7 @@ local function startLootRollPreview()
   local restoreOpen = window and window:IsShown()
   local ok = Helper.LootRoll.Preview(restoreOpen and function()
     cardExpanded = savedExpanded
-    open(returnPage, returnFocused)
+    open(returnPage, returnFocused, true)
   end or nil)
   if ok and restoreOpen then
     window:Hide()
@@ -251,7 +252,7 @@ local function CardStart(title, opts)
     card.divider:SetPoint("TOPRIGHT", -16, -36)
     card.divider:SetHeight(1)
     return card
-  end, 0, y, WIDTH, expanded and 48 or 38)
+  end, colX, y, colW, expanded and 48 or 38)
   bg.title:ClearAllPoints()
   bg.title:SetPoint("TOPLEFT", bg, "TOPLEFT", collapsible and 32 or 16, -13)
   bg.title:SetText(title)
@@ -268,12 +269,17 @@ local function CardStart(title, opts)
   bg.headerBtn:SetScript("OnClick", collapsible and opts.onToggle or nil)
   local card = { bg = bg, titleText = title, top = y, collapsed = not expanded, actions = {}, headerActions = {} }
   y = y + (expanded and 46 or 38)
-  X, CW = 16, WIDTH - 32
+  X, CW = colX + 16, colW - 32
   return card
 end
 
-local function renderActionButtons(actions, rowY, height, rightEdge, compact)
-  local right = rightEdge or (X + CW)
+local function renderActionButtons(actions, rowY, height, rightEdge, compact, minLeft)
+  local h = height or 26
+  local edge = rightEdge or (X + CW)
+  local right = edge
+  local curY = rowY
+  local rows = 1
+  local onRow = 0
   for i = #actions, 1, -1 do
     local a = actions[i]
     local b = widget("action", function()
@@ -298,37 +304,45 @@ local function renderActionButtons(actions, rowY, height, rightEdge, compact)
       end)
       btn:SetScript("OnLeave", function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
       return btn
-    end, 0, rowY, 10, height or 26)
+    end, 0, curY, 10, h)
     b.text, b.tip, b.run, b.confirmUntil = a.label, a.tip, a.run, nil
     b.label:SetText(a.label)
     W.Style(b, a.danger and "danger" or (a.active and "primary" or nil))
     local minW = compact and 64 or 78
     local pad = compact and 20 or 28
     local width = math.max(minW, math.min(230, (b.label:GetStringWidth() or 80) + pad))
+    if minLeft and onRow > 0 and (right - width) < minLeft then
+      curY = curY + h + 6
+      right = edge
+      rows = rows + 1
+      onRow = 0
+    end
     right = right - width
-    b:ClearAllPoints(); b:SetPoint("TOPLEFT", content, "TOPLEFT", right, -rowY); b:SetSize(width, height or 26)
+    b:ClearAllPoints(); b:SetPoint("TOPLEFT", content, "TOPLEFT", right, -curY); b:SetSize(width, h)
     b:SetFrameLevel(content:GetFrameLevel() + 2)
     right = right - 8
+    onRow = onRow + 1
     b:SetEnabled(a.enabled ~= false); b:SetAlpha((a.enabled == false and .42 or 1) * (pageDimmed and .65 or 1))
   end
+  return rows
 end
 
--- A row of action buttons, right-aligned. A dangerous one asks for a second click.
+-- A row of action buttons, right-aligned (wraps cleanly inside narrow columns). A dangerous one asks for a second click.
 local function actionRow(actions)
-  renderActionButtons(actions, y, 26, X + CW, false)
-  y = y + 32
+  local rows = renderActionButtons(actions, y, 26, X + CW, false, X)
+  y = y + rows * 32
 end
 
 local function CardFinish(card)
   if card.collapsed then
     card.bg:SetHeight(38)
     y = card.top + 48
-    X, CW = 0, WIDTH
+    X, CW = colX, colW
     return
   end
   if #card.headerActions > 0 then
     card.bg.badge:Hide()
-    renderActionButtons(card.headerActions, card.top + 7, 22, WIDTH - 16, true)
+    renderActionButtons(card.headerActions, card.top + 7, 22, colX + colW - 16, true)
   end
   if #card.actions > 0 then
     y = y + 4
@@ -337,7 +351,7 @@ local function CardFinish(card)
   y = y + 8
   card.bg:SetHeight(y - card.top)
   y = y + 12
-  X, CW = 0, WIDTH
+  X, CW = colX, colW
 end
 
 local BANNER_TONES = {
@@ -398,14 +412,15 @@ local function optionFactory()
   return b
 end
 
-local function placeTile(row, tileX, tileY, tileW)
-  local part = widget("option", optionFactory, tileX, tileY, tileW, 34)
+local function placeTile(row, tileX, tileY, tileW, tileH)
+  local part = widget("option", optionFactory, tileX, tileY, tileW, tileH or 34)
   part.branch = nil
   local checked = row.check and row.check()
   local radio = row.kind == "radio"
   local toggle = row.check ~= nil and not radio
   local isDisabled = row.disabled == true
-  local rightInset = toggle and -78 or (radio and (checked and -84 or -32) or -12)
+  local showRadioState = radio and checked == true and tileW >= 165
+  local rightInset = toggle and -78 or (radio and (showRadioState and -84 or -32) or -12)
   part.label:ClearAllPoints()
   part.label:SetPoint("LEFT", part, "LEFT", 12, 0)
   part.label:SetPoint("RIGHT", part, "RIGHT", rightInset, 0)
@@ -414,12 +429,12 @@ local function placeTile(row, tileX, tileY, tileW)
   if part.switchBorder then part.switchBorder:SetShown(toggle) end
   part.radio:SetShown(radio)
   part.dot:SetShown(radio and checked == true)
-  part.state:SetShown(toggle or (radio and checked == true))
+  part.state:SetShown(toggle or showRadioState)
   if radio then
     W.SetColor(part.radio, unpack(checked and W.colors.on or W.colors.muted))
     part.state:ClearAllPoints()
     part.state:SetPoint("RIGHT", part.radio, "LEFT", -8, 0)
-    part.state:SetText(checked and "Selected" or "")
+    part.state:SetText(showRadioState and "Selected" or "")
     part.state:SetTextColor(unpack(checked and W.colors.on or W.colors.muted))
   elseif toggle then
     part.setSwitch(checked)
@@ -448,9 +463,12 @@ end
 
 -- Tiles: toggles and radio choices in one, two, or more columns.
 -- Consecutive `sub = true` rows stack vertically under their parent toggle with an L-shaped bend connector.
-local SUB_INDENT, STEM_X, TILE_H, ROW_STEP = 22, 10, 34, 40
+local SUB_INDENT, STEM_X = 22, 10
 
-local function tiles(rows, columns)
+local function tiles(rows, columns, tileH)
+  tileH = tileH or 34
+  local rowStep = tileH + 6
+  local halfTile = math.floor(tileH / 2)
   local groups = {}
   for _, row in ipairs(rows) do
     if row.sub == true and #groups > 0 then
@@ -460,23 +478,26 @@ local function tiles(rows, columns)
       groups[#groups + 1] = { row = row, children = {} }
     end
   end
-  if not columns then columns = (#groups == 1) and 1 or 2 end
+  if not columns then
+    if CW < 460 then columns = 1
+    else columns = (#groups == 1) and 1 or 2 end
+  end
   local width = columnSize(columns)
   local bandY = y
   for bandStart = 1, #groups, columns do
-    local bandHeight = ROW_STEP
+    local bandHeight = rowStep
     for col = 0, columns - 1 do
       local g = groups[bandStart + col]
       if g then
-        local colX = X + col * (width + GAP)
-        placeTile(g.row, colX, bandY, width)
-        local usedH = ROW_STEP
+        local tileX = X + col * (width + GAP)
+        placeTile(g.row, tileX, bandY, width, tileH)
+        local usedH = rowStep
         for ci, childRow in ipairs(g.children) do
-          local childTop = bandY + ci * ROW_STEP
-          local childPart = placeTile(childRow, colX + SUB_INDENT, childTop, width - SUB_INDENT)
-          local stemTop = (ci == 1) and (bandY + TILE_H) or (bandY + (ci - 1) * ROW_STEP + 17)
-          local stemH = (childTop + 17 + 1) - stemTop
-          local branch = widget("subBranch", branchFactory, colX, stemTop, SUB_INDENT, stemH)
+          local childTop = bandY + ci * rowStep
+          local childPart = placeTile(childRow, tileX + SUB_INDENT, childTop, width - SUB_INDENT, tileH)
+          local stemTop = (ci == 1) and (bandY + tileH) or (bandY + (ci - 1) * rowStep + halfTile)
+          local stemH = (childTop + halfTile + 1) - stemTop
+          local branch = widget("subBranch", branchFactory, tileX, stemTop, SUB_INDENT, stemH)
           branch.v:ClearAllPoints()
           branch.v:SetPoint("TOPLEFT", branch, "TOPLEFT", STEM_X, 0)
           branch.v:SetSize(2, stemH)
@@ -494,7 +515,7 @@ local function tiles(rows, columns)
           W.SetColor(branch.v, cr, cg, cb, ca)
           W.SetColor(branch.h, cr, cg, cb, ca)
           childPart.branch = branch
-          usedH = (ci + 1) * ROW_STEP
+          usedH = (ci + 1) * rowStep
         end
         if usedH > bandHeight then bandHeight = usedH end
       end
@@ -800,7 +821,7 @@ local function plot(card, layout, entries, first)
   end
 end
 
-editors.fanEditor = function(spec)
+editors.fanEditor = function(_, _, _, ownerCard)
   local db = Helper.db.minimapFan
   local entries = Helper.FanButtons(true)
   local view, requested, revision, launcher = Helper.FanView()
@@ -809,7 +830,7 @@ editors.fanEditor = function(spec)
   local examples = count == 0 and math.min(db.pageSize, #sampleIcons) or count
   local width = columnSize(3)
   local layouts, cards = {}, {}
-  subtitle("Fan layout")
+  if not ownerCard or ownerCard.titleText ~= "Fan layout" then subtitle("Fan layout") end
   for i, choice in ipairs(styles) do
     local style = choice[1]
     layouts[style] = view and diagram(view, style, examples)
@@ -830,7 +851,7 @@ editors.fanEditor = function(spec)
       or "Drag an icon onto another to move it to that slot.")
   end
   local layout = layouts[db.style] or layouts.fan
-  local height = 140
+  local height = (colW < WIDTH) and 230 or 160
   if layout then
     -- Long vertical layouts can scroll with the page. Keep their drag targets usable.
     local scale = math.min(1, (CW - 20) / (layout.right - layout.left))
@@ -890,7 +911,7 @@ editors.fanButtons = function(_, option, _, card)
       tooltip = tipFor(entry.label, ignored and "On the minimap. Tick it to put it in the fan." or ("In the fan (" .. key .. "). Untick it to leave it on the minimap.")),
       action = function() edit(entry.label, function() Helper.SetFanIgnored(key, not ignored) end, "minimapFan") end }
   end
-  tiles(rows)
+  tiles(rows, CW < 460 and 1 or nil, CW < 460 and 32 or 34)
 end
 
 editors.mailRecipients = function(_, option, _, card)
@@ -972,11 +993,12 @@ editors.vendorItems = function(_, option, _, card)
     zone.restBorder = W.colors.accentBorder
     local badge = W.IconBadge(zone, "Interface\\Icons\\INV_Misc_Bag_10", 26, 38)
     badge:SetPoint("LEFT", 12, 0)
-    zone.label:ClearAllPoints(); zone.label:SetPoint("LEFT", 60, 8)
+    zone.label:ClearAllPoints(); zone.label:SetPoint("LEFT", 60, 8); zone.label:SetPoint("RIGHT", -12, 8)
     zone.label:SetTextColor(unpack(W.colors.text))
     zone.label:SetText("Drop an item here")
-    local hint = W.Font(zone, "dim"); hint:SetPoint("LEFT", 60, -9)
-    hint:SetText("Drag a saleable white item from your bags to remember it.")
+    local hint = W.Font(zone, "dim"); hint:SetPoint("LEFT", 60, -9); hint:SetPoint("RIGHT", -12, -9)
+    if hint.SetWordWrap then hint:SetWordWrap(true) end
+    hint:SetText("Drag a saleable white or green item from your bags to remember it.")
     zone:SetScript("OnReceiveDrag", function() Helper.Vendor.DropBagItem() end)
     zone:SetScript("OnClick", function() if GetCursorInfo() == "item" then Helper.Vendor.DropBagItem() end end)
     return zone
@@ -1015,7 +1037,7 @@ editors.vendorItems = function(_, option, _, card)
     row.remove:SetScript("OnClick", function() edit("Remove vendor item", function() Helper.Vendor.SetIncluded(item.id, nil) end, "vendor"); draw() end)
     y = y + 36
   end
-  if #items == 0 then note("No white items chosen for automatic sale.") end
+  if #items == 0 then note("No white or green items chosen for automatic sale.") end
   if bagPickerOpen then
     local choices = {}
     for id, link in pairs(Helper.Vendor.WhiteItems()) do
@@ -1026,7 +1048,7 @@ editors.vendorItems = function(_, option, _, card)
     table.sort(choices, function(a, b)
       return (a.label:match("|h%[(.-)%]|h") or a.label) < (b.label:match("|h%[(.-)%]|h") or b.label)
     end)
-    if #choices == 0 then note("No other saleable white items in your bags.") else tiles(choices) end
+    if #choices == 0 then note("No other saleable white or green items in your bags.") else tiles(choices) end
   end
 end
 
@@ -1040,10 +1062,11 @@ editors.keptSpells = function(_, option)
     zone.restBorder = W.colors.accentBorder
     local badge = W.IconBadge(zone, "Interface\\Icons\\INV_Misc_Book_03", 26, 38)
     badge:SetPoint("LEFT", 12, 0)
-    zone.label:ClearAllPoints(); zone.label:SetPoint("LEFT", 60, 8)
+    zone.label:ClearAllPoints(); zone.label:SetPoint("LEFT", 60, 8); zone.label:SetPoint("RIGHT", -12, 8)
     zone.label:SetTextColor(unpack(W.colors.text))
     zone.label:SetText("Drop a spell here")
-    local hint = W.Font(zone, "dim"); hint:SetPoint("LEFT", 60, -9)
+    local hint = W.Font(zone, "dim"); hint:SetPoint("LEFT", 60, -9); hint:SetPoint("RIGHT", -12, -9)
+    if hint.SetWordWrap then hint:SetWordWrap(true) end
     hint:SetText("Drag a ranked spell from your spellbook or action bar to keep it at that rank.")
     local function acceptCursorSpell()
       local ms = Helper.MaxSpells
@@ -1267,7 +1290,7 @@ editors.characterCopy = function(_, _, _, card)
     y = y + 6
   end
   subtitle("Character settings")
-  note("Sell & repair, Quick destroy, Auto-open, Spell ranks, and Talk & quests are saved per character. Flight timer, Fast loot, Mailbox, Quest markers, Gather tooltips, Minimap buttons, and frame positions are shared account-wide.")
+  note("Auto-sell & auto-repair, Quick destroy, Auto-open, Spell ranks, and Talk & quests are saved per character. Flight timer, Fast loot, Mailbox, Quest markers, Gather tooltips, Minimap buttons, and frame positions are shared account-wide.")
   local others = Helper.Characters and Helper.Characters.List() or {}
   if #others == 0 then
     note("Log in on another character to copy per-character settings and item lists between characters.")
@@ -1278,7 +1301,7 @@ editors.characterCopy = function(_, _, _, card)
     local charKey = info.key
     rows[#rows + 1] = {
       label = "Copy from " .. info.label,
-      tooltip = tipFor("Copy from " .. info.label, "Copies Sell & repair, Quick destroy, Auto-open, Spell ranks, and Talk & quests settings and item lists from this character. Undo takes it back."),
+      tooltip = tipFor("Copy from " .. info.label, "Copies Auto-sell & auto-repair, Quick destroy, Auto-open, Spell ranks, and Talk & quests settings and item lists from this character. Undo takes it back."),
       action = function()
         if Helper.Characters then
           Helper.Characters.CopyAll(charKey)
@@ -1457,17 +1480,18 @@ editors.lootRollBinds = function(_, option)
   local bar = widget("lootRollBindFooter", function()
     local f = CreateFrame("Frame", nil, content)
     f.hint = W.Font(f, "dim")
-    f.hint:SetPoint("LEFT", 0, 0); f.hint:SetPoint("RIGHT", -168, 0)
+    f.hint:SetPoint("LEFT", 0, 0); f.hint:SetPoint("RIGHT", -152, 0)
     f.hint:SetJustifyH("LEFT")
+    if f.hint.SetWordWrap then f.hint:SetWordWrap(false) end
     f.openBtn = W.Button(f, "Blizzard keybindings")
-    f.openBtn:SetSize(156, 24); f.openBtn:SetPoint("RIGHT", 0, 0)
+    f.openBtn:SetSize(144, 24); f.openBtn:SetPoint("RIGHT", 0, 0)
     f.openBtn:SetScript("OnClick", function()
       bindState.stop()
       if Helper.OpenKeyBindings then Helper.OpenKeyBindings() end
     end)
     return f
   end, X, y, CW, 28)
-  bar.hint:SetText("Click a slot to bind · Right-click to clear · Always rolls on item #1")
+  bar.hint:SetText("Click to bind · Right-click to clear")
   y = y + 32
 end
 
@@ -1501,152 +1525,225 @@ editors.lootRollHistory = function(_, option, _, card)
   local history = (Helper.LootRoll and Helper.LootRoll.History and Helper.LootRoll.History())
     or (Helper.db and Helper.db.lootRoll and Helper.db.lootRoll.history)
     or {}
-  local items = type(history.items) == "table" and history.items or {}
+  local runs = (Helper.LootRoll and Helper.LootRoll.Runs and Helper.LootRoll.Runs())
+    or (type(history.runs) == "table" and history.runs)
+    or {}
+  if #runs == 0 and type(history.items) == "table" and #history.items > 0 then
+    runs = { {
+      id = history.runId or "current",
+      dungeon = history.dungeon or "Dungeon",
+      startedAt = history.startedAt,
+      items = history.items,
+    } }
+  end
   local dungeon = type(history.dungeon) == "string" and history.dungeon ~= "" and history.dungeon or nil
+  local totalItems = 0
+  for _, run in ipairs(runs) do
+    if type(run) == "table" and type(run.items) == "table" then
+      totalItems = totalItems + #run.items
+    end
+  end
 
   local header = widget("lootRollHistoryHeader", function()
     local bar = CreateFrame("Frame", nil, content)
-    bar.title = W.Font(bar, "body"); bar.title:SetPoint("LEFT")
-    bar.clear = W.Button(bar, "Clear history"); bar.clear:SetSize(112, 26); bar.clear:SetPoint("RIGHT")
+    bar.title = W.Font(bar, "body"); bar.title:SetPoint("LEFT"); bar.title:SetPoint("RIGHT", -118, 0)
+    if bar.title.SetWordWrap then bar.title:SetWordWrap(false) end
+    bar.clear = W.Button(bar, "Clear history"); bar.clear:SetSize(110, 26); bar.clear:SetPoint("RIGHT")
     return bar
   end, X, y, CW, 28)
-  if dungeon then
-    header.title:SetText(("%s  ·  %d %s"):format(dungeon, #items, #items == 1 and "item rolled" or "items rolled"))
+  if #runs > 0 then
+    header.title:SetText(("%d of 10 %s  ·  %d %s"):format(
+      #runs, #runs == 1 and "dungeon" or "dungeons",
+      totalItems, totalItems == 1 and "roll" or "rolls"))
+  elseif dungeon then
+    header.title:SetText(("%s  ·  0 items rolled"):format(dungeon))
   else
     header.title:SetText("No dungeon rolls recorded yet")
   end
-  local canClear = #items > 0 or dungeon ~= nil
+  local canClear = #runs > 0 or dungeon ~= nil
   header.clear:SetEnabled(canClear)
   header.clear:SetAlpha(canClear and 1 or 0.42)
   header.clear:SetScript("OnClick", function()
+    lootRunExpanded = {}
     if Helper.LootRoll and Helper.LootRoll.ClearHistory then
       Helper.LootRoll.ClearHistory()
     elseif Helper.db and Helper.db.lootRoll then
-      Helper.db.lootRoll.history = { items = {} }
+      Helper.db.lootRoll.history = { items = {}, runs = {} }
     end
     draw()
   end)
   y = y + 34
 
-  if #items == 0 then
-    note("Items rolled in your current 5-man dungeon appear here and clear automatically when you enter a new dungeon.")
+  if #runs == 0 then
+    note("Rolls from your last 10 5-man dungeons appear here, newest to oldest. Click any dungeon to expand or collapse it.")
     return
   end
 
-  for i = #items, 1, -1 do
-    local item = items[i]
-    local summary = formatPartyRolls(item.rolls)
-    local rowH = summary ~= "" and 54 or 40
-    local row = widget("lootRollHistoryRow", function()
-      local part = CreateFrame("Button", nil, content)
-      local c = W.colors.divider
-      local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
-      line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
-      part.icon = W.Icon(part, questionMark, 26); part.icon:SetPoint("LEFT", 4, 0)
-      part.name = W.Font(part, "body")
-      part.name:SetJustifyH("LEFT")
-      if part.name.SetWordWrap then part.name:SetWordWrap(false) end
-      part.choice = W.Font(part, "small")
-      part.choice:SetJustifyH("RIGHT")
-      part.outcome = W.Font(part, "small")
-      part.outcome:SetJustifyH("RIGHT")
-      part.rolls = W.Font(part, "dim")
-      part.rolls:SetJustifyH("LEFT")
-      if part.rolls.SetWordWrap then part.rolls:SetWordWrap(false) end
-      part:SetScript("OnEnter", function(self)
-        local rec = self.record
-        if not (GameTooltip and rec) then return end
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        local shown = false
-        if type(rec.link) == "string" and type(GameTooltip.SetHyperlink) == "function" then
-          shown = pcall(GameTooltip.SetHyperlink, GameTooltip, rec.link)
-        end
-        if not shown then
-          GameTooltip:SetText(rec.name or "Item", 1, 1, 1)
-        end
-        if type(rec.rolls) == "table" and #rec.rolls > 0 then
-          GameTooltip:AddLine(" ")
-          GameTooltip:AddLine("Party rolls:", 0.22, 0.84, 0.62)
-          for _, r in ipairs(rec.rolls) do
-            if type(r) == "table" and type(r.name) == "string" then
-              local tag = (r.choice == "need" and "Need") or (r.choice == "greed" and "Greed")
-                or (r.choice == "pass" and "Pass") or (r.choice == "autopass" and "Auto-pass") or "Rolled"
-              local who = r.isMe and "You" or r.name
-              local right = (type(r.roll) == "number" and r.roll > 0) and ("%s (%d)"):format(tag, r.roll) or tag
-              GameTooltip:AddDoubleLine(who, right, 0.92, 0.94, 0.96, 1, 0.88, 0.45)
+  for runIdx, run in ipairs(runs) do
+    local runItems = type(run.items) == "table" and run.items or {}
+    local runWon = 0
+    for _, item in ipairs(runItems) do
+      if type(item) == "table" and item.winnerIsMe then runWon = runWon + 1 end
+    end
+    local runKey = run.id or (tostring(runIdx) .. ":" .. tostring(run.dungeon or ""))
+    local expanded = lootRunExpanded[runKey]
+    if expanded == nil then expanded = (runIdx == 1) end
+
+    local runHdr = widget("lootRollRunHeader", function()
+      local btn = CreateFrame("Button", nil, content)
+      btn.bg, btn.border = W.Surface(btn, "md", W.colors.surface, W.colors.border)
+      W.Highlight(btn, "md")
+      btn.chevron = W.Glyph(btn, "icon_chevron.png", 10, W.colors.dim)
+      btn.chevron:SetPoint("LEFT", 10, 0)
+      btn.name = W.Font(btn, "small")
+      btn.name:SetPoint("LEFT", 26, 0)
+      btn.name:SetJustifyH("LEFT")
+      if btn.name.SetWordWrap then btn.name:SetWordWrap(false) end
+      btn.badge = W.Font(btn, "micro")
+      btn.badge:SetPoint("RIGHT", -10, 0)
+      btn.badge:SetJustifyH("RIGHT")
+      btn.badge:SetTextColor(unpack(W.colors.dim))
+      return btn
+    end, X, y, CW, 32)
+
+    if runHdr.chevron.SetRotation then
+      runHdr.chevron:SetRotation(expanded and 0 or (math.pi / 2))
+    end
+    local stamp = (type(date) == "function" and type(run.startedAt) == "number") and date("%b %d %H:%M", run.startedAt) or nil
+    local runLabel = run.dungeon or "Dungeon"
+    if stamp then runLabel = runLabel .. "  |cff808a98" .. stamp .. "|r" end
+    runHdr.name:SetText(runLabel)
+    runHdr.name:SetTextColor(unpack(expanded and W.colors.text or W.colors.label))
+    local badgeStr = runWon > 0
+      and ("%d %s · %d won"):format(#runItems, #runItems == 1 and "roll" or "rolls", runWon)
+      or ("%d %s"):format(#runItems, #runItems == 1 and "roll" or "rolls")
+    runHdr.badge:SetText(badgeStr)
+    local badgeW = math.max(54, math.ceil((runHdr.badge.GetStringWidth and runHdr.badge:GetStringWidth() or (#badgeStr * 6)) + 16))
+    runHdr.name:SetPoint("RIGHT", -(badgeW + 8), 0)
+    runHdr:SetScript("OnClick", function()
+      lootRunExpanded[runKey] = not expanded
+      draw()
+    end)
+    y = y + 36
+
+    if expanded then
+      for i = #runItems, 1, -1 do
+        local item = runItems[i]
+        local summary = formatPartyRolls(item.rolls)
+        local rowH = summary ~= "" and 54 or 40
+        local row = widget("lootRollHistoryRow", function()
+          local part = CreateFrame("Button", nil, content)
+          local c = W.colors.divider
+          local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
+          line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+          part.icon = W.Icon(part, questionMark, 26); part.icon:SetPoint("LEFT", 4, 0)
+          part.name = W.Font(part, "body")
+          part.name:SetJustifyH("LEFT")
+          if part.name.SetWordWrap then part.name:SetWordWrap(false) end
+          part.choice = W.Font(part, "small")
+          part.choice:SetJustifyH("RIGHT")
+          part.outcome = W.Font(part, "small")
+          part.outcome:SetJustifyH("RIGHT")
+          part.rolls = W.Font(part, "dim")
+          part.rolls:SetJustifyH("LEFT")
+          if part.rolls.SetWordWrap then part.rolls:SetWordWrap(false) end
+          part:SetScript("OnEnter", function(self)
+            local rec = self.record
+            if not (GameTooltip and rec) then return end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            local shown = false
+            if type(rec.link) == "string" and type(GameTooltip.SetHyperlink) == "function" then
+              shown = pcall(GameTooltip.SetHyperlink, GameTooltip, rec.link)
             end
+            if not shown then
+              GameTooltip:SetText(rec.name or "Item", 1, 1, 1)
+            end
+            if type(rec.rolls) == "table" and #rec.rolls > 0 then
+              GameTooltip:AddLine(" ")
+              GameTooltip:AddLine("Party rolls:", 0.22, 0.84, 0.62)
+              for _, r in ipairs(rec.rolls) do
+                if type(r) == "table" and type(r.name) == "string" then
+                  local tag = (r.choice == "need" and "Need") or (r.choice == "greed" and "Greed")
+                    or (r.choice == "pass" and "Pass") or (r.choice == "autopass" and "Auto-pass") or "Rolled"
+                  local who = r.isMe and "You" or r.name
+                  local right = (type(r.roll) == "number" and r.roll > 0) and ("%s (%d)"):format(tag, r.roll) or tag
+                  GameTooltip:AddDoubleLine(who, right, 0.92, 0.94, 0.96, 1, 0.88, 0.45)
+                end
+              end
+            end
+            GameTooltip:Show()
+          end)
+          part:SetScript("OnLeave", function(self)
+            if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+          end)
+          part:SetScript("OnClick", function(self)
+            local rec = self.record
+            if rec and type(rec.link) == "string" and type(HandleModifiedItemClick) == "function" then
+              pcall(HandleModifiedItemClick, rec.link)
+            end
+          end)
+          return part
+        end, X + 6, y, CW - 6, rowH)
+
+        row.record = item
+        local tex = item.icon or (item.itemID and C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(item.itemID)) or questionMark
+        row.icon:SetTexture(tex)
+
+        local displayName = item.link or item.name or ("Item #" .. tostring(item.itemID or "?"))
+        if (item.count or 1) > 1 then displayName = displayName .. " x" .. tostring(item.count) end
+        if item.bop then displayName = displayName .. "  |cffff8533[BoP]|r" end
+
+        row.name:ClearAllPoints()
+        row.choice:ClearAllPoints()
+        row.outcome:ClearAllPoints()
+        row.rolls:ClearAllPoints()
+        if summary ~= "" then
+          row.name:SetPoint("TOPLEFT", 38, -7); row.name:SetPoint("RIGHT", -155, 0)
+          row.rolls:SetPoint("BOTTOMLEFT", 38, 7); row.rolls:SetPoint("RIGHT", -155, 0)
+          row.rolls:SetText(summary); row.rolls:Show()
+        else
+          row.name:SetPoint("LEFT", 38, 0); row.name:SetPoint("RIGHT", -155, 0)
+          row.rolls:Hide()
+        end
+        row.name:SetText(displayName)
+
+        row.choice:SetPoint("TOPRIGHT", -4, -7)
+        local ci = item.myChoice and CHOICE_LABELS[item.myChoice]
+        if ci then
+          local label = ci[1]
+          if type(item.myRoll) == "number" and item.myRoll > 0 then
+            label = ("%s (%d)"):format(label, item.myRoll)
           end
+          row.choice:SetText(label)
+          row.choice:SetTextColor(ci[2], ci[3], ci[4])
+        else
+          row.choice:SetText("ROLLING")
+          row.choice:SetTextColor(1.0, 0.82, 0.28)
         end
-        GameTooltip:Show()
-      end)
-      part:SetScript("OnLeave", function(self)
-        if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
-      end)
-      part:SetScript("OnClick", function(self)
-        local rec = self.record
-        if rec and type(rec.link) == "string" and type(HandleModifiedItemClick) == "function" then
-          pcall(HandleModifiedItemClick, rec.link)
+
+        row.outcome:SetPoint("BOTTOMRIGHT", -4, 7)
+        if item.allPassed then
+          row.outcome:SetText("All passed")
+          row.outcome:SetTextColor(0.55, 0.59, 0.66)
+        elseif item.winner then
+          local who = item.winnerIsMe and "You" or item.winner
+          local text = (type(item.winnerRoll) == "number" and item.winnerRoll > 0)
+            and ("Won: %s (%d)"):format(who, item.winnerRoll)
+            or ("Won: %s"):format(who)
+          row.outcome:SetText(text)
+          if item.winnerIsMe then
+            row.outcome:SetTextColor(0.22, 0.86, 0.60)
+          else
+            row.outcome:SetTextColor(0.86, 0.89, 0.94)
+          end
+        else
+          row.outcome:SetText("Pending...")
+          row.outcome:SetTextColor(0.55, 0.59, 0.66)
         end
-      end)
-      return part
-    end, X, y, CW, rowH)
-
-    row.record = item
-    local tex = item.icon or (item.itemID and C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(item.itemID)) or questionMark
-    row.icon:SetTexture(tex)
-
-    local displayName = item.link or item.name or ("Item #" .. tostring(item.itemID or "?"))
-    if (item.count or 1) > 1 then displayName = displayName .. " x" .. tostring(item.count) end
-    if item.bop then displayName = displayName .. "  |cffff8533[BoP]|r" end
-
-    row.name:ClearAllPoints()
-    row.choice:ClearAllPoints()
-    row.outcome:ClearAllPoints()
-    row.rolls:ClearAllPoints()
-    if summary ~= "" then
-      row.name:SetPoint("TOPLEFT", 38, -7); row.name:SetPoint("RIGHT", -165, 0)
-      row.rolls:SetPoint("BOTTOMLEFT", 38, 7); row.rolls:SetPoint("RIGHT", -165, 0)
-      row.rolls:SetText(summary); row.rolls:Show()
-    else
-      row.name:SetPoint("LEFT", 38, 0); row.name:SetPoint("RIGHT", -165, 0)
-      row.rolls:Hide()
-    end
-    row.name:SetText(displayName)
-
-    row.choice:SetPoint("TOPRIGHT", -4, -7)
-    local ci = item.myChoice and CHOICE_LABELS[item.myChoice]
-    if ci then
-      local label = ci[1]
-      if type(item.myRoll) == "number" and item.myRoll > 0 then
-        label = ("%s (%d)"):format(label, item.myRoll)
+        y = y + rowH
       end
-      row.choice:SetText(label)
-      row.choice:SetTextColor(ci[2], ci[3], ci[4])
-    else
-      row.choice:SetText("ROLLING")
-      row.choice:SetTextColor(1.0, 0.82, 0.28)
+      y = y + 6
     end
-
-    row.outcome:SetPoint("BOTTOMRIGHT", -4, 7)
-    if item.allPassed then
-      row.outcome:SetText("All passed")
-      row.outcome:SetTextColor(0.55, 0.59, 0.66)
-    elseif item.winner then
-      local who = item.winnerIsMe and "You" or item.winner
-      local text = (type(item.winnerRoll) == "number" and item.winnerRoll > 0)
-        and ("Won: %s (%d)"):format(who, item.winnerRoll)
-        or ("Won: %s"):format(who)
-      row.outcome:SetText(text)
-      if item.winnerIsMe then
-        row.outcome:SetTextColor(0.22, 0.86, 0.60)
-      else
-        row.outcome:SetTextColor(0.86, 0.89, 0.94)
-      end
-    else
-      row.outcome:SetText("Pending...")
-      row.outcome:SetTextColor(0.55, 0.59, 0.66)
-    end
-    y = y + rowH
   end
 end
 
@@ -1694,7 +1791,7 @@ local function renderOptions(spec, list, ctx, card, cardName)
               check = function() return Options.Get(spec, option, ctx) == value end,
               action = function() edit(label, function() Options.Set(spec, option, value, ctx) end, owner) end }
           end
-          tiles(rows, #rows >= 3 and #rows ~= 4 and 3 or 2)
+          tiles(rows, option.columns or (CW < 460 and 1 or (#rows >= 3 and #rows ~= 4 and 3 or 2)))
         elseif kind == "slider" then
           local value = tonumber(Options.Get(spec, option, ctx)) or option.min
           local isEnabled = Options.Enabled(spec, option, ctx)
@@ -1818,17 +1915,17 @@ local function statChips(spec, db, ctx, raw)
       end
       y = y + 50
     else
-      local colX, rowY = 0, y
+      local chipX, rowY = 0, y
       for _, item in ipairs(pills) do
         local w = item.width
-        if colX > 0 and colX + w > CW then
-          colX = 0
+        if chipX > 0 and chipX + w > CW then
+          chipX = 0
           rowY = rowY + 50
         end
         item.frame:ClearAllPoints()
-        item.frame:SetPoint("TOPLEFT", content, "TOPLEFT", X + colX, -rowY)
+        item.frame:SetPoint("TOPLEFT", content, "TOPLEFT", X + chipX, -rowY)
         item.frame:SetSize(w, 44)
-        colX = colX + w + gap
+        chipX = chipX + w + gap
       end
       y = rowY + 50
     end
@@ -1965,12 +2062,6 @@ local function drawFeature(spec)
     return
   end
   if switchable and not active then
-    drawBanner("muted", "This helper is turned off. Turn it on to activate it.", {
-      label = "Turn on",
-      active = true,
-      tip = "Switches " .. spec.title .. " back on.",
-      run = function() toggleFeature(spec.key) end,
-    })
     pageDimmed = true
   end
   if spec.alert then
@@ -1993,36 +2084,81 @@ local function drawFeature(spec)
     pageDimmed = false
     return
   end
-  for _, cardName in ipairs(spec.cardOrder or CARD_ORDER) do
-    if hasCard(spec, ctx, cardName) then
-      local title = (spec.cardTitles and spec.cardTitles[cardName]) or CARD_TITLES[cardName]
-      local collapsible = (cardName == "appearance" or cardName == "lists")
-      local expanded = isCardExpanded(spec, ctx, cardName)
-      local badge
-      if collapsible and spec.cardSummary and type(spec.cardSummary[cardName]) == "function" then
-        local ok, text = pcall(spec.cardSummary[cardName], db, ctx)
-        if ok and type(text) == "string" then badge = text end
-      end
-      local card = CardStart(title, collapsible and {
-        collapsible = true,
-        expanded = expanded,
-        badge = badge,
-        onToggle = function()
-          cardExpanded[spec.key .. ":" .. cardName] = not expanded
-          draw()
-        end,
-      } or nil)
-      if expanded then
-        renderOptions(spec, spec.options, ctx, card, cardName)
-        if cardName == "appearance" and spec.frames and (not spec.frameWhen or spec.frameWhen(db, ctx)) then
-          for key, frameTitle in pairs(spec.frames) do
-            card.actions[#card.actions + 1] = { label = "Move " .. frameTitle:lower(),
-              tip = "Outlines the " .. frameTitle:lower() .. " so you can drag it, resize it with the mouse wheel, or right-click to reset it.",
-              run = function() startMoveFrames(key) end }
-          end
+  local function drawCard(cardName)
+    if not hasCard(spec, ctx, cardName) then return end
+    local title = (spec.cardTitles and spec.cardTitles[cardName]) or CARD_TITLES[cardName]
+    local collapsible = (cardName == "appearance" or cardName == "lists")
+    local expanded = isCardExpanded(spec, ctx, cardName)
+    local badge
+    if collapsible and spec.cardSummary and type(spec.cardSummary[cardName]) == "function" then
+      local ok, text = pcall(spec.cardSummary[cardName], db, ctx)
+      if ok and type(text) == "string" then badge = text end
+    end
+    local card = CardStart(title, collapsible and {
+      collapsible = true,
+      expanded = expanded,
+      badge = badge,
+      onToggle = function()
+        cardExpanded[spec.key .. ":" .. cardName] = not expanded
+        draw()
+      end,
+    } or nil)
+    if expanded then
+      renderOptions(spec, spec.options, ctx, card, cardName)
+      if cardName == "appearance" and spec.frames and (not spec.frameWhen or spec.frameWhen(db, ctx)) then
+        for key, frameTitle in pairs(spec.frames) do
+          card.actions[#card.actions + 1] = { label = "Move " .. frameTitle:lower(),
+            tip = "Outlines the " .. frameTitle:lower() .. " so you can drag it, resize it with the mouse wheel, or right-click to reset it.",
+            run = function() startMoveFrames(key) end }
         end
       end
-      CardFinish(card)
+    end
+    CardFinish(card)
+  end
+
+  local cols = spec.columns
+  local useTwoCol = false
+  if WIDTH >= 700 and type(cols) == "table" and type(cols.left) == "table" and type(cols.right) == "table" then
+    local hasLeft, hasRight = false, false
+    for _, name in ipairs(cols.left) do if hasCard(spec, ctx, name) then hasLeft = true; break end end
+    for _, name in ipairs(cols.right) do if hasCard(spec, ctx, name) then hasRight = true; break end end
+    useTwoCol = hasLeft and hasRight
+  end
+
+  if useTwoCol then
+    local colGap = 12
+    local leftW = math.floor(WIDTH * (cols.split or 0.48))
+    local rightW = WIDTH - leftW - colGap
+    local topY = y
+    local placed = {}
+
+    colX, colW = 0, leftW
+    X, CW = colX, colW
+    y = topY
+    for _, cardName in ipairs(cols.left) do
+      placed[cardName] = true
+      drawCard(cardName)
+    end
+    local leftBottom = y
+
+    colX, colW = leftW + colGap, rightW
+    X, CW = colX, colW
+    y = topY
+    for _, cardName in ipairs(cols.right) do
+      placed[cardName] = true
+      drawCard(cardName)
+    end
+    local rightBottom = y
+
+    colX, colW = 0, WIDTH
+    X, CW = 0, WIDTH
+    y = math.max(leftBottom, rightBottom)
+    for _, cardName in ipairs(spec.cardOrder or CARD_ORDER) do
+      if not placed[cardName] then drawCard(cardName) end
+    end
+  else
+    for _, cardName in ipairs(spec.cardOrder or CARD_ORDER) do
+      drawCard(cardName)
     end
   end
   pageDimmed = false
@@ -2207,6 +2343,7 @@ draw = function()
   lastDrawnPage = activePage
   orderCanvas, refreshFaces, questSampleIcons = nil, nil, nil
   used = {}; y = 4
+  colX, colW = 0, WIDTH
   X, CW = 0, WIDTH
   confirmBar:Hide()
   local spec = Spec()
@@ -2656,6 +2793,7 @@ local function build()
     lastDrawnPage = nil
     bagDrawPending = false
     cardExpanded = {}
+    lootRunExpanded = {}
     finishResize(); stopDrag()
     if sliderEdit then Store.Finish(sliderEdit); sliderEdit = nil end
     orderCanvas, refreshFaces = nil, nil
@@ -2702,7 +2840,7 @@ local function build()
     elseif (event == "MAIL_SHOW" or event == "MAIL_CLOSED" or event == "MAIL_INBOX_UPDATE") and (key == "mailbox" or key == "home") then draw()
     elseif (event == "TRAINER_SHOW" or event == "TRAINER_UPDATE" or event == "TRAINER_CLOSED") and (key == "trainAll" or key == "home") then draw()
     elseif event == "GET_ITEM_INFO_RECEIVED" and success and key == "destroy" and Helper.db.destroy.keep and Helper.db.destroy.keep[itemID] == true then draw()
-    elseif event == "GET_ITEM_INFO_RECEIVED" and success and key == "lootRoll" and Helper.db.lootRoll and type(Helper.db.lootRoll.history) == "table" and type(Helper.db.lootRoll.history.items) == "table" and #Helper.db.lootRoll.history.items > 0 then draw()
+    elseif event == "GET_ITEM_INFO_RECEIVED" and success and key == "lootRoll" and Helper.db.lootRoll and type(Helper.db.lootRoll.history) == "table" and ((type(Helper.db.lootRoll.history.items) == "table" and #Helper.db.lootRoll.history.items > 0) or (type(Helper.db.lootRoll.history.runs) == "table" and #Helper.db.lootRoll.history.runs > 0)) then draw()
     elseif event == "BAG_UPDATE_DELAYED" and (key == "open" or key == "destroy" or key == "home" or (key == "vendor" and bagPickerOpen)) then
       if not bagDrawPending then
         bagDrawPending = true
@@ -2734,28 +2872,28 @@ local function layout()
   placeHeaderButtons()
 end
 
-open = function(name, oneFeature)
+open = function(name, oneFeature, keepVisit)
   local spec = Helper.FeatureByName(name)
   if name == "updates" or name == "changelog" then current = "updates"
   elseif spec and spec.section then current = spec.key
   elseif name == "home" then current = "home" end
   if not window then build() end
   finishResize(); stopDrag()
-  if not window:IsShown() then Store.StartVisit() end
+  if not window:IsShown() and not keepVisit then Store.StartVisit() end
   focused = oneFeature == true and spec ~= nil
   if searchBox and searchBox:GetText() ~= "" then searchBox:SetText(""); searchText = "" end
   local left = leftEdge()
   Helper.db.settingsWindow = Helper.db.settingsWindow or {}
   local saved = Helper.db.settingsWindow
-  WIDTH = math.max(560, math.min(920, tonumber(saved.contentWidth) or 620))
-  local height = math.max(minHeight, math.min(900, tonumber(saved.height) or math.max(580, minHeight)))
+  WIDTH = math.max(560, math.min(1040, tonumber(saved.contentWidth) or 760))
+  local height = math.max(minHeight, math.min(920, tonumber(saved.height) or math.max(700, minHeight)))
   local width = left + WIDTH + 42
   local scale = math.min(1, (UIParent:GetWidth() - 12) / (left + 560 + 42), (UIParent:GetHeight() - 12) / minHeight)
   width = math.min(width, (UIParent:GetWidth() - 12) / scale)
   height = math.min(height, (UIParent:GetHeight() - 12) / scale)
   WIDTH = width - left - 42
   window:SetScale(scale)
-  window:SetResizeBounds(left + 560 + 42, minHeight, math.min(left + 920 + 42, (UIParent:GetWidth() - 12) / scale), math.min(900, (UIParent:GetHeight() - 12) / scale))
+  window:SetResizeBounds(left + 560 + 42, minHeight, math.min(left + 1040 + 42, (UIParent:GetWidth() - 12) / scale), math.min(920, (UIParent:GetHeight() - 12) / scale))
   window:SetSize(width, height)
   content:SetWidth(WIDTH)
   window:ClearAllPoints()

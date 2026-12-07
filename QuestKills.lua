@@ -4,15 +4,11 @@ local REFRESH_DELAY = 0.10
 local RETRY_DELAYS = { 0.2, 0.65 }
 local ALIASES = { "target", "mouseover" }
 local ICONS = {
-  { key = "sword", label = "Sword", texture = "Interface\\Icons\\INV_Sword_04" },
-  { key = "bag", label = "Bag", texture = "Interface\\Icons\\INV_Misc_Bag_10" },
+  { key = "sword",  label = "Sword",  texture = "Interface\\Icons\\INV_Sword_04" },
+  { key = "target", label = "Target", texture = "Interface\\Icons\\Ability_Hunter_SniperShot" },
+  { key = "bag",    label = "Bag",    texture = "Interface\\Icons\\INV_Misc_Bag_10" },
+  { key = "chest",  label = "Chest",  texture = "Interface\\Icons\\INV_Box_01" },
 }
-local RAID_ICONS = { "Star", "Circle", "Diamond", "Triangle", "Moon", "Square", "Cross", "Skull" }
-for index, name in ipairs(RAID_ICONS) do
-  ICONS[#ICONS + 1] = {
-    key = name:lower(), label = name, texture = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_" .. index,
-  }
-end
 local iconsByKey = {}
 for _, icon in ipairs(ICONS) do
   iconsByKey[icon.key] = icon

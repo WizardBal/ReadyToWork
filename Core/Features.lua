@@ -226,11 +226,11 @@ local function VendorChips(db)
 end
 
 Declare{
-  key = "vendor", title = "Sell & repair", oldTitle = "Vendors", aliases = { "Auto-sell greys", "Auto-sell grays" }, command = "vendor",
+  key = "vendor", title = "Auto-sell & auto-repair", oldTitle = "Vendors", aliases = { "Sell & repair", "Auto-sell greys", "Auto-sell grays" }, command = "vendor",
   icon = "INV_Misc_Coin_01", group = "Bags & Vendors", section = true, perChar = true,
-  description = "Repairs and sells grays plus chosen white items when you open a vendor.",
+  description = "Repairs and sells grays plus chosen white or green items when you open a vendor.",
   rowTip = "Repairs and sells your gray items when a vendor opens. Hold Shift while opening the vendor to skip both once.",
-  -- today: { day, items, copper, repaired } daily summary. included: chosen white items, [item ID] = name.
+  -- today: { day, items, copper, repaired } daily summary. included: chosen white or green items, [item ID] = name.
   -- repair: repair everything at vendors that can; repairGuild: from guild funds when the guild bank allows it.
   -- repairSpent and repairGuildSpent: lifetime totals, the game's repair costs.
   defaults = { enabled = true, log = {}, included = {}, lifetime = 0, reportChat = true,
@@ -246,8 +246,9 @@ Declare{
   end,
   statusChips = VendorChips,
   strip = VendorChips,
+  columns = { left = { "behaviour" }, right = { "lists" }, split = 0.45 },
   cardTitles = { lists = "Remembered items" },
-  openCards = { lists = function(db) return Count(db.included) > 0 end },
+  openCards = { lists = true },
   cardSummary = {
     lists = function(db)
       local n = Count(db.included)
@@ -265,7 +266,7 @@ Declare{
       requires = MUTE_REQ, enabled = NotMuted,
       tip = "Says in chat what was repaired and sold at each vendor visit." },
     { type = "custom", render = "vendorItems", card = "lists", label = "Remembered items",
-      tip = "White items sold with your grays. Drop an item from your bags here, or choose from your bags." },
+      tip = "White or green items sold with your grays. Drop an item from your bags here, or choose from your bags." },
   },
   capture = function(db)
     local ids = {}
@@ -323,7 +324,8 @@ Declare{
     end
   end,
   cardTitles = { lists = "Never open" },
-  openCards = { lists = function(db) return Count(db.skip) > 0 end },
+  columns = { left = { "behaviour" }, right = { "lists" }, split = 0.48 },
+  openCards = { lists = true },
   cardSummary = {
     lists = function(db)
       local n = Count(db.skip)
@@ -489,6 +491,7 @@ Declare{
     }
   end,
   cardTitles = { lists = "Recipients" },
+  columns = { left = { "behaviour" }, right = { "lists" }, split = 0.46 },
   openCards = {
     lists = function(db)
       local alts = Helper.Characters and Helper.Characters.List and #Helper.Characters.List() or 0
@@ -555,10 +558,8 @@ Declare{
     }
   end,
   cardTitles = { lists = "Protected & included" },
-  openCards = {
-    lists = function(db) return Count(db.keep) > 0 or Count(db.included) > 0 end,
-    appearance = false,
-  },
+  columns = { left = { "behaviour" }, right = { "appearance", "lists" }, split = 0.48 },
+  openCards = { lists = true, appearance = true },
   cardSummary = {
     lists = function(db)
       local k, inc = Count(db.keep), Count(db.included)
@@ -591,7 +592,7 @@ Declare{
       get = function(db) return db.click == "destroy" and "destroy" or "fan" end,
       choices = { { "fan", "Show choices, cheapest first" }, { "destroy", "Destroy the cheapest at once" } },
       set = function(value, _, command) command("click " .. value) end },
-    { type = "choice", key = "fanSize", label = "Choices shown", tip = "How many items the destroy button's fan shows at most.",
+    { type = "choice", key = "fanSize", label = "Choices shown", columns = 3, tip = "How many items the destroy button's fan shows at most.",
       requires = "On click: Show choices",
       when = function(db) return db.click ~= "destroy" end,
       enabled = function(db) return db.click ~= "destroy" end,
@@ -688,6 +689,7 @@ Declare{
     return BarProfileChips(ctx, false)
   end,
   cardTitles = { lists = "Saved profiles" },
+  columns = { left = { "behaviour" }, right = { "lists", "appearance" }, split = 0.46 },
   openCards = { lists = true, appearance = false },
   cardSummary = {
     lists = function(_, ctx)
@@ -773,7 +775,8 @@ Declare{
     }
   end,
   cardTitles = { lists = "Kept lower ranks" },
-  openCards = { lists = function(db) return Count(db.keepRanks) > 0 end },
+  columns = { left = { "behaviour" }, right = { "lists" }, split = 0.46 },
+  openCards = { lists = true },
   cardSummary = {
     lists = function(db)
       local n = Count(db.keepRanks)
@@ -841,7 +844,8 @@ Declare{
       { label = "Groups", value = db.partyGuesses and "Includes party guesses" or "Your quests only" },
     }
   end,
-  openCards = { appearance = false },
+  openCards = { appearance = true },
+  columns = { left = { "behaviour" }, right = { "appearance" }, split = 0.46 },
   cardSummary = {
     appearance = function(db)
       local pos = db.placement == "left" and "Left" or db.placement == "right" and "Right" or "Above"
@@ -860,14 +864,14 @@ Declare{
       tip = "In a group, also marks mobs that may be for a party member's quest (the game doesn't say whose)." },
     { type = "custom", render = "questSamples", card = "appearance", label = "Preview",
       tip = "How your quest icons look beside a nameplate." },
-    { type = "choice", key = "killIcon", label = "Kill icon", card = "appearance", choices = QuestIcons,
+    { type = "choice", key = "killIcon", label = "Kill icon", card = "appearance", columns = 2, choices = QuestIcons,
       tip = "The icon shown by mobs you still need to kill." },
-    { type = "choice", key = "lootIcon", label = "Loot icon", card = "appearance", choices = QuestIcons,
+    { type = "choice", key = "lootIcon", label = "Loot icon", card = "appearance", columns = 2, choices = QuestIcons,
       tip = "The icon shown by mobs that drop items your quests still need." },
     { type = "slider", key = "size", label = "Icon size", min = 12, max = 40, card = "appearance",
       tip = "How big the quest icons are, in pixels." },
-    { type = "choice", key = "placement", label = "Icon position", card = "appearance", tip = "Where the quest icon sits beside a nameplate.",
-      choices = { { "left", "Left of nameplate" }, { "right", "Right of nameplate" }, { "above", "Above nameplate" } } },
+    { type = "choice", key = "placement", label = "Icon position", card = "appearance", columns = 3, tip = "Where the quest icon sits beside a nameplate.",
+      choices = { { "left", "Left" }, { "right", "Right" }, { "above", "Above" } } },
     { type = "action", label = "Preview icons", tip = "Shows your chosen quest icons for a moment.", card = "appearance",
       run = function() Helper.QuestMarkers.preview() end },
   },
@@ -891,7 +895,8 @@ Declare{
   statusChips = function()
     return Helper.Talk and Helper.Talk.StatusChips and Helper.Talk.StatusChips() or {}
   end,
-  openCards = { appearance = false },
+  openCards = { appearance = true },
+  columns = { left = { "behaviour" }, right = { "appearance" }, split = 0.56 },
   cardSummary = {
     appearance = function(db)
       if db.buttons == "bottom" then return "Buttons below window"
@@ -1042,7 +1047,8 @@ Declare{
       { label = "Time in air", value = FlightClock(seconds), tone = seconds > 0 and "accent" or nil },
     }
   end,
-  openCards = { appearance = false },
+  openCards = { appearance = true },
+  columns = { left = { "behaviour" }, right = { "appearance" }, split = 0.50 },
   cardSummary = { appearance = function() return "Preview & position" end },
   options = {
     { type = "toggle", key = "partyButton", label = "ETA button", cmd = "party",
@@ -1098,8 +1104,9 @@ Declare{
     }
   end,
   cardOrder = { "behaviour", "appearance", "lists" },
+  columns = { left = { "behaviour", "lists" }, right = { "appearance" }, split = 0.44 },
   cardTitles = { appearance = "Fan layout", lists = "Collected buttons" },
-  openCards = { appearance = true, lists = false },
+  openCards = { appearance = true, lists = true },
   cardSummary = {
     appearance = function(db)
       return ((db.style or "fan"):gsub("^%l", string.upper)) .. " · " .. tostring(db.pageSize or 15) .. "/page"
@@ -1120,7 +1127,8 @@ Declare{
     { type = "toggle", key = "autoClose", label = "Auto-close", tip = "Closes the fan shortly after the pointer leaves it.",
       set = function(value, db, command) if db.autoClose ~= value then command("autoclose") end end },
     { type = "note", text = "Left-click the minimap orb for the fan + Settings button · Right-click for settings." },
-    Word("Reset position", "reset", "Puts the minimap button back where it started on the minimap.", { name = "Reset fan position", card = "appearance" }),
+    Word("Rescan buttons", "scan", "Checks the minimap for newly created addon buttons.", { card = "behaviour" }),
+    Word("Reset position", "reset", "Puts the minimap button back where it started on the minimap.", { name = "Reset fan position", card = "behaviour" }),
     { type = "custom", render = "fanEditor", card = "appearance", label = "Fan layout",
       tip = "How the fan opens, how many buttons a page holds, and their order." },
     { type = "custom", render = "fanButtons", card = "lists", label = "Collected buttons",
@@ -1133,25 +1141,33 @@ Declare{
 
 local function LootRollStats(db)
   local h = type(db and db.history) == "table" and db.history or {}
+  local runs = type(h.runs) == "table" and h.runs or {}
+  local total, won = 0, 0
+  if #runs > 0 then
+    for _, run in ipairs(runs) do
+      for _, item in ipairs(type(run) == "table" and type(run.items) == "table" and run.items or {}) do
+        total = total + 1
+        if type(item) == "table" and item.winnerIsMe then won = won + 1 end
+      end
+    end
+    local latest = (type(h.dungeon) == "string" and h.dungeon ~= "" and h.dungeon)
+      or (type(runs[1]) == "table" and runs[1].dungeon) or nil
+    return latest, #runs, total, won
+  end
   local items = type(h.items) == "table" and h.items or {}
-  local won = 0
   for _, item in ipairs(items) do
     if type(item) == "table" and item.winnerIsMe then won = won + 1 end
   end
-  return h.dungeon, #items, won
+  return h.dungeon, #items > 0 and 1 or 0, #items, won
 end
 
 local function LootRollChips(db)
-  local dungeon, total, won = LootRollStats(db)
-  local active = Helper.LootRoll and Helper.LootRoll.ActiveCount and Helper.LootRoll.ActiveCount() or 0
-  local inDungeon = Helper.LootRoll and Helper.LootRoll.InDungeon and Helper.LootRoll.InDungeon() == true
+  local dungeon, runCount, total, won = LootRollStats(db)
   return {
-    { label = "Dungeon", value = dungeon or "None yet", tone = dungeon and "accent" or "dim" },
+    { label = "Latest dungeon", value = dungeon or "None yet", tone = dungeon and "accent" or "dim" },
+    { label = "Dungeons", value = ("%d / 10"):format(runCount), tone = runCount > 0 and "accent" or "dim" },
     { label = "Items rolled", value = tostring(total), tone = total > 0 and "accent" or "dim" },
     { label = "Won", value = tostring(won), tone = won > 0 and "accent" or "dim" },
-    { label = "State",
-      value = active > 0 and ("%d active"):format(active) or (inDungeon and "In dungeon" or "Dungeons only"),
-      tone = (active > 0 or inDungeon) and "accent" or "dim" },
   }
 end
 
@@ -1163,51 +1179,52 @@ Declare{
   command = "rolls",
   icon = "INV_Misc_Dice_01", group = "Accessibility", section = true, position = "lootRoll",
   frames = { lootRoll = "Loot roll window" },
-  description = "High-visibility dungeon loot roll cards with oversized Need, Greed and Pass buttons, plus current-dungeon roll history.",
-  rowTip = "Replaces Blizzard's dungeon loot roll popups with large, high-contrast Need, Greed and Pass buttons and keeps a roll history for your current dungeon.",
-  defaults = { enabled = false, buttonSize = 64, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
+  description = "High-visibility dungeon loot roll cards with Need, Greed and Pass buttons, plus collapsible 10-dungeon roll history.",
+  rowTip = "Replaces Blizzard's dungeon loot roll popups with clean Need, Greed and Pass buttons and keeps collapsible roll history for your last 10 dungeons.",
+  defaults = { enabled = false, buttonSize = 48, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
   prefs = { "enabled", "buttonSize", "maxVisible", "growDirection", "showTimerText", "keybinds" },
   status = function(db)
-    local dungeon, total = LootRollStats(db)
+    local dungeon, runCount, total = LootRollStats(db)
     return {
-      ("%dpx buttons · up to %d shown"):format(db.buttonSize or 64, db.maxVisible or 3),
-      dungeon and ("%s: %d roll%s"):format(dungeon, total, total == 1 and "" or "s") or "No dungeon rolls yet",
+      ("%dpx buttons · up to %d shown"):format(db.buttonSize or 48, db.maxVisible or 3),
+      runCount > 0 and ("%d %s · %d %s"):format(runCount, runCount == 1 and "dungeon" or "dungeons", total, total == 1 and "roll" or "rolls")
+        or (dungeon and (dungeon .. ": 0 rolls") or "No dungeon rolls yet"),
     }
   end,
   statusChips = LootRollChips,
   strip = LootRollChips,
   cardOrder = { "behaviour", "appearance", "lists" },
-  cardTitles = { appearance = "Layout & position", lists = "Current dungeon history" },
+  columns = { left = { "behaviour", "appearance" }, right = { "lists" }, split = 0.48 },
+  cardTitles = { appearance = "Layout & position", lists = "Roll history" },
   openCards = { appearance = true, lists = true },
   cardSummary = {
     appearance = function(db)
-      return ("%dpx buttons · %d visible · grow %s"):format(db.buttonSize or 64, db.maxVisible or 3, db.growDirection or "up")
+      return ("%dpx buttons · %d visible · grow %s"):format(db.buttonSize or 48, db.maxVisible or 3, db.growDirection or "up")
     end,
     lists = function(db)
-      local dungeon, total = LootRollStats(db)
-      if not dungeon and total == 0 then return "No dungeon rolls yet" end
-      return ("%s · %d %s"):format(dungeon or "Dungeon", total, total == 1 and "roll" or "rolls")
+      local _, runCount, total = LootRollStats(db)
+      if runCount == 0 and total == 0 then return "No dungeon rolls yet" end
+      return ("%d %s · %d %s"):format(runCount, runCount == 1 and "dungeon" or "dungeons", total, total == 1 and "roll" or "rolls")
     end,
   },
   options = {
     { type = "slider", key = "maxVisible", label = "Visible roll cards", cmd = "max",
       min = 1, max = 6, step = 1,
-      tip = "How many large roll cards stack on screen at once. Extra simultaneous drops wait in a queue with a '+N more waiting' banner." },
+      tip = "How many roll cards stack on screen at once. Extra simultaneous drops wait in a queue with a '+N more waiting' banner." },
     { type = "toggle", key = "showTimerText", label = "Large countdown text", cmd = "timer",
-      tip = "Shows large remaining seconds next to each card's countdown bar." },
+      tip = "Shows remaining seconds next to each card's countdown bar." },
     { type = "toggle", key = "keybinds", label = "Enable keybinds", cmd = "keybinds",
       tip = "Lets your Need, Greed and Pass keybinds roll on item #1 in the queue. Turn off to pause keybinds without clearing your keys." },
     { type = "custom", render = "lootRollBinds", card = "behaviour", label = "Roll keybinds",
       when = function(db) return db.keybinds ~= false end,
       tip = "Click a slot and press a key (or modifier + key) to bind it for item #1 in the queue. Right-click to clear." },
-    { type = "note", text = "Active only in 5-man dungeons. Blizzard's default Bind on Pickup confirmation popup is left intact. History resets automatically when you enter a new dungeon." },
     { type = "slider", key = "buttonSize", label = "Roll button size (px)", cmd = "size", card = "appearance",
-      min = 48, max = 96, step = 4,
-      tip = "Icon and button size for Need, Greed and Pass. Use Preview rolls below to check readability in town." },
-    { type = "choice", key = "growDirection", label = "Stack direction", cmd = "grow", card = "appearance",
-      choices = { { "up", "Stack upward" }, { "down", "Stack downward" } },
+      min = 24, max = 96, step = 4,
+      tip = "Icon and button size for Need, Greed and Pass (24-96px). Use Preview rolls to check readability in town." },
+    { type = "choice", key = "growDirection", label = "Stack direction", cmd = "grow", card = "appearance", columns = 2,
+      choices = { { "up", "Upward" }, { "down", "Downward" } },
       tip = "Which way additional simultaneous roll cards stack from the anchor." },
-    { type = "action", name = "Preview rolls", label = "Preview rolls", card = "appearance",
+    { type = "action", name = "Preview rolls", label = "Preview rolls", card = "appearance", header = true,
       labelFn = function()
         return Helper.LootRoll and Helper.LootRoll.IsPreviewing and Helper.LootRoll.IsPreviewing() and "Hide preview" or "Preview rolls"
       end,
@@ -1222,11 +1239,11 @@ Declare{
         end
       end },
     Word("Reset position", "reset", "Puts the loot roll window back where it started.", { name = "Reset loot roll position", card = "appearance" }),
-    { type = "custom", render = "lootRollHistory", card = "lists", label = "Current dungeon history",
-      tip = "Items rolled in your current 5-man dungeon. Resets automatically when you enter a new dungeon." },
+    { type = "custom", render = "lootRollHistory", card = "lists", label = "Roll history",
+      tip = "Rolls from your last 10 5-man dungeons, newest to oldest. Click any dungeon to expand or collapse it." },
   },
-  apply = function()
-    if Helper.LootRoll and Helper.LootRoll.Apply then Helper.LootRoll.Apply() end
+  apply = function(changed)
+    if Helper.LootRoll and Helper.LootRoll.Apply then Helper.LootRoll.Apply(changed) end
   end,
 }
 
