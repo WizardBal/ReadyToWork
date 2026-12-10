@@ -184,11 +184,19 @@ local function Build(entry)
       Helper.Print(entry.title .. " can be moved after combat.")
       return
     end
+    self.moving = true
     self:StartMoving()
   end)
   overlay:SetScript("OnDragStop", function(self)
+    if not self.moving then return end
+    self.moving = nil
     self:StopMovingOrSizing()
+    if not Frames.CanChange(entry.key) then
+      Place(self)
+      return
+    end
     local point, _, relativePoint, ox, oy = self:GetPoint(1)
+    if not point then return end
     local scale = Frames.Scale(entry.key)
     local odx, ody = Frames.CenterOffset(point, self.GetWidth and self:GetWidth() or 0, self.GetHeight and self:GetHeight() or 0)
     Frames.Save(entry.key, "CENTER", relativePoint, (ox + odx) / scale, (oy + ody) / scale)
@@ -208,7 +216,13 @@ local function Build(entry)
   end)
   overlay:SetScript("OnEnter", function(self) SetOverlayHighlight(self, true) end)
   overlay:SetScript("OnLeave", function(self) SetOverlayHighlight(self, false) end)
-  overlay:SetScript("OnHide", function(self) SetOverlayHighlight(self, false) end)
+  overlay:SetScript("OnHide", function(self)
+    if self.moving then
+      self.moving = nil
+      self:StopMovingOrSizing()
+    end
+    SetOverlayHighlight(self, false)
+  end)
   overlays[entry.key] = overlay
   return overlay
 end

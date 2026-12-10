@@ -60,7 +60,7 @@ local T                                   -- Helper.BarTools (MaxSpells.lua)
 local settings                            -- Helper.db.barProfiles
 local unsettledSince, unsettledUntil, settleTimer, settleScheduledAt -- bars loading after login or a spec switch
 local settleToken = 0
-local SyncAutoUpdate, SyncPendingSlots, NoteUnlearnedSavedSpells, pendingTimer
+local SyncAutoUpdate, SyncPendingSlots, NoteUnlearnedSavedSpells, HasPendingWork, Character, pendingTimer, pendingUpdate
 local lastSpent, respecArmed, respecSession = {}, nil, nil
 local talentRescanUntil, talentRescanPending = nil, {}
 local justLearned, seenUnlearned = {}, {}
@@ -122,7 +122,24 @@ local function Unsettling()
   return unsettledSince ~= nil and GetTime() < unsettledUntil
 end
 
-local function Unsettle()
+local function CancelSettleTimer()
+  if settleTimer and type(settleTimer.Cancel) == "function" then
+    settleTimer:Cancel()
+  end
+  settleTimer, settleScheduledAt = nil, nil
+  settleToken = settleToken + 1
+end
+
+local function ShouldScheduleSettleSync()
+  if not settings or not settings.enabled then return false end
+  if pendingUpdate ~= nil then return true end
+  if HasPendingWork and HasPendingWork() then return true end
+  local spec = Bars.ActiveSpec()
+  local character = spec and Character and Character(false)
+  return character ~= nil and character.active[spec] ~= nil
+end
+
+local function Unsettle(wantSync)
   local now = GetTime()
   -- (a wait that ran out unchecked starts afresh: keeping its old start skipped the wait after a later switch)
   if not Unsettling() then
@@ -130,14 +147,19 @@ local function Unsettle()
   end
   local newUntil = math.min(now + SETTLE_SECONDS, unsettledSince + SETTLE_LIMIT)
   unsettledUntil = newUntil
+  if wantSync == false then
+    CancelSettleTimer()
+    return
+  end
+  local needSync = (wantSync == true and ShouldScheduleSettleSync())
+    or (wantSync == nil and (settleTimer ~= nil or pendingUpdate ~= nil or (HasPendingWork and HasPendingWork())))
+  if not needSync then
+    return
+  end
   if settleTimer and settleScheduledAt and newUntil <= settleScheduledAt + 0.05 then
     return
   end
-  if settleTimer and type(settleTimer.Cancel) == "function" then
-    settleTimer:Cancel()
-  end
-  settleTimer = nil
-  settleToken = settleToken + 1
+  CancelSettleTimer()
   local token = settleToken
   settleScheduledAt = newUntil
   local delay = math.max(0.05, newUntil - now + 0.2)
@@ -625,12 +647,22 @@ end
 
 -- Saved data ----------------------------------------------------------------------------------------------
 
+local function PlayerDisplayName()
+  if Helper.PlayerFullName then
+    local full = Helper.PlayerFullName()
+    if T and T.Text(full) then return full end
+  end
+  local name = UnitName("player")
+  if T and T.Text(name) then return name end
+  return nil
+end
+
 local function CharacterKey()
   local ok, guid = pcall(UnitGUID, "player")
   if ok and T.Text(guid) then
     return guid
   end
-  local name, realm = UnitName("player"), GetRealmName()
+  local name, realm = PlayerDisplayName(), GetRealmName()
   if T.Text(name) then
     return name .. "-" .. (T.Text(realm) and realm or "?")
   end
@@ -640,7 +672,7 @@ end
 -- specs = { [spec] = { undo, undoActive, undoBase, base } } }. nil when there is none yet (and `create` is false).
 -- base = { key, slots }: the bars as they were when profile `key` was last loaded, saved or updated on that spec.
 Bars.CharacterKey=CharacterKey
-local function Character(create)
+Character = function(create)
   local key = CharacterKey()
   if not key then
     return nil
@@ -654,7 +686,7 @@ local function Character(create)
     character = {}
     store[key] = character
   end
-  character.name = UnitName("player") or character.name
+  character.name = PlayerDisplayName() or character.name
   character.profiles = character.profiles or {}
   character.active = character.active or {}
   character.specs = character.specs or {}
@@ -1315,7 +1347,7 @@ local function YourEdit()
   return holding or CursorKind() ~= nil or (editUntil ~= nil and GetTime() <= editUntil)
 end
 
-local autoTimer, pendingUpdate
+local autoTimer
 local function scheduleAutoUpdate()
   if autoTimer then autoTimer:Cancel() end
   autoTimer = C_Timer.NewTimer(1.5, function()
@@ -1681,7 +1713,7 @@ NoteUnlearnedSavedSpells = function(spec)
   end
 end
 
-local function HasPendingWork(spec)
+HasPendingWork = function(spec)
   if not settings or not settings.enabled then return false end
   spec = spec or Bars.ActiveSpec()
   local character = spec and Character(false)
@@ -2335,15 +2367,17 @@ Helper.Feature(function()
     return
   end
   Migrate()
-  Unsettle()
+  Unsettle(true)
   local initSpec = Bars.ActiveSpec()
   if initSpec then
     local sp = TalentPoints(initSpec)
     if sp ~= nil then lastSpent[initSpec] = sp end
   end
-  Helper.On("PLAYER_LEAVING_WORLD", Unsettle)
-  Helper.On("PLAYER_ENTERING_WORLD", function()
-    Unsettle()
+  Helper.On("PLAYER_LEAVING_WORLD", function() Unsettle(false) end)
+  Helper.On("PLAYER_ENTERING_WORLD", function(isInitialLogin, isReloadingUi)
+    local wantSync = (isInitialLogin == true) or (isReloadingUi == true)
+      or pendingUpdate ~= nil or HasPendingWork()
+    Unsettle(wantSync)
     local s = Bars.ActiveSpec()
     if s then
       local sp = TalentPoints(s)
@@ -2357,7 +2391,7 @@ Helper.Feature(function()
     talentRescanUntil = nil
     talentRescanPending = {}
     justLearned = {}
-    Unsettle()
+    Unsettle(true)
     local s = Bars.ActiveSpec()
     if s then
       local sp = TalentPoints(s)

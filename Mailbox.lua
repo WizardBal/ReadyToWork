@@ -437,7 +437,9 @@ local function EnsureUI()
       _G.GameTooltip:AddLine("Takes all gold (even when bags are full) and item attachments until bags hit your free-slot reserve. Skips CoD and GM mail and never deletes letters.", nil, nil, nil, true)
       _G.GameTooltip:Show()
     end)
-    mailBar.allBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
+    mailBar.allBtn:SetScript("OnLeave", function(self)
+      if _G.GameTooltip and _G.GameTooltip.IsOwned and _G.GameTooltip:IsOwned(self) then _G.GameTooltip:Hide() end
+    end)
 
     mailBar.goldBtn = MakeBarButton(mailBar, "ReadyToWorkMailCollectGoldButton", "Gold only", nil)
     mailBar.goldBtn:SetSize(78, 24)
@@ -450,7 +452,9 @@ local function EnsureUI()
       _G.GameTooltip:AddLine("Collects gold from all non-CoD mails without taking item attachments. Works even with 0 free bag slots.", nil, nil, nil, true)
       _G.GameTooltip:Show()
     end)
-    mailBar.goldBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
+    mailBar.goldBtn:SetScript("OnLeave", function(self)
+      if _G.GameTooltip and _G.GameTooltip.IsOwned and _G.GameTooltip:IsOwned(self) then _G.GameTooltip:Hide() end
+    end)
 
     HookFrameVisibility(_G.InboxFrame)
   end
@@ -487,7 +491,7 @@ local function EnsureUI()
         W.SetColor(self.bg, unpack(restFill))
         W.SetColor(self.border, unpack(restBorder))
       end
-      if _G.GameTooltip then _G.GameTooltip:Hide() end
+      if _G.GameTooltip and _G.GameTooltip.IsOwned and _G.GameTooltip:IsOwned(self) then _G.GameTooltip:Hide() end
     end)
     HookFrameVisibility(_G.SendMailFrame)
   end

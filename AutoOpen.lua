@@ -36,7 +36,8 @@ local batch = {}          -- link -> count opened since the last chat line
 local scheduleToken, scheduledAt = 0, nil
 local blocked, blockedSaid = false, false
 local pausedForSpace, drainingAll = false, false
-local suppressing, savedAlpha, lootHooked = false, nil, false
+local localSuppressed, localLootHooked = false, false
+local OWNER_KEY = "autoOpen"
 local bagBar, hookedBagFrames = nil, {}
 local UpdateBagBar
 
@@ -294,39 +295,105 @@ local function SayBatch()
   batch = {}
 end
 
-local function EnsureLootHook()
-  if lootHooked or not LootFrame or (LootFrame.IsForbidden and LootFrame:IsForbidden()) or not LootFrame.HookScript then
+local LOOT_ERROR_GLOBALS = {
+  "ERR_INV_FULL",
+  "ERR_BAG_FULL",
+  "ERR_ITEM_MAX_COUNT",
+  "ERR_LOOT_CANT_LOOT_THAT",
+  "ERR_LOOT_CANT_LOOT_THAT_NOW",
+  "ERR_LOOT_LOCKED",
+  "ERR_LOOT_ROLL_PENDING",
+}
+
+local function IsLootErrorText(text)
+  if type(text) ~= "string" or text == "" then return false end
+  for _, key in ipairs(LOOT_ERROR_GLOBALS) do
+    local expected = _G and _G[key]
+    if type(expected) == "string" and expected ~= "" and text == expected then
+      return true
+    end
+  end
+  return false
+end
+
+local function StopAnim(anim)
+  if (type(anim) == "table" or type(anim) == "userdata") and type(anim.Stop) == "function" then
+    pcall(anim.Stop, anim)
+  end
+end
+
+local function EnsureLocalLootHook()
+  if localLootHooked or not LootFrame or (LootFrame.IsForbidden and LootFrame:IsForbidden()) or not LootFrame.HookScript then
     return
   end
-  lootHooked = true
+  localLootHooked = true
   LootFrame:HookScript("OnShow", function(self)
-    if suppressing then
+    if localSuppressed then
+      StopAnim(self.HideAnim)
+      StopAnim(self.ShowAnim)
       self:SetAlpha(0)
       pcall(self.EnableMouse, self, false)
     end
   end)
 end
 
-local function SuppressLootWindow()
-  EnsureLootHook()
-  suppressing = true
+local function CancelHideAnim()
+  if Helper.LootWindow and Helper.LootWindow.CancelHideAnim then
+    Helper.LootWindow.CancelHideAnim()
+    return
+  end
   if LootFrame and not (LootFrame.IsForbidden and LootFrame:IsForbidden()) then
-    if savedAlpha == nil and LootFrame.GetAlpha then
-      savedAlpha = LootFrame:GetAlpha() or 1
-    end
+    StopAnim(LootFrame.HideAnim)
+  end
+end
+
+local function SuppressLootWindow()
+  if Helper.LootWindow and Helper.LootWindow.Suppress then
+    Helper.LootWindow.Suppress(OWNER_KEY)
+    return
+  end
+  EnsureLocalLootHook()
+  localSuppressed = true
+  if LootFrame and not (LootFrame.IsForbidden and LootFrame:IsForbidden()) then
+    StopAnim(LootFrame.HideAnim)
+    StopAnim(LootFrame.ShowAnim)
     LootFrame:SetAlpha(0)
     pcall(LootFrame.EnableMouse, LootFrame, false)
   end
 end
 
 local function RestoreLootWindow()
-  if not suppressing then return end
-  suppressing = false
+  if Helper.LootWindow and Helper.LootWindow.Release then
+    Helper.LootWindow.Release(OWNER_KEY)
+    return
+  end
+  if not localSuppressed then return end
+  localSuppressed = false
   if LootFrame and not (LootFrame.IsForbidden and LootFrame:IsForbidden()) then
-    LootFrame:SetAlpha(savedAlpha or 1)
+    LootFrame:SetAlpha(1)
     pcall(LootFrame.EnableMouse, LootFrame, true)
   end
-  savedAlpha = nil
+end
+
+local function RevealLootWindow()
+  if Helper.LootWindow and Helper.LootWindow.Reveal then
+    Helper.LootWindow.Reveal()
+    return
+  end
+  localSuppressed = false
+  if LootFrame and not (LootFrame.IsForbidden and LootFrame:IsForbidden()) then
+    StopAnim(LootFrame.HideAnim)
+    StopAnim(LootFrame.ShowAnim)
+    LootFrame:SetAlpha(1)
+    pcall(LootFrame.EnableMouse, LootFrame, true)
+  end
+end
+
+local function IsSuppressed()
+  if Helper.LootWindow and Helper.LootWindow.IsSuppressed then
+    return Helper.LootWindow.IsSuppressed(OWNER_KEY)
+  end
+  return localSuppressed
 end
 
 local function RemainingLootSlots()
@@ -340,16 +407,29 @@ local function RemainingLootSlots()
 end
 
 local function IsPendingContainerLoot()
-  if not pending then return false end
+  if not pending or pending.notOurLoot then return false end
   if pending.itemLoot then return true end
   if type(GetLootSourceInfo) == "function" then
-    local src = Read(GetLootSourceInfo, 1)
-    if type(src) == "string" then
-      if src == pending.key or src:find("^Item%-") then return true end
-      if src:find("^Creature%-") or src:find("^GameObject%-") then return false end
+    local total = math.max(1, Read(GetNumLootItems) or 0)
+    local sawItem, sawAny = false, false
+    for slot = 1, total do
+      local results = { pcall(GetLootSourceInfo, slot) }
+      if results[1] then
+        -- GetLootSourceInfo returns pairs: (guid1, count1, guid2, count2, ...)
+        for idx = 2, #results, 2 do
+          local src = Plain(results[idx])
+          if type(src) == "string" and src ~= "" then
+            sawAny = true
+            if src:find("^Creature%-") or src:find("^GameObject%-") then return false end
+            if src == pending.key or src:find("^Item%-") then sawItem = true end
+          end
+        end
+      end
     end
+    if sawItem then return true end
+    if sawAny then return false end
   end
-  return (GetTime() - (pending.at or 0)) <= 1.0
+  return (GetTime() - (pending.at or 0)) <= 0.35
 end
 
 local function DrainLoot()
@@ -358,7 +438,8 @@ local function DrainLoot()
       pcall(LootSlot, slot)
     end
   end
-  if RemainingLootSlots() == 0 and type(CloseLoot) == "function" then
+  if pending and (pending.itemLoot or IsPendingContainerLoot()) and not pending.spaceStall
+      and RemainingLootSlots() == 0 and type(CloseLoot) == "function" then
     pcall(CloseLoot)
   end
 end
@@ -453,7 +534,7 @@ local function OpenNext(byClick)
     return false
   end
   C_Timer.After(SUPPRESS_GUARD, function()
-    if pending == attempt and not busy.loot and suppressing then
+    if pending == attempt and not busy.loot and IsSuppressed() then
       RestoreLootWindow()
     end
   end)
@@ -490,7 +571,7 @@ function Open.IsPausedForSpace()
 end
 
 function Open.IsOpening()
-  return pending ~= nil
+  return pending ~= nil and not pending.notOurLoot
 end
 
 function Open.WaitingCount()
@@ -574,20 +655,28 @@ Helper.Feature(function()
   end)
   Helper.On("LOOT_READY", function(autoLoot)
     busy.loot = true
+    if pending then CancelHideAnim() end
     if pending and IsPendingContainerLoot() then
       pending.autoLoot = autoLoot == true
       DrainLoot()
     else
+      if pending then pending.notOurLoot = true end
       RestoreLootWindow()
     end
   end)
   Helper.On("LOOT_OPENED", function(autoLoot, isFromItem)
     busy.loot = true
     if not isFromItem then
+      if pending then
+        pending.notOurLoot = true
+        pending.itemLoot = false
+      end
       RestoreLootWindow()
       return
     end
     if pending then
+      CancelHideAnim()
+      pending.notOurLoot = false
       pending.itemLoot = true
       pending.autoLoot = autoLoot == true
       DrainLoot()
@@ -597,21 +686,29 @@ Helper.Feature(function()
         C_Timer.After(REVEAL_TIMEOUT, function()
           if pending == attempt and busy.loot and RemainingLootSlots() > 0 then
             if FreeSlots() == 0 then attempt.spaceStall = true end
-            RestoreLootWindow()
+            RevealLootWindow()
           end
         end)
       end
     end
   end)
   Helper.On("LOOT_SLOT_CLEARED", function()
-    if pending and pending.itemLoot then
+    if pending and pending.itemLoot and not pending.spaceStall then
       if RemainingLootSlots() == 0 and type(CloseLoot) == "function" then
         pcall(CloseLoot)
       end
     end
   end)
   Helper.On("LOOT_BIND_CONFIRM", function()
-    RestoreLootWindow()
+    if pending and not pending.notOurLoot then
+      RevealLootWindow()
+    end
+  end)
+  Helper.On("UI_ERROR_MESSAGE", function(_, message)
+    if pending and not pending.notOurLoot and busy.loot and IsLootErrorText(Plain(message)) then
+      pending.spaceStall = true
+      RevealLootWindow()
+    end
   end)
   Helper.On("LOOT_CLOSED", function()
     RestoreLootWindow()

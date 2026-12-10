@@ -691,6 +691,15 @@ local function IsPlayerUnit(unit)
   return type(guid) == "string" and guid:sub(1, 7) == "Player-"
 end
 
+local function UnitDisplayName(unit)
+  if Helper.UnitDisplayName then
+    local full = Plain(Helper.UnitDisplayName(unit))
+    if type(full) == "string" and full ~= "" then return full end
+  end
+  local name = Plain(Call(_G.UnitName, unit))
+  return type(name) == "string" and name ~= "" and name or nil
+end
+
 local function GroupMemberNamed(name)
   if type(name) ~= "string" or name == "" then return false end
   local inRaid = Plain(Call(_G.IsInRaid)) == true
@@ -703,7 +712,7 @@ local function GroupMemberNamed(name)
   for i = 1, count do
     local unit = prefix .. i
     if Plain(Call(_G.UnitIsUnit, unit, "player")) ~= true then
-      local member = Plain(Call(_G.UnitName, unit))
+      local member = UnitDisplayName(unit)
       if type(member) == "string" and member ~= "" then
         local shortMember = member:match("^([^%-]+)") or member
         if member == name or shortMember == shortTarget then
@@ -716,8 +725,7 @@ local function GroupMemberNamed(name)
 end
 
 local function SharedQuestGiver()
-  local name = Plain(Call(_G.UnitName, "questnpc"))
-  local validName = type(name) == "string" and name ~= "" and name or nil
+  local validName = UnitDisplayName("questnpc")
   if IsPlayerUnit("questnpc") then
     return true, validName
   end

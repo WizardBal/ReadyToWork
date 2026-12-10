@@ -1447,12 +1447,15 @@ ScheduleRefresh = function(rebuild)
   end)
 end
 
+local PREVIEW_STRATA = "FULLSCREEN_DIALOG"
+
 local function Preview()
   if not preview then
     local W = Helper.Widgets
-    preview = CreateFrame("Frame", nil, UIParent)
+    preview = CreateFrame("Frame", "ReadyToWorkQuestMarkerPreview", UIParent)
     preview:SetPoint("TOP", UIParent, "TOP", 0, -210)
-    preview:SetFrameStrata("DIALOG")
+    preview:SetFrameStrata(PREVIEW_STRATA)
+    preview:SetToplevel(true)
     if W then
       preview:SetSize(360, 108)
       W.Shadow(preview, 14, .48)
@@ -1500,7 +1503,9 @@ local function Preview()
     PaintMarker(sample.marker, sample.plate, index == 1 and "monster" or "item", nil, index == 1 and 4 or 2)
     sample.marker:Show()
   end
+  preview:SetFrameStrata(PREVIEW_STRATA)
   preview:Show()
+  if preview.Raise then preview:Raise() end
   if previewTimer then previewTimer:Cancel() end
   previewTimer = C_Timer.NewTimer(6, function() preview:Hide() end)
 end

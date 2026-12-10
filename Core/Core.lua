@@ -17,7 +17,7 @@ do
   local getMeta = C_AddOns and C_AddOns.GetAddOnMetadata
   local ok, version = false, nil
   if type(getMeta) == "function" then ok, version = pcall(getMeta, ADDON, "Version") end
-  Helper.version = ok and type(version) == "string" and version ~= "" and version or "2.2.0"
+  Helper.version = ok and type(version) == "string" and version ~= "" and version or "2.3.0"
 end
 
 local POOR = Enum and Enum.ItemQuality and Enum.ItemQuality.Poor or 0
@@ -348,18 +348,19 @@ local function ReadPlayerRealmInfo()
   return realm, normRealm, regional
 end
 
--- Returns the player's full name ("First Last" on Forever realms with surnames, or "Name" otherwise).
-function Helper.PlayerFullName()
+-- Returns a unit's full display name ("First Last" on Forever realms with surnames, or "Name" otherwise).
+function Helper.UnitDisplayName(unit)
+  unit = unit or "player"
   local realm, normRealm, regional = ReadPlayerRealmInfo()
   local first, second
   if type(UnitFullName) == "function" then
-    local ok, a, b = pcall(UnitFullName, "player")
+    local ok, a, b = pcall(UnitFullName, unit)
     if ok and ReadableText(a) then
       first, second = a, b
     end
   end
   if type(UnitName) == "function" and (not ReadableText(first) or not ReadableText(second)) then
-    local ok, a, b = pcall(UnitName, "player")
+    local ok, a, b = pcall(UnitName, unit)
     if ok then
       if not ReadableText(first) and ReadableText(a) then first = a end
       if not ReadableText(second) and ReadableText(b) then second = b end
@@ -370,7 +371,7 @@ function Helper.PlayerFullName()
     return combined
   end
   if regional and type(GetUnitName) == "function" then
-    local ok, uName = pcall(GetUnitName, "player", true)
+    local ok, uName = pcall(GetUnitName, unit, true)
     if ok and ReadableText(uName) then
       local clean = uName:gsub("%s*%([^%)]+%)$", "")
       local head, tail = clean:match("^([^-]+)%-(.+)$")
@@ -383,6 +384,11 @@ function Helper.PlayerFullName()
     end
   end
   return combined or (ReadableText(first) and first) or nil
+end
+
+-- Returns the player's full name ("First Last" on Forever realms with surnames, or "Name" otherwise).
+function Helper.PlayerFullName()
+  return Helper.UnitDisplayName("player")
 end
 
 local function ResolveCharKey()
@@ -435,6 +441,40 @@ function Helper.BindCharacter(saved)
     end
   end
 
+  local function SeedPerCharFromLegacy(targetChar, key, spec, seedFromLegacy, migrateVendorStats)
+    targetChar[key] = {}
+    local legacy = seedFromLegacy and type(saved[key]) == "table" and saved[key] or nil
+    if legacy then
+      for _, field in ipairs(spec.prefs or {}) do
+        if legacy[field] ~= nil then
+          targetChar[key][field] = DeepCopy(legacy[field])
+        end
+      end
+      if key == "lootRoll" and type(legacy.history) == "table" then
+        targetChar[key].history = DeepCopy(legacy.history)
+      end
+      if key == "maxSpells" and type(legacy.seen) == "table" and type(legacy.seen[charKey]) == "table" then
+        targetChar[key].seen = { [charKey] = DeepCopy(legacy.seen[charKey]) }
+      end
+      if migrateVendorStats and key == "vendor" then
+        local hasStats = (tonumber(legacy.lifetime) or 0) > 0
+          or (tonumber(legacy.repairSpent) or 0) > 0
+          or (tonumber(legacy.repairGuildSpent) or 0) > 0
+          or (type(legacy.log) == "table" and #legacy.log > 0)
+        if hasStats then
+          targetChar[key].lifetime = legacy.lifetime or 0
+          targetChar[key].repairSpent = legacy.repairSpent or 0
+          targetChar[key].repairGuildSpent = legacy.repairGuildSpent or 0
+          if type(legacy.today) == "table" then targetChar[key].today = DeepCopy(legacy.today) end
+          if type(legacy.log) == "table" then targetChar[key].log = DeepCopy(legacy.log) end
+          legacy.lifetime, legacy.repairSpent, legacy.repairGuildSpent = 0, 0, 0
+          legacy.today, legacy.log = nil, {}
+        end
+      end
+    end
+    if spec.defaults then FillDefaults(targetChar[key], spec.defaults) end
+  end
+
   if type(char) ~= "table" then
     char = {}
     saved.chars[charKey] = char
@@ -445,42 +485,18 @@ function Helper.BindCharacter(saved)
     for _, key in ipairs(Helper.featureOrder) do
       local spec = Helper.features[key]
       if spec and spec.perChar then
-        char[key] = {}
-        local legacy = isExisting and type(saved[key]) == "table" and saved[key] or nil
-        if legacy then
-          for _, field in ipairs(spec.prefs or {}) do
-            if legacy[field] ~= nil then
-              char[key][field] = DeepCopy(legacy[field])
-            end
-          end
-          if key == "maxSpells" and type(legacy.seen) == "table" and type(legacy.seen[charKey]) == "table" then
-            char[key].seen = { [charKey] = DeepCopy(legacy.seen[charKey]) }
-          end
-          if key == "vendor" then
-            local hasStats = (tonumber(legacy.lifetime) or 0) > 0
-              or (tonumber(legacy.repairSpent) or 0) > 0
-              or (tonumber(legacy.repairGuildSpent) or 0) > 0
-              or (type(legacy.log) == "table" and #legacy.log > 0)
-            if hasStats then
-              char[key].lifetime = legacy.lifetime or 0
-              char[key].repairSpent = legacy.repairSpent or 0
-              char[key].repairGuildSpent = legacy.repairGuildSpent or 0
-              if type(legacy.today) == "table" then char[key].today = DeepCopy(legacy.today) end
-              if type(legacy.log) == "table" then char[key].log = DeepCopy(legacy.log) end
-              legacy.lifetime, legacy.repairSpent, legacy.repairGuildSpent = 0, 0, 0
-              legacy.today, legacy.log = nil, {}
-            end
-          end
-        end
-        if spec.defaults then FillDefaults(char[key], spec.defaults) end
+        SeedPerCharFromLegacy(char, key, spec, isExisting, true)
       end
     end
   else
     for _, key in ipairs(Helper.featureOrder) do
       local spec = Helper.features[key]
       if spec and spec.perChar then
-        if type(char[key]) ~= "table" then char[key] = {} end
-        if spec.defaults then FillDefaults(char[key], spec.defaults) end
+        if type(char[key]) ~= "table" then
+          SeedPerCharFromLegacy(char, key, spec, true, false)
+        elseif spec.defaults then
+          FillDefaults(char[key], spec.defaults)
+        end
       end
     end
   end

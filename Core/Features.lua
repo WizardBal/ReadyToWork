@@ -427,6 +427,146 @@ Declare{
   end,
 }
 
+local function LootRollStats(db)
+  local h = type(db and db.history) == "table" and db.history or {}
+  local runs = type(h.runs) == "table" and h.runs or {}
+  local total, won = 0, 0
+  if #runs > 0 then
+    for _, run in ipairs(runs) do
+      for _, item in ipairs(type(run) == "table" and type(run.items) == "table" and run.items or {}) do
+        total = total + 1
+        if type(item) == "table" and item.winnerIsMe then won = won + 1 end
+      end
+    end
+    local latest = (type(h.dungeon) == "string" and h.dungeon ~= "" and h.dungeon)
+      or (type(runs[1]) == "table" and runs[1].dungeon) or nil
+    return latest, #runs, total, won
+  end
+  local items = type(h.items) == "table" and h.items or {}
+  for _, item in ipairs(items) do
+    if type(item) == "table" and item.winnerIsMe then won = won + 1 end
+  end
+  return h.dungeon, #items > 0 and 1 or 0, #items, won
+end
+
+local function LootRollRuleCount(db)
+  return Count(type(db and db.autoRules) == "table" and db.autoRules or nil)
+end
+
+local function LootRollChips(db)
+  local dungeon, runCount, total, won = LootRollStats(db)
+  local ruleCount = LootRollRuleCount(db)
+  return {
+    { label = "Style", value = db.highContrast and "High contrast" or "Modern", tone = "accent" },
+    { label = "Auto rules", value = tostring(ruleCount), tone = ruleCount > 0 and "accent" or "dim" },
+    { label = "Latest run", value = dungeon or "None yet", tone = dungeon and "accent" or "dim" },
+    { label = "Runs", value = ("%d / 10"):format(runCount), tone = runCount > 0 and "accent" or "dim" },
+    { label = "Won / rolled", value = ("%d / %d"):format(won, total), tone = total > 0 and "accent" or "dim" },
+  }
+end
+
+local function LootRollStrip(db)
+  local n = LootRollRuleCount(db)
+  return {
+    chips = LootRollChips(db),
+    action = {
+      label = n > 0 and ("Manage auto-rules (%d)"):format(n) or "Manage auto-rules",
+      style = "primary",
+      tip = "Opens the searchable, paginated Auto-roll Rules Manager to add, search, filter, toggle, or clear per-character Auto-Greed and Auto-Pass rules.",
+      run = function()
+        if Helper.LootRoll and Helper.LootRoll.OpenRulesManager then Helper.LootRoll.OpenRulesManager() end
+      end,
+    },
+  }
+end
+
+Declare{
+  key = "lootRoll", title = "Loot rolls",
+  aliases = { "rolls", "roll", "lootroll", "lootrolls", "rules", "auto rules", "Loot roll", "Accessible loot rolls", "Dungeon loot rolls" },
+  command = "rolls",
+  icon = "INV_Misc_Dice_01", group = "Bags & Vendors", section = true, perChar = true, position = "lootRoll",
+  frames = { lootRoll = "Loot roll window" },
+  description = "Modern loot roll cards anywhere with BoP auto-confirm, Auto-Greed/Pass rules, High-Contrast mode, and 10-run history.",
+  rowTip = "Replaces Blizzard's group loot popups anywhere (dungeons, raids, open world) with clean, wide Need / Greed / Pass cards, automatic BoP roll confirmation, per-character Auto-Greed / Auto-Pass item rules, an in-window High-Contrast (Accessibility) toggle, and collapsible 10-run dungeon & raid roll history.",
+  defaults = { enabled = false, autoConfirm = true, reportChat = true, autoRules = {}, highContrast = false, clickGrace = true, buttonSize = 48, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
+  prefs = { "enabled", "autoConfirm", "reportChat", "autoRules", "highContrast", "clickGrace", "buttonSize", "maxVisible", "growDirection", "showTimerText", "keybinds" },
+  status = function(db)
+    local dungeon, runCount, total = LootRollStats(db)
+    local ruleCount = LootRollRuleCount(db)
+    local skin = db.highContrast and "High contrast" or "Modern"
+    return {
+      ("%s · %dpx · %d %s"):format(skin, db.buttonSize or 48, ruleCount, ruleCount == 1 and "auto rule" or "auto rules"),
+      runCount > 0 and ("%d %s · %d %s"):format(runCount, runCount == 1 and "run" or "runs", total, total == 1 and "roll" or "rolls")
+        or (dungeon and (dungeon .. ": 0 rolls") or "No dungeon or raid rolls yet"),
+    }
+  end,
+  statusChips = LootRollChips,
+  strip = LootRollStrip,
+  cardOrder = { "behaviour", "appearance", "lists" },
+  columns = { left = { "behaviour", "appearance" }, right = { "lists" }, split = 0.48 },
+  cardTitles = { appearance = "Style, layout & position", lists = "Dungeon & raid history" },
+  openCards = { appearance = true, lists = true },
+  cardSummary = {
+    appearance = function(db)
+      local skin = db.highContrast and "High contrast" or "Modern"
+      return ("%s · %dpx · %d visible · grow %s"):format(skin, db.buttonSize or 48, db.maxVisible or 3, db.growDirection or "up")
+    end,
+    lists = function(db)
+      local _, runCount, total = LootRollStats(db)
+      if runCount == 0 and total == 0 then return "No dungeon or raid rolls yet" end
+      return ("%d %s · %d %s"):format(runCount, runCount == 1 and "run" or "runs", total, total == 1 and "roll" or "rolls")
+    end,
+  },
+  options = {
+    { type = "toggle", key = "autoConfirm", label = "Auto-confirm Bind on Pickup rolls", cmd = "confirm",
+      tip = "Automatically accepts Blizzard's Bind on Pickup confirmation popup when you roll Need or Greed so rolls go straight through." },
+    { type = "toggle", key = "reportChat", label = "Report auto-rolls in chat", cmd = "chat",
+      requires = MUTE_REQ, enabled = NotMuted,
+      tip = "Prints one short chat line when an item on your Auto-roll rules list is automatically Greeded or Passed." },
+    { type = "note", text = "Shift-click Auto (Always Greed) or Alt-click Auto (Always Pass) on any roll card, right-click Roll history, or click Manage auto-rules above." },
+    { type = "slider", key = "maxVisible", label = "Visible roll cards", cmd = "max",
+      min = 1, max = 6, step = 1,
+      tip = "How many roll cards stack on screen at once. Extra simultaneous drops wait in a queue with a '+N more waiting' banner." },
+    { type = "toggle", key = "clickGrace", label = "Accidental-click guard (0.6s)", cmd = "grace",
+      tip = "Briefly locks roll buttons for 0.6 seconds when a new roll card appears so a sudden drop cannot be misclicked mid-combat." },
+    { type = "toggle", key = "showTimerText", label = "Countdown text", cmd = "timer",
+      tip = "Shows remaining seconds on each roll card alongside the countdown bar." },
+    { type = "toggle", key = "keybinds", label = "Enable keybinds", cmd = "keybinds",
+      tip = "Lets your Need, Greed and Pass keybinds roll on item #1 in the queue. Turn off to pause keybinds without clearing your keys." },
+    { type = "custom", render = "lootRollBinds", card = "behaviour", label = "Roll keybinds",
+      when = function(db) return db.keybinds ~= false end,
+      tip = "Click a slot and press a key (or modifier + key) to bind it for item #1 in the queue. Right-click to clear." },
+    { type = "toggle", key = "highContrast", label = "High-contrast mode (Accessibility)", cmd = "contrast", card = "appearance",
+      tip = "Switches roll cards from Modern Obsidian to oversized high-contrast accessibility styling with bold borders and 24-96px button scaling. You can also toggle this directly inside any loot roll card." },
+    { type = "slider", key = "buttonSize", label = "Roll button size (px)", cmd = "size", card = "appearance",
+      min = 24, max = 96, step = 4,
+      tip = "Controls card and button sizing (24-96px) in both Modern and High-Contrast styles. Use Preview rolls to tune live in town." },
+    { type = "choice", key = "growDirection", label = "Stack direction", cmd = "grow", card = "appearance", columns = 2,
+      choices = { { "up", "Upward" }, { "down", "Downward" } },
+      tip = "Which way additional simultaneous roll cards stack from the anchor." },
+    { type = "action", name = "Preview rolls", label = "Preview rolls", card = "appearance", header = true,
+      labelFn = function()
+        return Helper.LootRoll and Helper.LootRoll.IsPreviewing and Helper.LootRoll.IsPreviewing() and "Hide preview" or "Preview rolls"
+      end,
+      tip = "Hides Settings and opens live preview rolls with floating controls for High-Contrast mode, button size, visible cards, and stack direction. Click Done or press Escape to return to Settings.",
+      run = function(_, command)
+        if Helper.LootRoll and Helper.LootRoll.IsPreviewing and Helper.LootRoll.IsPreviewing() then
+          Helper.LootRoll.HidePreview()
+        elseif Helper.OpenLootRollPreview then
+          Helper.OpenLootRollPreview()
+        else
+          command("test")
+        end
+      end },
+    Word("Reset position", "reset", "Puts the loot roll window back where it started.", { name = "Reset loot roll position", card = "appearance" }),
+    { type = "custom", render = "lootRollHistory", card = "lists", label = "Roll history",
+      tip = "Rolls from your last 10 dungeons and raids, newest to oldest. Open-world rolls still use the roll window without cluttering history." },
+  },
+  apply = function(changed)
+    if Helper.LootRoll and Helper.LootRoll.Apply then Helper.LootRoll.Apply(changed) end
+  end,
+}
+
 Declare{
   key = "mailbox", title = "Mailbox", aliases = { "mail" }, command = "mail",
   icon = "INV_Letter_15", group = "Bags & Vendors", section = true,
@@ -971,7 +1111,7 @@ Declare{
   key = "gather", title = "Gather tooltips", oldTitle = "Gathering skill", command = "gather",
   icon = "Trade_Herbalism", group = "World", section = true,
   description = "Shows required gathering skill on herb, ore, chest, pool, and corpse tooltips.",
-  rowTip = "Hover a herb, ore vein, locked chest, fishing pool or skinnable corpse: by default its tooltip shows the skill needed in red only when your skill is too low. Turn on Show all skill levels to also see orange, yellow, green, and gray bands.",
+  rowTip = "Hover a herb, ore vein, locked chest, fishing pool or skinnable corpse: by default its tooltip shows red warnings when your skill is too low, plus the compact sure-catch target (e.g. \"Sure catch at 75 · you 1\") on fishable pools below sure-catch. Turn on Show all skill levels for full details across all bands.",
   defaults = { enabled = true, mode = "auto", showAll = false, herbs = true, ore = true, corpses = true, chests = true, fishing = true },
   prefs = { "enabled", "mode", "showAll", "herbs", "ore", "corpses", "chests", "fishing" },
   status = function()
@@ -998,7 +1138,7 @@ Declare{
         { "custom", "Custom selection" },
       } },
     { type = "toggle", key = "showAll", label = "Show all skill levels", cmd = "all",
-      tip = "By default, tooltips only appear in red when your skill is too low to gather something. Turn this on to also show orange, yellow, green, and gray skill-up bands." },
+      tip = "By default, tooltips show red lines when your skill is too low plus the compact sure-catch target on fishable pools below sure-catch. Turn this on for full details across red, orange, yellow, green, and gray bands everywhere." },
     { type = "toggle", key = "herbs", label = "Herbs", cmd = "herbs",
       requires = "Custom selection",
       when = function(db) return db.mode == "custom" end,
@@ -1023,8 +1163,8 @@ Declare{
       requires = "Custom selection",
       when = function(db) return db.mode == "custom" end,
       enabled = function(db) return db.mode == "custom" end,
-      tip = "Fishing pools show the Fishing this zone needs (below it nothing bites) and the skill at which every catch is sure." },
-    { type = "note", text = "Default shows red lines only when your skill is too low. With Show all skill levels on, colors work like recipes: red, you can't yet; orange, a skill-up every time; yellow and green, less often; gray, no more skill-ups. For fishing: red, nothing is caught; yellow, some get away; green, every catch is sure." },
+      tip = "Fishing pools show red warnings when your skill is too low, or a compact sure-catch target (\"Sure catch at 75 · you 1\") when fishable but below sure-catch." },
+    { type = "note", text = "Default shows red lines when your skill is too low, plus the sure-catch target on fishable pools below sure-catch (hidden once at sure-catch). With Show all skill levels on, full details show across every band: red, you can't yet; orange, a skill-up every time; yellow and green, less often; gray, no more skill-ups. For fishing: red, nothing is caught; yellow, some get away; green, every catch is sure." },
   },
 }
 
@@ -1136,114 +1276,6 @@ Declare{
   },
   apply = function(changed)
     if Helper.RefreshFan then Helper.RefreshFan(changed.angle) end
-  end,
-}
-
-local function LootRollStats(db)
-  local h = type(db and db.history) == "table" and db.history or {}
-  local runs = type(h.runs) == "table" and h.runs or {}
-  local total, won = 0, 0
-  if #runs > 0 then
-    for _, run in ipairs(runs) do
-      for _, item in ipairs(type(run) == "table" and type(run.items) == "table" and run.items or {}) do
-        total = total + 1
-        if type(item) == "table" and item.winnerIsMe then won = won + 1 end
-      end
-    end
-    local latest = (type(h.dungeon) == "string" and h.dungeon ~= "" and h.dungeon)
-      or (type(runs[1]) == "table" and runs[1].dungeon) or nil
-    return latest, #runs, total, won
-  end
-  local items = type(h.items) == "table" and h.items or {}
-  for _, item in ipairs(items) do
-    if type(item) == "table" and item.winnerIsMe then won = won + 1 end
-  end
-  return h.dungeon, #items > 0 and 1 or 0, #items, won
-end
-
-local function LootRollChips(db)
-  local dungeon, runCount, total, won = LootRollStats(db)
-  return {
-    { label = "Latest dungeon", value = dungeon or "None yet", tone = dungeon and "accent" or "dim" },
-    { label = "Dungeons", value = ("%d / 10"):format(runCount), tone = runCount > 0 and "accent" or "dim" },
-    { label = "Items rolled", value = tostring(total), tone = total > 0 and "accent" or "dim" },
-    { label = "Won", value = tostring(won), tone = won > 0 and "accent" or "dim" },
-  }
-end
-
--- Accessibility -------------------------------------------------------------------------------------------
-
-Declare{
-  key = "lootRoll", title = "Loot rolls",
-  aliases = { "rolls", "roll", "lootroll", "lootrolls", "Loot roll", "Accessible loot rolls", "Dungeon loot rolls" },
-  command = "rolls",
-  icon = "INV_Misc_Dice_01", group = "Accessibility", section = true, position = "lootRoll",
-  frames = { lootRoll = "Loot roll window" },
-  description = "High-visibility dungeon loot roll cards with Need, Greed and Pass buttons, plus collapsible 10-dungeon roll history.",
-  rowTip = "Replaces Blizzard's dungeon loot roll popups with clean Need, Greed and Pass buttons and keeps collapsible roll history for your last 10 dungeons.",
-  defaults = { enabled = false, buttonSize = 48, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
-  prefs = { "enabled", "buttonSize", "maxVisible", "growDirection", "showTimerText", "keybinds" },
-  status = function(db)
-    local dungeon, runCount, total = LootRollStats(db)
-    return {
-      ("%dpx buttons · up to %d shown"):format(db.buttonSize or 48, db.maxVisible or 3),
-      runCount > 0 and ("%d %s · %d %s"):format(runCount, runCount == 1 and "dungeon" or "dungeons", total, total == 1 and "roll" or "rolls")
-        or (dungeon and (dungeon .. ": 0 rolls") or "No dungeon rolls yet"),
-    }
-  end,
-  statusChips = LootRollChips,
-  strip = LootRollChips,
-  cardOrder = { "behaviour", "appearance", "lists" },
-  columns = { left = { "behaviour", "appearance" }, right = { "lists" }, split = 0.48 },
-  cardTitles = { appearance = "Layout & position", lists = "Roll history" },
-  openCards = { appearance = true, lists = true },
-  cardSummary = {
-    appearance = function(db)
-      return ("%dpx buttons · %d visible · grow %s"):format(db.buttonSize or 48, db.maxVisible or 3, db.growDirection or "up")
-    end,
-    lists = function(db)
-      local _, runCount, total = LootRollStats(db)
-      if runCount == 0 and total == 0 then return "No dungeon rolls yet" end
-      return ("%d %s · %d %s"):format(runCount, runCount == 1 and "dungeon" or "dungeons", total, total == 1 and "roll" or "rolls")
-    end,
-  },
-  options = {
-    { type = "slider", key = "maxVisible", label = "Visible roll cards", cmd = "max",
-      min = 1, max = 6, step = 1,
-      tip = "How many roll cards stack on screen at once. Extra simultaneous drops wait in a queue with a '+N more waiting' banner." },
-    { type = "toggle", key = "showTimerText", label = "Large countdown text", cmd = "timer",
-      tip = "Shows remaining seconds next to each card's countdown bar." },
-    { type = "toggle", key = "keybinds", label = "Enable keybinds", cmd = "keybinds",
-      tip = "Lets your Need, Greed and Pass keybinds roll on item #1 in the queue. Turn off to pause keybinds without clearing your keys." },
-    { type = "custom", render = "lootRollBinds", card = "behaviour", label = "Roll keybinds",
-      when = function(db) return db.keybinds ~= false end,
-      tip = "Click a slot and press a key (or modifier + key) to bind it for item #1 in the queue. Right-click to clear." },
-    { type = "slider", key = "buttonSize", label = "Roll button size (px)", cmd = "size", card = "appearance",
-      min = 24, max = 96, step = 4,
-      tip = "Icon and button size for Need, Greed and Pass (24-96px). Use Preview rolls to check readability in town." },
-    { type = "choice", key = "growDirection", label = "Stack direction", cmd = "grow", card = "appearance", columns = 2,
-      choices = { { "up", "Upward" }, { "down", "Downward" } },
-      tip = "Which way additional simultaneous roll cards stack from the anchor." },
-    { type = "action", name = "Preview rolls", label = "Preview rolls", card = "appearance", header = true,
-      labelFn = function()
-        return Helper.LootRoll and Helper.LootRoll.IsPreviewing and Helper.LootRoll.IsPreviewing() and "Hide preview" or "Preview rolls"
-      end,
-      tip = "Hides Settings and opens live preview rolls with floating sliders for button size, visible cards, and stack direction. Click Done or press Escape to return to Settings.",
-      run = function(_, command)
-        if Helper.LootRoll and Helper.LootRoll.IsPreviewing and Helper.LootRoll.IsPreviewing() then
-          Helper.LootRoll.HidePreview()
-        elseif Helper.OpenLootRollPreview then
-          Helper.OpenLootRollPreview()
-        else
-          command("test")
-        end
-      end },
-    Word("Reset position", "reset", "Puts the loot roll window back where it started.", { name = "Reset loot roll position", card = "appearance" }),
-    { type = "custom", render = "lootRollHistory", card = "lists", label = "Roll history",
-      tip = "Rolls from your last 10 5-man dungeons, newest to oldest. Click any dungeon to expand or collapse it." },
-  },
-  apply = function(changed)
-    if Helper.LootRoll and Helper.LootRoll.Apply then Helper.LootRoll.Apply(changed) end
   end,
 }
 

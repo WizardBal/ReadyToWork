@@ -543,7 +543,9 @@ local function BuildDisplay()
     end
     GameTooltip:Show()
   end)
-  display:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  display:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
   Helper.MakeMovable(display, "flight", false, "TOP", "TOP", 0, -150)
 end
 

@@ -14,6 +14,17 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.3.0",
+    newModule = false,
+    notes = {
+      "Loot rolls overhaul: moved to Bags & Vendors (per-character, off by default), now works anywhere (dungeons, raids, open world) with a modern Obsidian skin, centered Need | Greed | Pass buttons with clear dividers, 0.6s accidental-click guard, live in-card High-Contrast (Accessibility) toggle, and 10-run dungeon & raid history.",
+      "BoP auto-confirm & Auto-Greed/Pass rules: automatically accepts Blizzard's Bind on Pickup roll confirmation popups, plus per-character Auto-Greed/Pass item rules via Shift/Alt-click on a card's Auto pill, right-clicking Roll history, or the new searchable, paginated Manage auto-rules window in the top stats strip (with + From bags / + From history pickers and Undo).",
+      "Fast loot & Auto-open: shared LootWindow coordinator stops Forever's fade-out animation from closing the loot window when your bags are full, adds pre-loot bag-capacity planning and Master Looter stand-down, and fixes Auto-open window visibility and error handling.",
+      "Gather tooltips: shows a compact sure-catch target (e.g. 'Sure catch at 75 · you 1') on fishable pools below sure-catch in default mode, plus secret-safe AllTypes hooking, live skill/temp-bonus fallback, and Forever zones (Riverglades, Fresh Wreckage, Mount Hyjal).",
+      "Stability & UI hardening: fixed pop-out dialog z-order above Settings (Manage auto-rules, Bar profile box, Quest marker preview), mid-drag OnHide/combat guards, idle Settings OnUpdate detachment, GameTooltip ownership guards, Forever two-word character names in Bar profiles/Talk, and Bar profiles travel refresh.",
+    },
+  },
+  {
     version = "2.2.0",
     newModule = false,
     notes = {
@@ -467,10 +478,19 @@ local function Build()
   frame.Close:SetSize(92, 28); frame.Close:SetPoint("BOTTOMRIGHT", -18, 14)
   frame.Close:SetScript("OnClick", function() frame:Hide() end)
 
-  frame:SetScript("OnHide", function()
+  local onHide = function(self)
+    if self.moving then
+      self.moving = nil
+      pcall(self.StopMovingOrSizing, self)
+    end
     if Helper.Unlock and Helper.Unlock.Preview then Helper.Unlock.Preview(false) end
     MarkSeen()
-  end)
+  end
+  if frame.HookScript then
+    frame:HookScript("OnHide", onHide)
+  else
+    frame:SetScript("OnHide", onHide)
+  end
   frame:Hide()
   if type(UISpecialFrames) == "table" then
     table.insert(UISpecialFrames, "ReadyToWorkIntro")   -- Escape closes it

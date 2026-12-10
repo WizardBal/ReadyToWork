@@ -394,7 +394,9 @@ local function EnsureUI()
       end
       _G.GameTooltip:Show()
     end)
-    trainerBar.btn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
+    trainerBar.btn:SetScript("OnLeave", function(self)
+      if _G.GameTooltip and _G.GameTooltip.IsOwned and _G.GameTooltip:IsOwned(self) then _G.GameTooltip:Hide() end
+    end)
 
     if not hookedTrainer and type(host.HookScript) == "function" then
       hookedTrainer = true

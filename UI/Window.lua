@@ -19,7 +19,7 @@ local tabs, pools, used, cardExpanded, lootRunExpanded = {}, {}, {}, {}, {}
 local WIDTH, GAP, RAIL = 760, 10, 214
 local colX, colW = 0, 760
 local y, X, CW = 0, 0, 760          -- the layout cursor, and the current card's inner left edge and width
-local drag, draw, open
+local drag, draw, open, syncWindowUpdate
 local undoButton, revertButton, editStatus, resize, sliderEdit
 local inWindowEdit, bagDrawPending, pageDimmed = false, false, false
 local bindState = {}
@@ -557,9 +557,9 @@ local function range(title, low, high, initial, change, owner, tip, isEnabled)
     local fill = s:CreateTexture(nil, "ARTWORK")
     W.Slice(fill, "pill_fill.png", 12, 6, 12, 6)
     W.SetColor(fill, .16, .76, .52, 1)
-    fill:SetPoint("TOPLEFT", rail, "TOPLEFT")
-    fill:SetPoint("BOTTOMLEFT", rail, "BOTTOMLEFT")
+    fill:SetPoint("LEFT", rail, "LEFT")
     fill:SetPoint("RIGHT", thumb, "CENTER")
+    fill:SetHeight(6)
     s.fill = fill
 
     s.label = W.Font(s, "body")
@@ -707,6 +707,7 @@ local function stopDrag()
   if drag and drag.target then drag.target.dropBorder:Hide() end
   drag = nil
   if ghost then ghost:Hide() end
+  if syncWindowUpdate then syncWindowUpdate() end
 end
 
 local function dragTarget()
@@ -748,6 +749,7 @@ local function orderIcon(canvas)
     drag = { key = self.entry.key, source = self }
     Helper.FanArt.Draw(ghost.icon, self.entry.art, self.entry.icon, self.entry.label)
     ghost.label:SetText(self.entry.label); ghost:Show()
+    if syncWindowUpdate then syncWindowUpdate() end
   end)
   b:SetScript("OnDragStop", function()
     if not drag then return end
@@ -1553,12 +1555,12 @@ editors.lootRollHistory = function(_, option, _, card)
   end, X, y, CW, 28)
   if #runs > 0 then
     header.title:SetText(("%d of 10 %s  ·  %d %s"):format(
-      #runs, #runs == 1 and "dungeon" or "dungeons",
+      #runs, #runs == 1 and "run" or "runs",
       totalItems, totalItems == 1 and "roll" or "rolls"))
   elseif dungeon then
     header.title:SetText(("%s  ·  0 items rolled"):format(dungeon))
   else
-    header.title:SetText("No dungeon rolls recorded yet")
+    header.title:SetText("No dungeon or raid rolls recorded yet")
   end
   local canClear = #runs > 0 or dungeon ~= nil
   header.clear:SetEnabled(canClear)
@@ -1575,7 +1577,7 @@ editors.lootRollHistory = function(_, option, _, card)
   y = y + 34
 
   if #runs == 0 then
-    note("Rolls from your last 10 5-man dungeons appear here, newest to oldest. Click any dungeon to expand or collapse it.")
+    note("Rolls from your last 10 dungeons and raids appear here, newest to oldest. Open-world rolls still use the window without cluttering history.")
     return
   end
 
@@ -1619,6 +1621,8 @@ editors.lootRollHistory = function(_, option, _, card)
       or ("%d %s"):format(#runItems, #runItems == 1 and "roll" or "rolls")
     runHdr.badge:SetText(badgeStr)
     local badgeW = math.max(54, math.ceil((runHdr.badge.GetStringWidth and runHdr.badge:GetStringWidth() or (#badgeStr * 6)) + 16))
+    runHdr.name:ClearAllPoints()
+    runHdr.name:SetPoint("LEFT", 26, 0)
     runHdr.name:SetPoint("RIGHT", -(badgeW + 8), 0)
     runHdr:SetScript("OnClick", function()
       lootRunExpanded[runKey] = not expanded
@@ -1633,6 +1637,7 @@ editors.lootRollHistory = function(_, option, _, card)
         local rowH = summary ~= "" and 54 or 40
         local row = widget("lootRollHistoryRow", function()
           local part = CreateFrame("Button", nil, content)
+          if part.RegisterForClicks then part:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
           local c = W.colors.divider
           local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
           line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
@@ -1671,14 +1676,35 @@ editors.lootRollHistory = function(_, option, _, card)
                 end
               end
             end
+            if rec.itemID and Helper.LootRoll and Helper.LootRoll.GetAutoRule then
+              local curRule = Helper.LootRoll.GetAutoRule(rec.itemID)
+              GameTooltip:AddLine(" ")
+              if curRule == "greed" then
+                GameTooltip:AddLine("Auto-roll rule: Always Greed", 1.0, 0.84, 0.28)
+              elseif curRule == "pass" then
+                GameTooltip:AddLine("Auto-roll rule: Always Pass", 0.96, 0.42, 0.44)
+              end
+              GameTooltip:AddLine("Right-click: cycle Auto-Greed / Auto-Pass rule", 0.66, 0.72, 0.80)
+            end
             GameTooltip:Show()
           end)
           part:SetScript("OnLeave", function(self)
             if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
           end)
-          part:SetScript("OnClick", function(self)
+          part:SetScript("OnClick", function(self, mouse)
             local rec = self.record
-            if rec and type(rec.link) == "string" and type(HandleModifiedItemClick) == "function" then
+            if not rec then return end
+            if mouse == "RightButton" and rec.itemID and Helper.LootRoll and Helper.LootRoll.SetAutoRule then
+              local curRule = Helper.LootRoll.GetAutoRule and Helper.LootRoll.GetAutoRule(rec.itemID) or nil
+              local nextRule = (curRule == nil and "greed") or (curRule == "greed" and "pass") or nil
+              edit("Cycle auto-roll rule", function()
+                Helper.LootRoll.SetAutoRule(rec.itemID, nextRule, rec.link or rec.name)
+              end, "lootRoll")
+              if Helper.LootRoll.RefreshRulesManager then Helper.LootRoll.RefreshRulesManager() end
+              draw()
+              return
+            end
+            if type(rec.link) == "string" and type(HandleModifiedItemClick) == "function" then
               pcall(HandleModifiedItemClick, rec.link)
             end
           end)
@@ -1698,8 +1724,8 @@ editors.lootRollHistory = function(_, option, _, card)
         row.outcome:ClearAllPoints()
         row.rolls:ClearAllPoints()
         if summary ~= "" then
-          row.name:SetPoint("TOPLEFT", 38, -7); row.name:SetPoint("RIGHT", -155, 0)
-          row.rolls:SetPoint("BOTTOMLEFT", 38, 7); row.rolls:SetPoint("RIGHT", -155, 0)
+          row.name:SetPoint("TOPLEFT", 38, -7); row.name:SetPoint("TOPRIGHT", -155, -7)
+          row.rolls:SetPoint("BOTTOMLEFT", 38, 7); row.rolls:SetPoint("BOTTOMRIGHT", -155, 7)
           row.rolls:SetText(summary); row.rolls:Show()
         else
           row.name:SetPoint("LEFT", 38, 0); row.name:SetPoint("RIGHT", -155, 0)
@@ -1711,6 +1737,11 @@ editors.lootRollHistory = function(_, option, _, card)
         local ci = item.myChoice and CHOICE_LABELS[item.myChoice]
         if ci then
           local label = ci[1]
+          if item.autoRolled == "greed" and item.myChoice == "greed" then
+            label = "AUTO-GREED"
+          elseif item.autoRolled == "pass" and item.myChoice == "pass" then
+            label = "AUTO-PASS"
+          end
           if type(item.myRoll) == "number" and item.myRoll > 0 then
             label = ("%s (%d)"):format(label, item.myRoll)
           end
@@ -1875,10 +1906,15 @@ local function statChips(spec, db, ctx, raw)
   if type(raw) ~= "table" then return end
   local chips = raw.chips or raw
   local noteText = raw.note
+  local action = type(raw.action) == "table" and raw.action or nil
+  local chipX, rowY = 0, y
+  local hasStripRow = false
   if #chips > 0 then
+    hasStripRow = true
     local pills = {}
     local gap = 8
-    local equalW = #chips <= 4 and math.floor((CW - (#chips - 1) * gap) / #chips) or nil
+    local minChipW = action and 92 or 112
+    local equalW = (not action and #chips <= 4) and math.floor((CW - (#chips - 1) * gap) / #chips) or nil
     local equalFits = equalW ~= nil
     for i, entry in ipairs(chips) do
       local pill = widget("statChip", function()
@@ -1887,12 +1923,12 @@ local function statChips(spec, db, ctx, raw)
         frame.bg, frame.border = W.Surface(frame, "md", { .064, .070, .084, 1 }, W.colors.border)
         frame.k = W.Font(frame, "micro")
         frame.k:SetPoint("TOPLEFT", 12, -7)
-        frame.k:SetPoint("RIGHT", -10, 0)
+        frame.k:SetPoint("TOPRIGHT", -10, -7)
         if frame.k.SetWordWrap then frame.k:SetWordWrap(false) end
         frame.k:SetTextColor(unpack(W.colors.dim))
         frame.v = W.Font(frame, "body")
         frame.v:SetPoint("TOPLEFT", 12, -21)
-        frame.v:SetPoint("RIGHT", -10, 0)
+        frame.v:SetPoint("TOPRIGHT", -10, -21)
         if frame.v.SetWordWrap then frame.v:SetWordWrap(false) end
         return frame
       end, X, y, 120, 44)
@@ -1903,7 +1939,7 @@ local function statChips(spec, db, ctx, raw)
       pill.v:SetTextColor(unpack(CHIP_TONES[entry.tone] or W.colors.text))
       local kW = pill.k.GetStringWidth and pill.k:GetStringWidth() or (#kText * 6)
       local vW = pill.v.GetStringWidth and pill.v:GetStringWidth() or (#vText * 7)
-      local need = math.max(112, math.ceil(math.max(kW or 0, vW or 0)) + 26)
+      local need = math.max(minChipW, math.ceil(math.max(kW or 0, vW or 0)) + 26)
       if equalW and need > equalW then equalFits = false end
       pills[i] = { frame = pill, width = math.min(CW, need) }
     end
@@ -1913,9 +1949,11 @@ local function statChips(spec, db, ctx, raw)
         item.frame:SetPoint("TOPLEFT", content, "TOPLEFT", X + (i - 1) * (equalW + gap), -y)
         item.frame:SetSize(equalW, 44)
       end
+      chipX = #pills * (equalW + gap)
+      rowY = y
       y = y + 50
     else
-      local chipX, rowY = 0, y
+      chipX, rowY = 0, y
       for _, item in ipairs(pills) do
         local w = item.width
         if chipX > 0 and chipX + w > CW then
@@ -1929,6 +1967,46 @@ local function statChips(spec, db, ctx, raw)
       end
       y = rowY + 50
     end
+  end
+  if action then
+    local btn = widget("statAction", function()
+      local b = W.Button(content, "", "primary")
+      b:SetScript("OnClick", function(self) if self.run then self.run() end end)
+      b:SetScript("OnEnter", function(self)
+        if not self.tip then return end
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:SetText(self.text, 1, 1, 1)
+        GameTooltip:AddLine(self.tip, nil, nil, nil, true)
+        GameTooltip:Show()
+      end)
+      b:SetScript("OnLeave", function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
+      return b
+    end, X, rowY, 160, 44)
+    btn.text = tostring(action.label or "")
+    btn.tip = action.tip
+    btn.run = action.run
+    btn.label:SetText(btn.text)
+    W.Style(btn, action.style or "primary")
+    btn:SetFrameLevel(content:GetFrameLevel() + 2)
+    btn:SetEnabled(action.enabled ~= false)
+    btn:SetAlpha(action.enabled == false and .42 or 1)
+    local labelW = (btn.label.GetStringWidth and btn.label:GetStringWidth()) or (#btn.text * 7)
+    local minActW = math.max(148, math.ceil(labelW) + 28)
+    local actY = rowY
+    local actX, actW
+    if hasStripRow and chipX > 0 and chipX + minActW <= CW then
+      local avail = CW - chipX
+      actW = math.min(avail, math.max(minActW, math.min(230, avail)))
+      actX = X + CW - actW
+    else
+      if hasStripRow and chipX > 0 then actY = rowY + 50 end
+      actW = math.min(CW, math.max(minActW, 180))
+      actX = X
+    end
+    btn:ClearAllPoints()
+    btn:SetPoint("TOPLEFT", content, "TOPLEFT", actX, -actY)
+    btn:SetSize(actW, 44)
+    y = actY + 50
   end
   if type(noteText) == "string" and noteText ~= "" then
     note(noteText)
@@ -2009,7 +2087,7 @@ local function setHeader(iconName, title, description, scope)
   placeHeaderButtons()
   subheading:ClearAllPoints()
   subheading:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -8)
-  subheading:SetPoint("RIGHT", window, "RIGHT", -18, 0)
+  subheading:SetWidth(math.max(120, WIDTH - 26))
   subheading:SetText(description or "")
 end
 
@@ -2072,7 +2150,7 @@ local function drawFeature(spec)
   end
   if spec.strip then
     local ok, raw = pcall(spec.strip, db, ctx)
-    if ok and type(raw) == "table" and #(raw.chips or raw) > 0 then
+    if ok and type(raw) == "table" and (#(raw.chips or raw) > 0 or type(raw.action) == "table") then
       statChips(spec, db, ctx, raw)
       y = y + 4
     end
@@ -2219,7 +2297,8 @@ local function drawHome()
         b.lines = {}
         for n = 1, 2 do
           local line = W.Font(b, n == 1 and "small" or "dim")
-          line:SetPoint("TOPLEFT", 12, -54 - (n - 1) * 18); line:SetPoint("RIGHT", -12, 0)
+          local ly = -54 - (n - 1) * 18
+          line:SetPoint("TOPLEFT", 12, ly); line:SetPoint("TOPRIGHT", -12, ly)
           if line.SetWordWrap then line:SetWordWrap(false) end
           b.lines[n] = line
         end
@@ -2359,6 +2438,7 @@ draw = function()
     for i = (used[kind] or 0) + 1, #pool do pool[i]:Hide() end
   end
   content:SetHeight(math.max(1, y))
+  if syncWindowUpdate then syncWindowUpdate() end
 end
 
 -- Window --------------------------------------------------------------------------------------------------
@@ -2405,6 +2485,7 @@ local function finishResize()
   updateResize()
   local r = resize
   resize = nil
+  if syncWindowUpdate then syncWindowUpdate() end
   if not r.moved then return end
   if window:GetWidth() == r.width and window:GetHeight() == r.height then
     window:ClearAllPoints(); window:SetPoint(unpack(r.point))
@@ -2454,6 +2535,35 @@ local function railEntry(key, title, iconName, navY, hasDot, height)
   return tab
 end
 
+local fanTimer, artTimer = 0, 0
+local function onWindowUpdate(_, elapsed)
+  if resize then
+    if IsMouseButtonDown and not IsMouseButtonDown("LeftButton") then finishResize() else updateResize() end
+    return
+  end
+  if drag then updateDrag(elapsed); return end
+  if orderCanvas then
+    fanTimer, artTimer = fanTimer + elapsed, artTimer + elapsed
+    if fanTimer >= .12 then
+      fanTimer = 0
+      local view, page, revision = Helper.FanView()
+      if view ~= drawnView or page ~= drawnPage or revision ~= drawnRevision then draw(); artTimer = 0
+      elseif artTimer >= 2 then artTimer = 0; refreshFaces() end
+    end
+    return
+  end
+  syncWindowUpdate()
+end
+
+syncWindowUpdate = function()
+  if not window then return end
+  if window:IsShown() and (resize ~= nil or drag ~= nil or orderCanvas ~= nil) then
+    window:SetScript("OnUpdate", onWindowUpdate)
+  else
+    window:SetScript("OnUpdate", nil)
+  end
+end
+
 local function build()
   window = CreateFrame("Frame", "ReadyToWorkSettingsWindow", UIParent)
   window:SetPoint("CENTER"); window:SetFrameStrata("DIALOG")
@@ -2462,9 +2572,12 @@ local function build()
   window:SetResizable(true)
   window:SetScript("OnDragStart", function(self)
     if resize then return end
+    self.moving = true
     self:StartMoving()
   end)
   window:SetScript("OnDragStop", function(self)
+    if not self.moving then return end
+    self.moving = nil
     self:StopMovingOrSizing()
     local point, _, relative, x, yy = self:GetPoint()
     if point then Helper.db.settingsWindow.position = { point, relative, x, yy } end
@@ -2492,6 +2605,7 @@ local function build()
     resize = { x = x, y = rawY, scale = scale, width = window:GetWidth(), height = window:GetHeight(),
       left = left - (UIParent:GetLeft() or 0) * parentScale / scale, top = top - bottom, point = { window:GetPoint() },
       minW = minW, minH = minH, maxW = math.max(minW, math.min(maxW, right - left)), maxH = math.max(minH, math.min(maxH, top - bottom)) }
+    if syncWindowUpdate then syncWindowUpdate() end
   end)
   grip:SetScript("OnMouseUp", function(_, key) if key == "LeftButton" then finishResize() end end)
   table.insert(UISpecialFrames, window:GetName())
@@ -2607,7 +2721,7 @@ local function build()
   scopeBadge:Hide()
   subheading = W.Font(window, "dim")
   subheading:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -8)
-  subheading:SetPoint("RIGHT", window, "RIGHT", -18, 0)
+  subheading:SetWidth(math.max(120, WIDTH - 26))
   if subheading.SetWordWrap then subheading:SetWordWrap(false) end
   headerLine = W.Solid(window, "BORDER", cDiv[1], cDiv[2], cDiv[3], cDiv[4] or .065)
   headerLine:SetHeight(1)
@@ -2785,7 +2899,11 @@ local function build()
   ghost.icon = CreateFrame("Frame", nil, ghost); ghost.icon:SetSize(24, 24); ghost.icon:SetPoint("LEFT", 6, 0)
   ghost.label = W.Font(ghost, "body"); ghost.label:SetPoint("LEFT", ghost.icon, "RIGHT", 8, 0); ghost.label:SetPoint("RIGHT", -6, 0); ghost:Hide()
 
-  window:SetScript("OnHide", function()
+  window:SetScript("OnHide", function(self)
+    if self.moving then
+      self.moving = nil
+      self:StopMovingOrSizing()
+    end
     bindState.stop()
     if Helper.Unlock and Helper.Unlock.Preview then Helper.Unlock.Preview(false) end
     if Helper.Flight and Helper.Flight.HidePreview then Helper.Flight.HidePreview() end
@@ -2798,23 +2916,7 @@ local function build()
     if sliderEdit then Store.Finish(sliderEdit); sliderEdit = nil end
     orderCanvas, refreshFaces = nil, nil
     confirmBar:Hide()
-  end)
-  local fanTimer, artTimer = 0, 0
-  window:SetScript("OnUpdate", function(_, elapsed)
-    if resize then
-      if IsMouseButtonDown and not IsMouseButtonDown("LeftButton") then finishResize() else updateResize() end
-      return
-    end
-    if drag then updateDrag(elapsed); return end
-    if orderCanvas then
-      fanTimer, artTimer = fanTimer + elapsed, artTimer + elapsed
-      if fanTimer >= .12 then
-        fanTimer = 0
-        local view, page, revision = Helper.FanView()
-        if view ~= drawnView or page ~= drawnPage or revision ~= drawnRevision then draw(); artTimer = 0
-        elseif artTimer >= 2 then artTimer = 0; refreshFaces() end
-      end
-    end
+    syncWindowUpdate()
   end)
   for _, event in ipairs({ "PLAYER_REGEN_ENABLED", "PLAYER_REGEN_DISABLED", "UPDATE_BINDINGS", "ACTIVE_TALENT_GROUP_CHANGED", "BAG_UPDATE_DELAYED", "MERCHANT_SHOW",
       "MERCHANT_CLOSED", "MAIL_SHOW", "MAIL_CLOSED", "MAIL_INBOX_UPDATE", "TRAINER_SHOW", "TRAINER_UPDATE",
@@ -2869,6 +2971,7 @@ local function layout()
   headerLine:ClearAllPoints(); headerLine:SetPoint("TOPLEFT", left, -68); headerLine:SetPoint("TOPRIGHT", window, "TOPRIGHT", -18, -68)
   confirmBar:ClearAllPoints(); confirmBar:SetPoint("TOPLEFT", left, -72); confirmBar:SetPoint("TOPRIGHT", window, "TOPRIGHT", -18, -72)
   scroll:ClearAllPoints(); scroll:SetPoint("TOPLEFT", left, -78); scroll:SetPoint("BOTTOMRIGHT", -38, 48)
+  if subheading then subheading:SetWidth(math.max(120, WIDTH - 26)) end
   placeHeaderButtons()
 end
 

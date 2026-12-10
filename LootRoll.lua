@@ -1,10 +1,10 @@
--- High-visibility dungeon loot roll cards for low-vision accessibility, plus current-dungeon roll history.
+-- Modern Obsidian loot roll cards (with an optional High-Contrast Accessibility skin toggle),
+-- accidental-click guard, queued keybinds, BoP auto-confirm, Auto-Greed/Pass rules, and 10-run dungeon & raid roll history.
 --
--- Active only in 5-man dungeons (IsInInstance() == true, instanceType == "party") and off by default.
--- Replaces Blizzard's GroupLootFrame popups with oversized Need / Greed / Pass buttons (Pass separated from
--- Need/Greed to avoid misclicks), leaves Blizzard's default BoP StaticPopup confirmation intact, stacks up
--- to maxVisible cards with a "+N more waiting" banner, and logs rolls for the current dungeon until you
--- enter a new dungeon or reset the instance.
+-- Off by default. When enabled, replaces Blizzard's GroupLootFrame popups everywhere (dungeons,
+-- raids, open-world groups, battlegrounds) while keeping the 10-run roll history scoped strictly
+-- to dungeons and raids. Leaves Blizzard's BoP StaticPopup confirmation intact and cleans up popups
+-- and GroupLootContainer state safely across combat lockdown.
 
 local _, Helper = ...
 
@@ -13,10 +13,11 @@ Helper.LootRoll = LootRoll
 
 local MIN_BTN_SIZE, MAX_BTN_SIZE = 24, 96
 local MIN_VISIBLE, MAX_VISIBLE = 1, 6
+local CLICK_GRACE_SEC = 0.6
 local OUTSIDE_GRACE = 15 * 60
-local MAX_HISTORY_DUNGEONS = 10
+local MAX_HISTORY_RUNS = 10
 local MAX_HISTORY_ITEMS = 200
-local CARD_GAP = 8
+local CARD_GAP = 10
 local runSeq = 0
 
 local ICON_NEED = "Interface\\Buttons\\UI-GroupLoot-Dice-Up"
@@ -35,27 +36,47 @@ local QUALITY_COLORS = {
 
 local BUTTON_STYLES = {
   need = {
-    label = "NEED",
+    label = "Need",
+    hcLabel = "NEED",
+    atlas = "lootroll-toast-icon-need-up",
     icon = ICON_NEED,
     rollType = 1,
+    -- Modern Obsidian palette
+    modBg = { 0.08, 0.24, 0.17, 0.92 },
+    modBgHover = { 0.12, 0.34, 0.24, 1.0 },
+    modBorder = { 0.20, 0.82, 0.56, 0.62 },
+    modText = { 0.88, 0.98, 0.93, 1.0 },
+    -- High-Contrast Accessibility palette
     bg = { 0.06, 0.25, 0.13, 0.96 },
     bgHover = { 0.10, 0.36, 0.19, 1.0 },
     border = { 0.22, 0.92, 0.48, 1.0 },
     text = { 0.86, 1.00, 0.90, 1.0 },
   },
   greed = {
-    label = "GREED",
+    label = "Greed",
+    hcLabel = "GREED",
+    atlas = "lootroll-toast-icon-greed-up",
     icon = ICON_GREED,
     rollType = 2,
+    modBg = { 0.22, 0.17, 0.07, 0.92 },
+    modBgHover = { 0.32, 0.25, 0.10, 1.0 },
+    modBorder = { 0.95, 0.76, 0.26, 0.55 },
+    modText = { 0.99, 0.94, 0.78, 1.0 },
     bg = { 0.27, 0.20, 0.05, 0.96 },
     bgHover = { 0.38, 0.29, 0.08, 1.0 },
     border = { 1.00, 0.82, 0.22, 1.0 },
     text = { 1.00, 0.95, 0.78, 1.0 },
   },
   pass = {
-    label = "PASS",
+    label = "Pass",
+    hcLabel = "PASS",
+    atlas = "lootroll-toast-icon-pass-up",
     icon = ICON_PASS,
     rollType = 0,
+    modBg = { 0.16, 0.09, 0.11, 0.90 },
+    modBgHover = { 0.28, 0.12, 0.14, 1.0 },
+    modBorder = { 0.90, 0.38, 0.42, 0.45 },
+    modText = { 0.94, 0.80, 0.82, 1.0 },
     bg = { 0.28, 0.07, 0.08, 0.96 },
     bgHover = { 0.40, 0.11, 0.12, 1.0 },
     border = { 0.98, 0.34, 0.36, 1.0 },
@@ -63,12 +84,13 @@ local BUTTON_STYLES = {
   },
 }
 
-local DISABLED_BG = { 0.10, 0.11, 0.13, 0.75 }
-local DISABLED_BORDER = { 0.32, 0.34, 0.38, 0.65 }
+local DISABLED_BG = { 0.10, 0.11, 0.13, 0.72 }
+local DISABLED_BORDER = { 0.30, 0.32, 0.36, 0.55 }
 local DISABLED_TEXT = { 0.48, 0.50, 0.54, 0.85 }
 
 local CHILD_BUTTON_KEYS = {
-  "NeedButton", "GreedButton", "PassButton", "DisenchantButton", "TransmogButton", "IconFrame",
+  "NeedButton", "GreedButton", "PassButton", "DisenchantButton", "TransmogButton",
+  "IconFrame", "LootButtonContainer",
 }
 
 local BINDING_CMDS = {
@@ -83,12 +105,20 @@ local BINDING_TITLES = {
   pass = "Pass",
 }
 
+local ROLL_TYPE_TO_CHOICE = {
+  [0] = "pass",
+  [1] = "need",
+  [2] = "greed",
+  [3] = "disenchant",
+}
+
 local settings
 local anchor, overflowBanner
 local cardPool = {}
 local activeRolls = {}     -- ordered list of live roll records
 local activeByID = {}      -- [rollID] = record
 local hijacked = {}        -- [rollID] = true for live rolls owned by RTW
+local autoRolledIDs = {}   -- [rollID] = true for rolls auto-submitted on START_LOOT_ROLL
 local previewRolls = {}    -- ordered list of preview roll records
 local previewActive = false
 local previewBar
@@ -99,9 +129,12 @@ local hooksInstalled = false
 local hookedBlizzFrames = {}
 local hookedContainer = false
 local containerSuppressed = false
+local containerMouseDeferred = false
 local suppressedFallback = {}
 local refreshPending = false
 local patterns
+local frameLeftMs = {}
+local expiredIDs = {}
 
 -- Secret-safe helpers -------------------------------------------------------------------------------------
 
@@ -126,11 +159,17 @@ local function Clock()
 end
 
 local function PlayerName()
+  if Helper.PlayerFullName then
+    local full = Plain(Helper.PlayerFullName())
+    if type(full) == "string" and full ~= "" then return full end
+  end
   local name = Read(UnitName, "player")
   if type(name) == "string" and name ~= "" then return name end
   return type(_G.YOU) == "string" and _G.YOU or "You"
 end
 
+-- Exact name, "You", or cross-realm "Name-Realm" match; never matches space-separated surnames
+-- like "Bal" against "Bal Beback".
 local function IsMe(name)
   name = Plain(name)
   if type(name) ~= "string" or name == "" then return false end
@@ -138,7 +177,7 @@ local function IsMe(name)
   local lower = name:lower()
   local you = (type(_G.YOU) == "string" and _G.YOU or "You"):lower()
   if lower == me or lower == you then return true end
-  return lower:sub(1, #me + 1) == me .. "-" or lower:sub(1, #me + 1) == me .. " "
+  return lower:sub(1, #me + 1) == me .. "-"
 end
 
 local function ItemIDOf(link)
@@ -163,6 +202,12 @@ end
 
 local function DisabledReasonText(reason)
   local r = tonumber(Plain(reason))
+  if r and r > 0 and _G then
+    local native = Plain(_G["LOOT_ROLL_INELIGIBLE_REASON" .. tostring(r)])
+    if type(native) == "string" and native ~= "" then
+      return native
+    end
+  end
   local E = Enum and Enum.LootRollDisabledReason
   if r == (E and E.NotAllowed or 1) then
     return "Your class or spec cannot roll Need on this item."
@@ -190,12 +235,12 @@ local function FormatCountdown(sec)
   return ("%ds"):format(sec)
 end
 
-local function InPartyDungeon()
+local function InTrackedInstance()
   if type(IsInInstance) ~= "function" then return false end
   local ok, inInst, kind = pcall(IsInInstance)
   if not ok then return false end
   inInst, kind = Plain(inInst), Plain(kind)
-  if inInst ~= true or kind ~= "party" then return false end
+  if inInst ~= true or (kind ~= "party" and kind ~= "raid") then return false end
   local name, mapID
   if type(GetInstanceInfo) == "function" then
     local okI, n, _, _, _, _, _, _, m = pcall(GetInstanceInfo)
@@ -204,7 +249,8 @@ local function InPartyDungeon()
       mapID = tonumber(Plain(m))
     end
   end
-  return true, (type(name) == "string" and name ~= "") and name or "Dungeon", mapID or 0
+  local fallback = kind == "raid" and "Raid" or "Dungeon"
+  return true, (type(name) == "string" and name ~= "") and name or fallback, mapID or 0, kind
 end
 
 local function ReadRollItemInfo(rollID)
@@ -293,33 +339,38 @@ end
 local function SetChildrenMouse(frame, enabled, savedMap)
   if not frame then return end
   local seen = {}
-  local function handle(child)
-    if not child or seen[child] or type(child) ~= "table" then return end
-    seen[child] = true
-    if child.IsForbidden and child:IsForbidden() then return end
-    if IsProtectedInCombat(child) then return end
-    if not child.EnableMouse then return end
-    if not enabled then
-      if savedMap and savedMap[child] == nil then
-        local was = child.IsMouseEnabled and Read(child.IsMouseEnabled, child)
-        savedMap[child] = (was ~= false)
-      end
-      pcall(child.EnableMouse, child, false)
-    elseif not savedMap or savedMap[child] ~= false then
-      pcall(child.EnableMouse, child, true)
-    end
-  end
-  for _, key in ipairs(CHILD_BUTTON_KEYS) do
-    handle(frame[key])
-  end
-  if type(frame.GetChildren) == "function" then
-    local children = { pcall(frame.GetChildren, frame) }
-    if children[1] then
-      for i = 2, #children do
-        handle(children[i])
+  local function walk(node, depth)
+    if not node or seen[node] or depth > 4 then return end
+    if type(node) ~= "table" and type(node) ~= "userdata" then return end
+    seen[node] = true
+    if node ~= frame then
+      if node.IsForbidden and node:IsForbidden() then return end
+      if not IsProtectedInCombat(node) and node.EnableMouse then
+        if not enabled then
+          if savedMap and savedMap[node] == nil then
+            local was = node.IsMouseEnabled and Read(node.IsMouseEnabled, node)
+            savedMap[node] = (was ~= false)
+          end
+          pcall(node.EnableMouse, node, false)
+        elseif not savedMap or savedMap[node] ~= false then
+          pcall(node.EnableMouse, node, true)
+        end
       end
     end
+    for _, key in ipairs(CHILD_BUTTON_KEYS) do
+      local child = type(node) == "table" and node[key] or nil
+      if child then walk(child, depth + 1) end
+    end
+    if type(node.GetChildren) == "function" then
+      local children = { pcall(node.GetChildren, node) }
+      if children[1] then
+        for i = 2, #children do
+          walk(children[i], depth + 1)
+        end
+      end
+    end
   end
+  walk(frame, 0)
 end
 
 local function HasVisibleNonHijackedBlizzRoll()
@@ -336,23 +387,38 @@ local function HasVisibleNonHijackedBlizzRoll()
   return false
 end
 
+local function RestoreContainerMouse()
+  if not GroupLootContainer then
+    containerMouseDeferred = false
+    return
+  end
+  if GroupLootContainer.IsForbidden and GroupLootContainer:IsForbidden() then return end
+  if IsProtectedInCombat(GroupLootContainer) then
+    containerMouseDeferred = true
+    return
+  end
+  containerMouseDeferred = false
+  if GroupLootContainer.EnableMouse then
+    pcall(GroupLootContainer.EnableMouse, GroupLootContainer, true)
+  end
+end
+
 local function SyncBlizzardContainer()
   if not GroupLootContainer then return end
   if IsEditMode(GroupLootContainer) then return end
   if GroupLootContainer.IsForbidden and GroupLootContainer:IsForbidden() then return end
-  if HasVisibleNonHijackedBlizzRoll() then
-    if containerSuppressed then
+  if HasVisibleNonHijackedBlizzRoll() or (not next(hijacked) and (not settings or settings.enabled ~= true)) then
+    if containerSuppressed or containerMouseDeferred then
       containerSuppressed = false
-      if GroupLootContainer.EnableMouse and not IsProtectedInCombat(GroupLootContainer) then
-        pcall(GroupLootContainer.EnableMouse, GroupLootContainer, true)
-      end
+      RestoreContainerMouse()
     end
     return
   end
   local shown = GroupLootContainer.IsShown and Read(GroupLootContainer.IsShown, GroupLootContainer) == true
   if next(hijacked) or containerSuppressed or (shown and settings and settings.enabled) then
     containerSuppressed = true
-    if GroupLootContainer.EnableMouse then
+    containerMouseDeferred = false
+    if GroupLootContainer.EnableMouse and not IsProtectedInCombat(GroupLootContainer) then
       pcall(GroupLootContainer.EnableMouse, GroupLootContainer, false)
     end
     if not IsProtectedInCombat(GroupLootContainer) and GroupLootContainer.Hide then
@@ -457,8 +523,15 @@ local function EnsureBlizzardHooks()
   if hooksInstalled then return end
   hooksInstalled = true
   if type(hooksecurefunc) == "function" then
-    if type(GroupLootFrame_OpenNewFrame) == "function" then
-      hooksecurefunc("GroupLootFrame_OpenNewFrame", function(rollID)
+    if type(GroupLootContainer_AddRoll) == "function" then
+      hooksecurefunc("GroupLootContainer_AddRoll", function(rollID)
+        if hijacked[rollID] then
+          SuppressBlizzardFrames()
+        end
+      end)
+    end
+    if type(GroupLootContainer_OpenNewFrame) == "function" then
+      hooksecurefunc("GroupLootContainer_OpenNewFrame", function(rollID)
         if hijacked[rollID] then
           SuppressBlizzardFrames()
         end
@@ -481,11 +554,11 @@ local function EnsureBlizzardHooks()
   end
 end
 
--- History management --------------------------------------------------------------------------------------
+-- History management (scoped strictly to dungeons & raids) ------------------------------------------------
 
 local function CoalesceSettingsRefresh()
   if refreshPending then return end
-  if not (Helper.RefreshSettings) then return end
+  if not Helper.RefreshSettings then return end
   refreshPending = true
   local function flush()
     refreshPending = false
@@ -537,17 +610,17 @@ local function EnsureActiveRunArchived(h)
     startedAt = started,
     items = h.items,
   })
-  while #h.runs > MAX_HISTORY_DUNGEONS do
+  while #h.runs > MAX_HISTORY_RUNS do
     table.remove(h.runs)
   end
 end
 
-local function ResetHistoryForDungeon(dungeonName, mapID)
+local function ResetHistoryForInstance(instanceName, mapID)
   if not settings then return nil end
   local prev = EnsureHistoryTable()
   local runs = prev and type(prev.runs) == "table" and prev.runs or {}
   settings.history = {
-    dungeon = dungeonName,
+    dungeon = instanceName,
     mapID = mapID or 0,
     startedAt = Now(),
     items = {},
@@ -557,18 +630,18 @@ local function ResetHistoryForDungeon(dungeonName, mapID)
   return settings.history
 end
 
-local function EnsureDungeonHistory(dungeonName, mapID)
+local function EnsureInstanceHistory(instanceName, mapID)
   local h = EnsureHistoryTable()
   if not h then return nil end
   local now = Now()
   local different = (h.dungeon == nil)
     or ((mapID or 0) > 0 and (h.mapID or 0) > 0 and h.mapID ~= mapID)
-    or (((mapID or 0) == 0 or (h.mapID or 0) == 0) and h.dungeon ~= dungeonName)
+    or (((mapID or 0) == 0 or (h.mapID or 0) == 0) and h.dungeon ~= instanceName)
   local timedOut = h.outsideAt ~= nil and (now - h.outsideAt) > OUTSIDE_GRACE
   if different or h.resetPending == true or timedOut then
-    return ResetHistoryForDungeon(dungeonName, mapID)
+    return ResetHistoryForInstance(instanceName, mapID)
   end
-  h.dungeon = dungeonName or h.dungeon
+  h.dungeon = instanceName or h.dungeon
   if (mapID or 0) > 0 then h.mapID = mapID end
   h.outsideAt = nil
   h.resetPending = nil
@@ -576,9 +649,9 @@ local function EnsureDungeonHistory(dungeonName, mapID)
 end
 
 local function RecordHistoryStart(roll)
-  local inDungeon, dungeonName, mapID = InPartyDungeon()
-  if not inDungeon then return nil end
-  local h = EnsureDungeonHistory(dungeonName, mapID)
+  local inTracked, instanceName, mapID = InTrackedInstance()
+  if not inTracked then return nil end
+  local h = EnsureInstanceHistory(instanceName, mapID)
   if not h then return nil end
   for i = #h.items, 1, -1 do
     local existing = h.items[i]
@@ -634,13 +707,11 @@ local function FindHistoryForChat(link, preferUnresolved)
     return id ~= nil and entry.itemID == id
   end
   if preferUnresolved ~= false then
-    -- FIFO: match oldest unresolved entry first so duplicate drops resolve in order.
     for i = 1, #h.items do
       local entry = h.items[i]
       if not entry.resolved and matches(entry) then return entry end
     end
   end
-  -- Fallback: newest matching entry within 120s (for late roll numbers arriving after win line).
   local now = Now()
   for i = #h.items, 1, -1 do
     local entry = h.items[i]
@@ -678,7 +749,7 @@ local function UpsertPartyRoll(entry, name, choice, rollNum, isSelf)
   CoalesceSettingsRefresh()
 end
 
--- Localized chat pattern parser (handles |HlootHistory:...|h prefixes in Forever 1.60.1) -----------------
+-- Localized chat pattern parser ---------------------------------------------------------------------------
 
 local function LootFormat(fmt)
   if type(fmt) ~= "string" then return nil end
@@ -1004,7 +1075,222 @@ local function MergeLootHistoryDrop(info)
   CoalesceSettingsRefresh()
 end
 
--- Accessible UI -------------------------------------------------------------------------------------------
+-- Dual-skin UI (Modern Obsidian default + High-Contrast Accessibility) ------------------------------------
+
+local LayoutCards, StopUpdates, SyncPreviewBar, FinishRoll, SetPref
+
+local function IsHighContrast()
+  return settings ~= nil and settings.highContrast == true
+end
+
+local function AutoConfirmOn()
+  return not settings or settings.autoConfirm ~= false
+end
+
+local function ShouldReportChat()
+  if settings and settings.reportChat == false then return false end
+  if Helper.ChatMuted and Helper.ChatMuted() then return false end
+  return true
+end
+
+local function HideConfirmPopups(rollID)
+  if type(StaticPopup_Hide) ~= "function" then return end
+  pcall(StaticPopup_Hide, "CONFIRM_LOOT_ROLL", rollID)
+  pcall(StaticPopup_Hide, "CONFIRM_DISENCHANT_ROLL", rollID)
+end
+
+local function EnsureAutoRules()
+  if not settings then return nil end
+  if type(settings.autoRules) ~= "table" then settings.autoRules = {} end
+  return settings.autoRules
+end
+
+local function NormalizeRuleAction(action)
+  if action == "greed" or action == "pass" then return action end
+  return nil
+end
+
+local function PlainItemName(nameOrLink, itemID)
+  local s = Plain(nameOrLink)
+  if type(s) == "string" and s ~= "" then
+    local bracketed = s:match("|h%[(.-)%]|h")
+    if bracketed and bracketed ~= "" then return bracketed end
+    return s
+  end
+  if itemID then
+    local getInfo = (C_Item and type(C_Item.GetItemInfo) == "function" and C_Item.GetItemInfo)
+      or (type(GetItemInfo) == "function" and GetItemInfo)
+    if getInfo then
+      local ok, name = pcall(getInfo, itemID)
+      name = ok and Plain(name) or nil
+      if type(name) == "string" and name ~= "" then return name end
+    end
+  end
+  return itemID and ("Item #" .. tostring(itemID)) or "Item"
+end
+
+function LootRoll.GetAutoRule(itemIDOrLink)
+  local rules = EnsureAutoRules()
+  if not rules then return nil, nil end
+  local id = type(itemIDOrLink) == "number" and itemIDOrLink or ItemIDOf(itemIDOrLink) or tonumber(itemIDOrLink)
+  if not id then return nil, nil end
+  local entry = rules[id]
+  if type(entry) == "string" then
+    return NormalizeRuleAction(entry), nil
+  end
+  if type(entry) == "table" then
+    local action = NormalizeRuleAction(entry.action)
+    if action then return action, entry.name end
+  end
+  return nil, nil
+end
+
+function LootRoll.SetAutoRule(itemID, action, nameOrLink)
+  local rules = EnsureAutoRules()
+  if not rules then return false end
+  local id = type(itemID) == "number" and itemID or ItemIDOf(itemID) or tonumber(itemID)
+  if not id or id <= 0 then return false end
+  if action == nil then
+    rules[id] = nil
+    LayoutCards()
+    CoalesceSettingsRefresh()
+    if LootRoll.RefreshRulesManager then LootRoll.RefreshRulesManager() end
+    return true
+  end
+  local normalized = NormalizeRuleAction(action)
+  if not normalized then return false end
+  local prev = rules[id]
+  local prevName = type(prev) == "table" and prev.name or nil
+  local name = PlainItemName(nameOrLink or prevName, id)
+  rules[id] = { action = normalized, name = name }
+  LayoutCards()
+  CoalesceSettingsRefresh()
+  if LootRoll.RefreshRulesManager then LootRoll.RefreshRulesManager() end
+  return true
+end
+
+function LootRoll.RuleLabel(itemID)
+  local id = tonumber(itemID)
+  if not id then return "Item" end
+  local getInfo = (C_Item and type(C_Item.GetItemInfo) == "function" and C_Item.GetItemInfo)
+    or (type(GetItemInfo) == "function" and GetItemInfo)
+  if getInfo then
+    local ok, _, link = pcall(getInfo, id)
+    link = ok and Plain(link) or nil
+    if type(link) == "string" and link ~= "" then return link end
+  end
+  local _, savedName = LootRoll.GetAutoRule(id)
+  if type(savedName) == "string" and savedName ~= "" then return savedName end
+  return "Item #" .. tostring(id)
+end
+
+function LootRoll.AutoRules()
+  local rules = EnsureAutoRules()
+  local list = {}
+  if not rules then return list end
+  for id, entry in pairs(rules) do
+    local numID = tonumber(id)
+    local action = type(entry) == "table" and NormalizeRuleAction(entry.action) or NormalizeRuleAction(entry)
+    if numID and action then
+      local label = LootRoll.RuleLabel(numID)
+      local sortName = (label:match("|h%[(.-)%]|h") or label):lower()
+      local icon = (C_Item and type(C_Item.GetItemIconByID) == "function" and Read(C_Item.GetItemIconByID, numID))
+        or FALLBACK_ICON
+      list[#list + 1] = {
+        itemID = numID,
+        action = action,
+        name = (type(entry) == "table" and entry.name) or label,
+        label = label,
+        sort = sortName,
+        icon = icon,
+      }
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.sort ~= b.sort then return a.sort < b.sort end
+    return a.itemID < b.itemID
+  end)
+  return list
+end
+
+function LootRoll.DropBagItem(defaultAction)
+  if not (Helper.CursorBagItem and settings) then return false end
+  local id, link = Helper.CursorBagItem()
+  if not id then return false end
+  local action = NormalizeRuleAction(defaultAction) or "greed"
+  if not (InCombatLockdown and InCombatLockdown()) and type(ClearCursor) == "function" then
+    pcall(ClearCursor)
+  end
+  local label = link or LootRoll.RuleLabel(id)
+  local apply = function() LootRoll.SetAutoRule(id, action, label) end
+  if Helper.Store and type(Helper.Store.Edit) == "function" then
+    Helper.Store.Edit("lootRoll", "Add auto-roll rule", apply)
+  else
+    apply()
+  end
+  Helper.Print(("Loot rolls: Always %s saved for %s."):format(action == "pass" and "Pass" or "Greed", label))
+  return true
+end
+
+function LootRoll.BagItems()
+  local found = {}
+  if not (C_Container and type(C_Container.GetContainerNumSlots) == "function"
+      and type(C_Container.GetContainerItemInfo) == "function") then
+    return found
+  end
+  local bags = Helper.Bags and Helper.Bags() or { 0, 1, 2, 3, 4 }
+  for _, bag in ipairs(bags) do
+    local slots = tonumber(Read(C_Container.GetContainerNumSlots, bag)) or 0
+    for slot = 1, slots do
+      local info = Read(C_Container.GetContainerItemInfo, bag, slot)
+      if type(info) == "table" then
+        local id = tonumber(Plain(info.itemID))
+        local link = Plain(info.hyperlink)
+        if id and link and not LootRoll.GetAutoRule(id) then
+          found[id] = link
+        end
+      end
+    end
+  end
+  return found
+end
+
+function LootRoll.HistoryItems()
+  local seen, out = {}, {}
+  local runs = LootRoll.Runs()
+  for _, run in ipairs(runs) do
+    for _, item in ipairs(type(run) == "table" and type(run.items) == "table" and run.items or {}) do
+      if type(item) == "table" then
+        local id = tonumber(item.itemID) or ItemIDOf(item.link)
+        if id and not seen[id] and not LootRoll.GetAutoRule(id) then
+          seen[id] = true
+          out[#out + 1] = {
+            itemID = id,
+            link = item.link or item.name or ("Item #" .. tostring(id)),
+            name = item.name or ("Item #" .. tostring(id)),
+            icon = item.icon or FALLBACK_ICON,
+          }
+        end
+      end
+    end
+  end
+  table.sort(out, function(a, b)
+    local al = (a.link:match("|h%[(.-)%]|h") or a.name):lower()
+    local bl = (b.link:match("|h%[(.-)%]|h") or b.name):lower()
+    if al ~= bl then return al < bl end
+    return a.itemID < b.itemID
+  end)
+  return out
+end
+
+local function ClickGraceOn()
+  return not settings or settings.clickGrace ~= false
+end
+
+local function IsInClickGrace(roll)
+  if not ClickGraceOn() or not roll or roll.preview then return false end
+  return type(roll.spawnClock) == "number" and (Clock() - roll.spawnClock) < CLICK_GRACE_SEC
+end
 
 local function ButtonSize()
   local s = settings and tonumber(settings.buttonSize) or 48
@@ -1020,46 +1306,147 @@ local function GrowDirection()
   return (settings and settings.growDirection == "down") and "down" or "up"
 end
 
+local function MaxBoundKeyWidth(keyFont)
+  if settings and settings.keybinds == false then return 0 end
+  if not LootRoll.GetBind then return 0 end
+  local best = 0
+  for _, kind in ipairs({ "need", "greed", "pass" }) do
+    local _, pretty = LootRoll.GetBind(kind)
+    if type(pretty) == "string" and pretty ~= "" then
+      local est = math.min(56, math.max(22, math.ceil(#pretty * (keyFont * 0.60)) + 10))
+      if est > best then best = est end
+    end
+  end
+  return best
+end
+
 local function CardMetrics()
   local s = ButtonSize()
-  local pad = math.max(5, math.floor(2 + s * 0.13))
-  local ngGap = math.max(4, math.floor(2 + s * 0.09))
-  local passGap = math.max(10, math.floor(4 + s * 0.24))
-  local btnW = math.floor(28 + s * 0.85)
-  local btnIcon = math.max(14, math.floor(s * 0.65))
-  local btnH = btnIcon + math.max(14, math.floor(10 + s * 0.18))
-  local iconSize = math.max(22, math.floor(s * 0.72))
-  local queueH = math.max(14, math.floor(10 + s * 0.17))
-  local headerH = math.max(26, math.floor(12 + s * 0.56))
-  local barH = math.max(5, math.floor(3 + s * 0.09))
-  local cardW = pad * 2 + btnW * 3 + ngGap + passGap
-  local cardH = pad + queueH + 3 + headerH + 4 + barH + 5 + btnH + pad
+  local hc = IsHighContrast()
+  local leftCount = 2
+
+  if not hc then
+    local t = (s - MIN_BTN_SIZE) / (MAX_BTN_SIZE - MIN_BTN_SIZE)
+    local pad = math.floor(11 + t * 4 + 0.5)
+    local queueH = math.floor(24 + t * 6 + 0.5)
+    local iconSize = math.floor(38 + t * 18 + 0.5)
+    local nameFont = math.floor(12 + t * 4 + 0.5)
+    local subFont = math.floor(10 + t * 3 + 0.5)
+    local timerFont = math.floor(12 + t * 4 + 0.5)
+    local queueFont = math.floor(10 + t * 2 + 0.5)
+    local btnFont = math.floor(11 + t * 3 + 0.5)
+    local keyFont = math.floor(9 + t * 2 + 0.5)
+    local keyH = math.max(14, keyFont + 5)
+    local nameMaxLines = 2
+    local nameH = nameFont * nameMaxLines + 4
+    local subH = subFont + 4
+    local headerH = math.max(iconSize + 2, math.max(nameH, timerFont + 6) + subH + 4)
+    local barH = math.floor(6 + t * 3 + 0.5)
+    local btnH = math.floor(30 + t * 22 + 0.5)
+    local btnIcon = math.min(btnH - 10, math.floor(16 + t * 12 + 0.5))
+    local minLabelW = math.max(36, math.ceil(btnFont * 3.1))
+    local keyReserve = MaxBoundKeyWidth(keyFont)
+    local keyMinBtnW = keyReserve > 0 and (8 + btnIcon + 5 + minLabelW + 5 + keyReserve + 5) or 0
+    local btnW = math.max(math.floor(94 + t * 30 + 0.5), keyMinBtnW)
+    local passW = math.max(math.floor(86 + t * 24 + 0.5), keyMinBtnW)
+    local btnGap = math.floor(24 + t * 12 + 0.5)
+    local ngGap = btnGap
+    local passGap = btnGap
+    local rowW = leftCount * btnW + leftCount * btnGap + passW
+    local minCardW = math.floor(372 + t * 72 + 0.5)
+    local cardW = math.max(minCardW, pad * 2 + rowW)
+    local cardH = pad + queueH + 8 + headerH + 8 + barH + 10 + btnH + pad
+    local contrastW = math.floor(78 + t * 14 + 0.5)
+    local contrastH = math.max(18, queueH - 6)
+    local autoW = math.floor(54 + t * 12 + 0.5)
+    return {
+      hc = false, s = s, pad = pad, ngGap = ngGap, passGap = passGap,
+      btnW = btnW, passW = passW, btnH = btnH, btnIcon = btnIcon, iconSize = iconSize,
+      minLabelW = minLabelW,
+      queueH = queueH, headerH = headerH, barH = barH,
+      nameH = nameH, subH = subH, nameMaxLines = nameMaxLines,
+      cardW = cardW, cardH = cardH,
+      contrastW = contrastW, contrastH = contrastH,
+      autoW = autoW, autoH = contrastH,
+      queueFont = queueFont, nameFont = nameFont, subFont = subFont,
+      timerFont = timerFont, btnFont = btnFont, keyFont = keyFont, keyH = keyH,
+    }
+  end
+
+  -- High-Contrast Accessibility layout: full 24-96px scaling, bold vertical buttons, zero overlap.
+  local pad = math.max(6, math.floor(4 + s * 0.12))
+  local btnGap = math.max(18, math.floor(10 + s * 0.24))
+  local ngGap = btnGap
+  local passGap = btnGap
+  local btnW = math.floor(48 + s * 0.84)
+  local passW = btnW
+  local btnIcon = math.max(14, math.floor(s * 0.58))
+  local btnFont = math.max(10, math.floor(7 + s * 0.11))
+  local keyFont = math.max(9, math.floor(6 + s * 0.09))
+  local keyH = math.max(14, keyFont + 4)
+  local labelH = btnFont + 4
+  local btnH = math.max(44, 5 + keyH + btnIcon + 4 + labelH + 4)
+  local iconSize = math.max(24, math.floor(s * 0.72))
+  local queueH = math.max(24, math.floor(16 + s * 0.16))
+  local nameFont = math.max(11, math.floor(8 + s * 0.13))
+  local subFont = math.max(9, math.floor(7 + s * 0.10))
+  local timerFont = math.max(12, math.floor(8 + s * 0.15))
+  local queueFont = math.max(10, math.floor(8 + s * 0.08))
+  local nameMaxLines = s <= 32 and 1 or 2
+  local nameH = nameFont * nameMaxLines + 4
+  local subH = subFont + 4
+  local headerH = math.max(iconSize, math.max(nameH, timerFont + 6) + subH + 4)
+  local barH = math.max(6, math.floor(4 + s * 0.09))
+  local rowW = leftCount * btnW + leftCount * btnGap + passW
+  local minCardW = 344
+  local cardW = math.max(minCardW, pad * 2 + rowW)
+  local cardH = pad + queueH + 6 + headerH + 6 + barH + 8 + btnH + pad
+  local contrastW = math.max(68, math.floor(62 + s * 0.22))
+  local contrastH = math.max(18, queueH - 6)
+  local autoW = math.max(50, math.floor(46 + s * 0.16))
   return {
-    s = s, pad = pad, ngGap = ngGap, passGap = passGap,
-    btnW = btnW, btnH = btnH, btnIcon = btnIcon, iconSize = iconSize,
+    hc = true, s = s, pad = pad, ngGap = ngGap, passGap = passGap,
+    btnW = btnW, passW = passW, btnH = btnH, btnIcon = btnIcon, iconSize = iconSize,
+    minLabelW = 32,
     queueH = queueH, headerH = headerH, barH = barH,
+    nameH = nameH, subH = subH, nameMaxLines = nameMaxLines,
     cardW = cardW, cardH = cardH,
-    queueFont = math.max(9, math.floor(7 + s * 0.09)),
-    nameFont = math.max(10, math.floor(7 + s * 0.13)),
-    subFont = math.max(9, math.floor(6 + s * 0.10)),
-    timerFont = math.max(11, math.floor(7 + s * 0.15)),
-    btnFont = math.max(9, math.floor(6 + s * 0.11)),
-    keyFont = math.max(9, math.floor(6 + s * 0.09)),
+    contrastW = contrastW, contrastH = contrastH,
+    autoW = autoW, autoH = contrastH,
+    queueFont = queueFont, nameFont = nameFont, subFont = subFont,
+    timerFont = timerFont, btnFont = btnFont, keyFont = keyFont, keyH = keyH,
   }
 end
 
-local function ApplyFont(fs, size)
+local function ApplyFont(fs, size, outline)
   if not fs or not fs.SetFont then return end
   local font = (type(STANDARD_TEXT_FONT) == "string" and STANDARD_TEXT_FONT) or "Fonts\\FRIZQT__.TTF"
-  pcall(fs.SetFont, fs, font, size, "OUTLINE")
+  pcall(fs.SetFont, fs, font, size, outline and "OUTLINE" or "")
 end
 
 local function SetSolid(tex, r, g, b, a)
+  if not tex then return end
   if tex.SetColorTexture then
     tex:SetColorTexture(r, g, b, a or 1)
   elseif tex.SetVertexColor then
     tex:SetVertexColor(r, g, b, a or 1)
   end
+end
+
+local function ApplyActionIcon(tex, style)
+  if not (tex and style) then return end
+  if style.atlas and type(tex.SetAtlas) == "function" then
+    local ok = pcall(tex.SetAtlas, tex, style.atlas, false)
+    if ok then
+      if tex.GetAtlas then
+        local got = Read(tex.GetAtlas, tex)
+        if got ~= nil and got ~= "" then return end
+      else
+        return
+      end
+    end
+  end
+  tex:SetTexture(style.icon)
 end
 
 local function MakeBorder(frame, thickness)
@@ -1073,17 +1460,19 @@ local function MakeBorder(frame, thickness)
   edges.bottom:SetPoint("BOTTOMLEFT", 0, 0); edges.bottom:SetPoint("BOTTOMRIGHT", 0, 0); edges.bottom:SetHeight(thickness)
   edges.left:SetPoint("TOPLEFT", 0, 0); edges.left:SetPoint("BOTTOMLEFT", 0, 0); edges.left:SetWidth(thickness)
   edges.right:SetPoint("TOPRIGHT", 0, 0); edges.right:SetPoint("BOTTOMRIGHT", 0, 0); edges.right:SetWidth(thickness)
-  return function(r, g, b, a)
+  local function setColor(r, g, b, a)
     for _, t in pairs(edges) do SetSolid(t, r, g, b, a or 1) end
   end
+  local function setShown(shown)
+    for _, t in pairs(edges) do t:SetShown(shown) end
+  end
+  return setColor, setShown
 end
 
 local function CurrentQueue()
   if #previewRolls > 0 then return previewRolls, true end
   return activeRolls, false
 end
-
-local LayoutCards, StopUpdates, SyncPreviewBar
 
 local function FormatKey(key)
   key = Plain(key)
@@ -1218,19 +1607,70 @@ local function ShowCardTooltip(owner, roll)
   GameTooltip:Show()
 end
 
+local function PaintActionButton(btn, hovered)
+  local style = btn.style
+  local hc = IsHighContrast()
+  local W = Helper.Widgets
+  local bgColor, borderColor, textColor
+  if btn.disabled then
+    bgColor, borderColor, textColor = DISABLED_BG, DISABLED_BORDER, DISABLED_TEXT
+  elseif hc then
+    bgColor = hovered and style.bgHover or style.bg
+    borderColor = style.border
+    textColor = style.text
+  else
+    bgColor = hovered and style.modBgHover or style.modBg
+    borderColor = style.modBorder
+    textColor = style.modText
+  end
+  if not hc and btn.modBg and W and W.SetColor then
+    btn.modBg:Show()
+    btn.modBorder:Show()
+    btn.bg:Hide()
+    btn.setBorderShown(false)
+    W.SetColor(btn.modBg, bgColor[1], bgColor[2], bgColor[3], bgColor[4] or 1)
+    W.SetColor(btn.modBorder, borderColor[1], borderColor[2], borderColor[3], borderColor[4] or 1)
+  else
+    if btn.modBg then btn.modBg:Hide() end
+    if btn.modBorder then btn.modBorder:Hide() end
+    btn.bg:Show()
+    btn.setBorderShown(true)
+    SetSolid(btn.bg, bgColor[1], bgColor[2], bgColor[3], bgColor[4] or 1)
+    btn.setBorder(borderColor[1], borderColor[2], borderColor[3], borderColor[4] or 1)
+  end
+  btn.label:SetTextColor(textColor[1], textColor[2], textColor[3], textColor[4] or 1)
+end
+
+local function SyncButtonAlpha(btn, roll)
+  if btn.disabled then
+    btn:SetAlpha(0.35)
+  elseif IsInClickGrace(roll) then
+    btn:SetAlpha(0.55)
+  else
+    btn:SetAlpha(1)
+  end
+end
+
 local function BuildActionButton(card, kind)
   local style = BUTTON_STYLES[kind]
+  local W = Helper.Widgets
   local btn = CreateFrame("Button", nil, card)
   btn.kind = kind
   btn.style = style
   btn.bg = btn:CreateTexture(nil, "BACKGROUND")
   btn.bg:SetAllPoints()
   SetSolid(btn.bg, unpack(style.bg))
-  btn.setBorder = MakeBorder(btn, 2)
+  btn.setBorder, btn.setBorderShown = MakeBorder(btn, 2)
   btn.setBorder(unpack(style.border))
 
+  if W and W.Surface then
+    btn.modBg, btn.modBorder = W.Surface(btn, "md", style.modBg, style.modBorder)
+    btn.modBg:Hide()
+    btn.modBorder:Hide()
+  end
+
   btn.icon = btn:CreateTexture(nil, "ARTWORK")
-  btn.icon:SetTexture(style.icon)
+  ApplyActionIcon(btn.icon, style)
   btn.icon:SetPoint("TOP", 0, -5)
 
   btn.label = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
@@ -1238,14 +1678,18 @@ local function BuildActionButton(card, kind)
   btn.label:SetText(style.label)
   btn.label:SetTextColor(unpack(style.text))
 
-  btn.keyBg = btn:CreateTexture(nil, "OVERLAY")
+  btn.keyBg = btn:CreateTexture(nil, "ARTWORK", nil, 2)
   SetSolid(btn.keyBg, 0.03, 0.04, 0.06, 0.88)
   btn.keyBg:SetPoint("TOPRIGHT", -3, -3)
-  btn.keyBg:SetHeight(18)
+  btn.keyBg:SetSize(24, 15)
   btn.keyBg:Hide()
 
   btn.keyText = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  btn.keyText:SetPoint("CENTER", btn.keyBg, "CENTER", 0, 0)
+  btn.keyText:SetPoint("LEFT", btn.keyBg, "LEFT", 2, 0)
+  btn.keyText:SetPoint("RIGHT", btn.keyBg, "RIGHT", -2, 0)
+  btn.keyText:SetHeight(15)
+  btn.keyText:SetJustifyH("CENTER")
+  if btn.keyText.SetWordWrap then btn.keyText:SetWordWrap(false) end
   btn.keyText:SetTextColor(1.0, 0.92, 0.42)
   btn.keyText:Hide()
 
@@ -1259,7 +1703,7 @@ local function BuildActionButton(card, kind)
       end
       return
     end
-    SetSolid(self.bg, unpack(style.bgHover))
+    PaintActionButton(self, true)
     if GameTooltip then
       GameTooltip:SetOwner(self, "ANCHOR_TOP")
       local title = style.label
@@ -1270,20 +1714,22 @@ local function BuildActionButton(card, kind)
       GameTooltip:SetText(title, style.border[1], style.border[2], style.border[3])
       if card.roll and card.roll.preview then
         GameTooltip:AddLine("Preview only — dismisses this sample card.", 0.82, 0.86, 0.90, true)
+      elseif card.roll and IsInClickGrace(card.roll) then
+        GameTooltip:AddLine("Accidental-click guard active briefly...", 1, 0.84, 0.32, true)
       elseif kind == "pass" then
         GameTooltip:AddLine("Pass on this item.", 0.85, 0.88, 0.92, true)
       elseif card.roll and card.roll.bop then
-        GameTooltip:AddLine("Bind on Pickup — Blizzard's confirmation popup will appear.", 1, 0.82, 0.25, true)
+        if AutoConfirmOn() then
+          GameTooltip:AddLine("Bind on Pickup — auto-confirmed immediately.", 0.36, 0.94, 0.68, true)
+        else
+          GameTooltip:AddLine("Bind on Pickup — Blizzard's confirmation popup will appear.", 1, 0.82, 0.25, true)
+        end
       end
       GameTooltip:Show()
     end
   end)
   btn:SetScript("OnLeave", function(self)
-    if self.disabled then
-      SetSolid(self.bg, unpack(DISABLED_BG))
-    else
-      SetSolid(self.bg, unpack(style.bg))
-    end
+    PaintActionButton(self, false)
     if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then
       GameTooltip:Hide()
     end
@@ -1291,9 +1737,16 @@ local function BuildActionButton(card, kind)
   btn:SetScript("OnClick", function(self)
     if self.disabled or not card.roll then return end
     local roll = card.roll
+    if IsInClickGrace(roll) then return end
     if roll.preview then
       DismissPreview(roll.rollID)
       return
+    end
+    if kind == "pass" then
+      roll.confirming = nil
+      roll.awaitingConfirm = nil
+      roll.confirmPopupSeen = nil
+      HideConfirmPopups(roll.rollID)
     end
     roll.pendingChoice = kind
     if type(RollOnLoot) == "function" then
@@ -1303,31 +1756,20 @@ local function BuildActionButton(card, kind)
   return btn
 end
 
-local function SetButtonEnabled(btn, enabled, reasonCode)
-  local style = btn.style
+local function SetButtonEnabled(btn, enabled, reasonCode, roll)
   btn.disabled = not enabled
   btn.disabledReason = not enabled and DisabledReasonText(reasonCode) or nil
   if btn.SetEnabled then pcall(btn.SetEnabled, btn, true) end -- keep mouseover tooltip active when disabled
-  if enabled then
-    btn:SetAlpha(1)
-    if btn.icon.SetDesaturated then pcall(btn.icon.SetDesaturated, btn.icon, false) end
-    SetSolid(btn.bg, unpack(style.bg))
-    btn.setBorder(unpack(style.border))
-    btn.label:SetTextColor(unpack(style.text))
-  else
-    btn:SetAlpha(0.35)
-    if btn.icon.SetDesaturated then pcall(btn.icon.SetDesaturated, btn.icon, true) end
-    SetSolid(btn.bg, unpack(DISABLED_BG))
-    btn.setBorder(unpack(DISABLED_BORDER))
-    btn.label:SetTextColor(unpack(DISABLED_TEXT))
-  end
+  if btn.icon.SetDesaturated then pcall(btn.icon.SetDesaturated, btn.icon, not enabled) end
+  PaintActionButton(btn, false)
+  SyncButtonAlpha(btn, roll)
 end
 
 local function EnsureAnchor()
   if anchor then return anchor end
   anchor = CreateFrame("Frame", "ReadyToWorkLootRollAnchor", UIParent)
   anchor:SetFrameStrata("HIGH")
-  local m = CardMetrics()
+  local m = CardMetrics(false)
   anchor:SetSize(m.cardW, m.cardH)
   anchor:Hide()
   if Helper.MakeMovable then
@@ -1335,21 +1777,24 @@ local function EnsureAnchor()
   else
     anchor:SetPoint("CENTER", UIParent, "CENTER", 0, -170)
   end
-  -- Cards cover the anchor and handle dragging; anchor itself never traps clicks.
   if anchor.EnableMouse then anchor:EnableMouse(false) end
   if anchor.EnableMouseWheel then anchor:EnableMouseWheel(false) end
 
   overflowBanner = CreateFrame("Frame", "ReadyToWorkLootRollOverflow", anchor)
   if overflowBanner.EnableMouse then overflowBanner:EnableMouse(false) end
   overflowBanner:SetHeight(24)
+  local W = Helper.Widgets
+  if W and W.Surface then
+    overflowBanner.modBg, overflowBanner.modBorder = W.Surface(overflowBanner, "md", W.colors.window, W.colors.accentBorder)
+  end
   overflowBanner.bg = overflowBanner:CreateTexture(nil, "BACKGROUND")
   overflowBanner.bg:SetAllPoints()
   SetSolid(overflowBanner.bg, 0.06, 0.08, 0.11, 0.96)
-  overflowBanner.setBorder = MakeBorder(overflowBanner, 2)
+  overflowBanner.setBorder, overflowBanner.setBorderShown = MakeBorder(overflowBanner, 2)
   overflowBanner.setBorder(0.22, 0.84, 0.62, 0.95)
   overflowBanner.text = overflowBanner:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   overflowBanner.text:SetPoint("CENTER")
-  ApplyFont(overflowBanner.text, 13)
+  ApplyFont(overflowBanner.text, 12, false)
   overflowBanner.text:SetTextColor(1.0, 0.88, 0.34)
   overflowBanner:Hide()
 
@@ -1358,15 +1803,16 @@ end
 
 local function ForwardDragStart()
   if not anchor then return end
+  if Helper.Frames and Helper.Frames.CanChange and not Helper.Frames.CanChange("lootRoll") then return end
   anchor.moving = true
   anchor:StartMoving()
 end
 
-local function ForwardDragStop()
+local function ForwardDragStop(savePos)
   if not anchor or not anchor.moving then return end
   anchor.moving = nil
   anchor:StopMovingOrSizing()
-  if Helper.Frames and Helper.Frames.Save and anchor.GetPoint then
+  if savePos ~= false and Helper.Frames and Helper.Frames.Save and anchor.GetPoint then
     local point, _, relPoint, x, y = anchor:GetPoint(1)
     if point then Helper.Frames.Save("lootRoll", point, relPoint, x, y) end
   end
@@ -1375,34 +1821,86 @@ end
 local function SetCardMouse(card, enabled)
   if not card then return end
   if card.EnableMouse then card:EnableMouse(enabled) end
+  if card.autoBtn and card.autoBtn.EnableMouse then card.autoBtn:EnableMouse(enabled) end
+  if card.contrastBtn and card.contrastBtn.EnableMouse then card.contrastBtn:EnableMouse(enabled) end
   if card.iconBtn and card.iconBtn.EnableMouse then card.iconBtn:EnableMouse(enabled) end
   if card.needBtn and card.needBtn.EnableMouse then card.needBtn:EnableMouse(enabled) end
   if card.greedBtn and card.greedBtn.EnableMouse then card.greedBtn:EnableMouse(enabled) end
   if card.passBtn and card.passBtn.EnableMouse then card.passBtn:EnableMouse(enabled) end
 end
 
+local function PaintAutoButton(abtn, rule, hc)
+  if not abtn then return end
+  local W = Helper.Widgets
+  local label = rule == "greed" and "Auto:G" or (rule == "pass" and "Auto:P" or "Auto")
+  abtn.label:SetText(label)
+  if abtn.bg and W and W.SetColor and abtn.border then
+    if rule == "greed" then
+      W.SetColor(abtn.bg, 0.28, 0.21, 0.06, 0.94)
+      W.SetColor(abtn.border, 0.98, 0.78, 0.24, hc and 1.0 or 0.78)
+      abtn.label:SetTextColor(1.0, 0.94, 0.72, 1)
+    elseif rule == "pass" then
+      W.SetColor(abtn.bg, 0.26, 0.09, 0.11, 0.94)
+      W.SetColor(abtn.border, 0.96, 0.36, 0.40, hc and 1.0 or 0.72)
+      abtn.label:SetTextColor(1.0, 0.84, 0.84, 1)
+    elseif hc then
+      W.SetColor(abtn.bg, 0.10, 0.13, 0.18, 0.94)
+      W.SetColor(abtn.border, 0.76, 0.82, 0.90, 0.85)
+      abtn.label:SetTextColor(0.92, 0.96, 1.0, 1)
+    else
+      W.SetColor(abtn.bg, W.colors.surface)
+      W.SetColor(abtn.border, W.colors.borderStrong)
+      abtn.label:SetTextColor(unpack(W.colors.label))
+    end
+  elseif abtn.bg then
+    if rule == "greed" then
+      SetSolid(abtn.bg, 0.28, 0.21, 0.06, 0.94)
+      if abtn.setBorder then abtn.setBorder(0.98, 0.78, 0.24, 0.9) end
+      abtn.label:SetTextColor(1.0, 0.94, 0.72, 1)
+    elseif rule == "pass" then
+      SetSolid(abtn.bg, 0.26, 0.09, 0.11, 0.94)
+      if abtn.setBorder then abtn.setBorder(0.96, 0.36, 0.40, 0.9) end
+      abtn.label:SetTextColor(1.0, 0.84, 0.84, 1)
+    else
+      SetSolid(abtn.bg, 0.12, 0.14, 0.17, 0.95)
+      if abtn.setBorder then abtn.setBorder(1, 1, 1, 0.22) end
+      abtn.label:SetTextColor(0.86, 0.90, 0.96, 1)
+    end
+  end
+end
+
 local function GetCard(index)
   if cardPool[index] then return cardPool[index] end
   EnsureAnchor()
+  local W = Helper.Widgets
   local card = CreateFrame("Frame", "ReadyToWorkLootRollCard" .. index, anchor)
   card:EnableMouse(true)
   card:RegisterForDrag("LeftButton")
   card:SetScript("OnDragStart", ForwardDragStart)
-  card:SetScript("OnDragStop", ForwardDragStop)
+  card:SetScript("OnDragStop", function() ForwardDragStop(true) end)
+  card:SetScript("OnHide", function() ForwardDragStop(false) end)
 
-  if Helper.Widgets and Helper.Widgets.Shadow then
-    Helper.Widgets.Shadow(card, 12, 0.55)
+  if W and W.Shadow then
+    W.Shadow(card, 14, 0.55)
+  end
+
+  if W and W.Surface then
+    card.modBg, card.modBorder = W.Surface(card, "lg", W.colors.window, W.colors.borderStrong, "BACKGROUND", -1)
+    if W.TopSheen then card.sheen = W.TopSheen(card, 0.03) end
   end
 
   card.bg = card:CreateTexture(nil, "BACKGROUND")
   card.bg:SetAllPoints()
-  SetSolid(card.bg, 0.04, 0.045, 0.055, 0.97)
-  card.setBorder = MakeBorder(card, 3)
+  SetSolid(card.bg, 0.03, 0.035, 0.045, 0.98)
+  card.setBorder, card.setBorderShown = MakeBorder(card, 3)
+
+  card.accentStripe = card:CreateTexture(nil, "ARTWORK")
+  SetSolid(card.accentStripe, 0.24, 0.66, 1.00, 0.95)
 
   card.queueBg = card:CreateTexture(nil, "ARTWORK")
   SetSolid(card.queueBg, 0.08, 0.09, 0.11, 0.96)
   card.queueLine = card:CreateTexture(nil, "ARTWORK")
-  SetSolid(card.queueLine, 1, 1, 1, 0.12)
+  SetSolid(card.queueLine, 1, 1, 1, 0.08)
 
   card.queueBadge = card:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   card.queueBadge:SetJustifyH("LEFT")
@@ -1410,8 +1908,136 @@ local function GetCard(index)
   card.queuePos = card:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   card.queuePos:SetJustifyH("RIGHT")
 
+  -- In-window Accessibility High-Contrast toggle button right inside the roll card header.
+  local cbtn = CreateFrame("Button", nil, card)
+  if W and W.Surface then
+    cbtn.bg, cbtn.border = W.Surface(cbtn, "pill", W.colors.surface, W.colors.border)
+    W.Highlight(cbtn, "pill")
+  else
+    cbtn.bg = cbtn:CreateTexture(nil, "BACKGROUND")
+    cbtn.bg:SetAllPoints()
+    SetSolid(cbtn.bg, 0.12, 0.14, 0.17, 0.95)
+    cbtn.setBorder = MakeBorder(cbtn, 1)
+    cbtn.setBorder(1, 1, 1, 0.18)
+  end
+  cbtn.label = cbtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  cbtn.label:SetPoint("CENTER")
+  cbtn.label:SetJustifyH("CENTER")
+  cbtn:SetScript("OnClick", function()
+    SetPref("highContrast", not IsHighContrast(), "High-contrast mode")
+    if SyncPreviewBar then SyncPreviewBar() end
+  end)
+  cbtn:SetScript("OnEnter", function(self)
+    if not GameTooltip then return end
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    if IsHighContrast() then
+      GameTooltip:SetText("Switch to Modern style", 1, 1, 1)
+      GameTooltip:AddLine("Returns the loot roll cards to the clean Modern Obsidian look.", 0.85, 0.88, 0.92, true)
+    else
+      GameTooltip:SetText("High-Contrast mode (Accessibility)", 1, 1, 1)
+      GameTooltip:AddLine("Switches to oversized high-contrast accessibility styling with bold borders.", 0.85, 0.88, 0.92, true)
+    end
+    GameTooltip:Show()
+  end)
+  cbtn:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
+  card.contrastBtn = cbtn
+
+  -- In-window modifier-guarded Auto-Greed / Auto-Pass rule button (Shift-click = Greed, Alt-click = Pass).
+  local abtn = CreateFrame("Button", nil, card)
+  if W and W.Surface then
+    abtn.bg, abtn.border = W.Surface(abtn, "pill", W.colors.surface, W.colors.border)
+    W.Highlight(abtn, "pill")
+  else
+    abtn.bg = abtn:CreateTexture(nil, "BACKGROUND")
+    abtn.bg:SetAllPoints()
+    SetSolid(abtn.bg, 0.12, 0.14, 0.17, 0.95)
+    abtn.setBorder = MakeBorder(abtn, 1)
+    abtn.setBorder(1, 1, 1, 0.18)
+  end
+  abtn.label = abtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  abtn.label:SetPoint("CENTER")
+  abtn.label:SetJustifyH("CENTER")
+  abtn:SetScript("OnClick", function()
+    local roll = card.roll
+    if not roll then return end
+    local shift = type(IsShiftKeyDown) == "function" and Read(IsShiftKeyDown) == true
+    local alt = type(IsAltKeyDown) == "function" and Read(IsAltKeyDown) == true
+    if (shift and alt) or (not shift and not alt) then
+      Helper.Print("Hold Shift-click on Auto for Always Greed, or Alt-click for Always Pass.")
+      return
+    end
+    local want = shift and "greed" or "pass"
+    if roll.preview then
+      if roll.previewRule == want then roll.previewRule = nil else roll.previewRule = want end
+      LayoutCards()
+      Helper.Print("Preview: Shift-click Auto toggles Always Greed; Alt-click toggles Always Pass.")
+      return
+    end
+    local id = roll.itemID or ItemIDOf(roll.link)
+    if not id then
+      Helper.Print("Could not determine item ID for this drop.")
+      return
+    end
+    local currentRule = LootRoll.GetAutoRule(id)
+    local itemLabel = roll.link or roll.name or ("Item #" .. tostring(id))
+    if currentRule == want then
+      local remove = function() LootRoll.SetAutoRule(id, nil) end
+      if Helper.Store and type(Helper.Store.Edit) == "function" then
+        Helper.Store.Edit("lootRoll", "Remove auto-roll rule", remove)
+      else
+        remove()
+      end
+      Helper.Print(("Removed auto-roll rule for %s."):format(itemLabel))
+      return
+    end
+    local save = function() LootRoll.SetAutoRule(id, want, itemLabel) end
+    if Helper.Store and type(Helper.Store.Edit) == "function" then
+      Helper.Store.Edit("lootRoll", want == "greed" and "Always Greed item" or "Always Pass item", save)
+    else
+      save()
+    end
+    Helper.Print(("Always %s saved for %s."):format(want == "greed" and "Greed" or "Pass", itemLabel))
+    if want == "greed" then
+      if roll.canGreed == true then
+        roll.pendingChoice = "greed"
+        if type(RollOnLoot) == "function" then pcall(RollOnLoot, roll.rollID, 2) end
+      else
+        Helper.Print("Rule saved; Greed is unavailable on this drop.")
+      end
+    else
+      roll.confirming = nil
+      roll.awaitingConfirm = nil
+      roll.confirmPopupSeen = nil
+      HideConfirmPopups(roll.rollID)
+      roll.pendingChoice = "pass"
+      if type(RollOnLoot) == "function" then pcall(RollOnLoot, roll.rollID, 0) end
+    end
+  end)
+  abtn:SetScript("OnEnter", function(self)
+    if not GameTooltip then return end
+    local roll = card.roll
+    local rule = roll and (roll.preview and roll.previewRule or (roll.itemID and LootRoll.GetAutoRule(roll.itemID))) or nil
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetText("Auto-roll rule", 1, 1, 1)
+    if rule == "greed" then
+      GameTooltip:AddLine("Current rule: Always Greed", 1.0, 0.84, 0.28, true)
+    elseif rule == "pass" then
+      GameTooltip:AddLine("Current rule: Always Pass", 0.98, 0.44, 0.46, true)
+    end
+    GameTooltip:AddLine("Shift-click: Toggle Always Greed (and roll Greed now)", 0.92, 0.95, 0.98, true)
+    GameTooltip:AddLine("Alt-click: Toggle Always Pass (and roll Pass now)", 0.92, 0.95, 0.98, true)
+    GameTooltip:AddLine("Plain click does nothing (prevents accidental rules).", 0.66, 0.72, 0.80, true)
+    GameTooltip:Show()
+  end)
+  abtn:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
+  card.autoBtn = abtn
+
   card.iconBtn = CreateFrame("Button", nil, card)
-  card.iconBtn.setBorder = MakeBorder(card.iconBtn, 2)
+  card.iconBtn.setBorder, card.iconBtn.setBorderShown = MakeBorder(card.iconBtn, 2)
   card.iconBtn.tex = card.iconBtn:CreateTexture(nil, "ARTWORK")
   card.iconBtn.tex:SetPoint("TOPLEFT", 2, -2)
   card.iconBtn.tex:SetPoint("BOTTOMRIGHT", -2, 2)
@@ -1419,19 +2045,19 @@ local function GetCard(index)
 
   card.countText = card.iconBtn:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
   card.countText:SetPoint("BOTTOMRIGHT", -3, 3)
-  ApplyFont(card.countText, 16)
+  ApplyFont(card.countText, 14, true)
 
-  card.bopBg = card.iconBtn:CreateTexture(nil, "OVERLAY")
-  SetSolid(card.bopBg, 0.04, 0.04, 0.06, 0.88)
+  card.bopBg = card.iconBtn:CreateTexture(nil, "ARTWORK", nil, 2)
+  SetSolid(card.bopBg, 0.04, 0.04, 0.06, 0.90)
   card.bopBg:SetPoint("TOPLEFT", 2, -2)
-  card.bopBg:SetSize(30, 15)
+  card.bopBg:SetSize(24, 13)
   card.bopBg:Hide()
 
   card.bopBadge = card.iconBtn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   card.bopBadge:SetPoint("CENTER", card.bopBg, "CENTER", 0, 0)
-  ApplyFont(card.bopBadge, 11)
+  ApplyFont(card.bopBadge, 9, true)
   card.bopBadge:SetText("BoP")
-  card.bopBadge:SetTextColor(1.0, 0.56, 0.22)
+  card.bopBadge:SetTextColor(1.0, 0.58, 0.24)
   card.bopBadge:Hide()
 
   card.iconBtn:SetScript("OnEnter", function(self) ShowCardTooltip(self, card.roll) end)
@@ -1454,10 +2080,11 @@ local function GetCard(index)
 
   card.subText = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   card.subText:SetJustifyH("LEFT")
-  card.subText:SetTextColor(0.80, 0.84, 0.90)
+  card.subText:SetJustifyV("BOTTOM")
+  card.subText:SetTextColor(0.68, 0.72, 0.80)
 
   card.barBg = card:CreateTexture(nil, "ARTWORK")
-  SetSolid(card.barBg, 0.14, 0.16, 0.20, 0.95)
+  SetSolid(card.barBg, 0.07, 0.08, 0.10, 0.95)
 
   card.bar = CreateFrame("StatusBar", nil, card)
   card.bar:SetStatusBarTexture("Interface\\Buttons\\WHITE8x8")
@@ -1469,8 +2096,10 @@ local function GetCard(index)
   card.greedBtn = BuildActionButton(card, "greed")
   card.passBtn = BuildActionButton(card, "pass")
 
+  card.needGreedDivider = card:CreateTexture(nil, "ARTWORK")
+  SetSolid(card.needGreedDivider, 1, 1, 1, 0.24)
   card.passDivider = card:CreateTexture(nil, "ARTWORK")
-  SetSolid(card.passDivider, 1, 1, 1, 0.18)
+  SetSolid(card.passDivider, 1, 1, 1, 0.24)
 
   SetCardMouse(card, false)
   card:Hide()
@@ -1478,52 +2107,208 @@ local function GetCard(index)
   return card
 end
 
-local function ApplyCardGeometry(card, m)
+local function LayoutActionButtonInternals(btn, m, showKey, keyLabel)
+  local hc = m.hc
+  local style = btn.style
+  local bw = (btn.kind == "pass") and m.passW or m.btnW
+
+  local hasKey = showKey and type(keyLabel) == "string" and keyLabel ~= ""
+  local keyW = 0
+  local leftPad = 8
+  local textLeft = leftPad + m.btnIcon + 5
+  local minLabelW = m.minLabelW or 36
+  if hasKey then
+    ApplyFont(btn.keyText, m.keyFont, hc)
+    btn.keyText:SetText(keyLabel)
+    local tw = btn.keyText.GetStringWidth and btn.keyText:GetStringWidth() or (#keyLabel * 7)
+    local maxKeyW
+    if hc then
+      maxKeyW = math.max(20, bw - 6)
+    else
+      maxKeyW = math.max(18, bw - textLeft - minLabelW - 10)
+    end
+    keyW = math.min(maxKeyW, math.max(20, math.ceil(tw) + 8))
+    btn.keyBg:ClearAllPoints()
+    btn.keyBg:SetSize(keyW, m.keyH)
+    if hc then
+      btn.keyBg:SetPoint("TOPRIGHT", -3, -3)
+    else
+      btn.keyBg:SetPoint("RIGHT", -5, 0)
+    end
+    btn.keyText:ClearAllPoints()
+    btn.keyText:SetPoint("LEFT", btn.keyBg, "LEFT", 2, 0)
+    btn.keyText:SetPoint("RIGHT", btn.keyBg, "RIGHT", -2, 0)
+    btn.keyText:SetHeight(m.keyH)
+    btn.keyText:SetJustifyH("CENTER")
+    if btn.keyText.SetWordWrap then btn.keyText:SetWordWrap(false) end
+    btn.keyBg:Show()
+    btn.keyText:Show()
+  else
+    btn.keyBg:Hide()
+    btn.keyText:Hide()
+  end
+
+  btn.icon:ClearAllPoints()
+  btn.icon:SetSize(m.btnIcon, m.btnIcon)
+  btn.label:ClearAllPoints()
+  ApplyFont(btn.label, m.btnFont, hc)
+
+  if hc then
+    btn.label:SetText(style.hcLabel)
+    btn.label:SetJustifyH("CENTER")
+    local labelH = m.btnFont + 4
+    local iconTop
+    if hasKey then
+      iconTop = -(m.keyH + 5)
+    else
+      iconTop = -math.max(4, math.floor((m.btnH - labelH - 4 - m.btnIcon) * 0.5))
+    end
+    btn.icon:SetPoint("TOP", 0, iconTop)
+    btn.label:SetPoint("BOTTOMLEFT", 4, 4)
+    btn.label:SetPoint("BOTTOMRIGHT", -4, 4)
+    btn.label:SetHeight(labelH)
+  else
+    btn.label:SetText(style.label)
+    btn.label:SetJustifyH("LEFT")
+    if btn.label.SetWordWrap then btn.label:SetWordWrap(false) end
+    local iconGap = 5
+    local textRight = hasKey and -(keyW + 9) or -6
+    local availRight = bw + textRight
+    local rawW = btn.label.GetStringWidth and btn.label:GetStringWidth() or (#style.label * m.btnFont * 0.55)
+    local maxTextW = math.max(minLabelW, availRight - leftPad - m.btnIcon - iconGap)
+    local labelVisualW = math.min(maxTextW, math.max(24, math.ceil(rawW)))
+    local contentW = m.btnIcon + iconGap + labelVisualW
+    local zoneW = hasKey and (bw - keyW - 9) or bw
+    local startX = math.max(leftPad, math.floor((zoneW - contentW) / 2))
+    local maxStartX = availRight - m.btnIcon - iconGap - minLabelW
+    if startX > maxStartX then startX = math.max(leftPad, maxStartX) end
+    btn.icon:SetPoint("LEFT", startX, 0)
+    btn.label:SetPoint("LEFT", startX + m.btnIcon + iconGap, 0)
+    btn.label:SetPoint("RIGHT", textRight, 0)
+    btn.label:SetHeight(m.btnFont + 4)
+  end
+end
+
+local function ApplyCardGeometry(card, m, isNext, r, g, b)
+  local hc = m.hc
+  local W = Helper.Widgets
   card:SetSize(m.cardW, m.cardH)
 
+  if not hc and card.modBg and W and W.SetColor then
+    card.modBg:Show()
+    card.modBorder:Show()
+    if card.sheen then card.sheen:Show() end
+    card.bg:Hide()
+    card.setBorderShown(false)
+    W.SetColor(card.modBg, W.colors.window[1], W.colors.window[2], W.colors.window[3], 0.97)
+    if isNext then
+      W.SetColor(card.modBorder, r, g, b, 0.55)
+    else
+      W.SetColor(card.modBorder, 1, 1, 1, 0.14)
+    end
+    card.accentStripe:ClearAllPoints()
+    card.accentStripe:SetPoint("TOPLEFT", 2, -6)
+    card.accentStripe:SetPoint("BOTTOMLEFT", 2, 6)
+    card.accentStripe:SetWidth(3)
+    SetSolid(card.accentStripe, r, g, b, isNext and 0.95 or 0.55)
+    card.accentStripe:Show()
+  else
+    if card.modBg then card.modBg:Hide() end
+    if card.modBorder then card.modBorder:Hide() end
+    if card.sheen then card.sheen:Hide() end
+    card.accentStripe:Hide()
+    card.bg:Show()
+    card.setBorderShown(true)
+    SetSolid(card.bg, 0.03, 0.035, 0.045, 0.98)
+    card.setBorder(r, g, b, isNext and 1.0 or 0.82)
+  end
+
+  local inset = hc and 3 or 6
   card.queueBg:ClearAllPoints()
-  card.queueBg:SetPoint("TOPLEFT", 3, -3)
-  card.queueBg:SetPoint("TOPRIGHT", -3, -3)
-  card.queueBg:SetHeight(m.queueH + 3)
+  card.queueBg:SetPoint("TOPLEFT", inset, -3)
+  card.queueBg:SetPoint("TOPRIGHT", -inset, -3)
+  card.queueBg:SetHeight(m.queueH + 2)
 
   card.queueLine:ClearAllPoints()
-  card.queueLine:SetPoint("TOPLEFT", 3, -(m.queueH + 6))
-  card.queueLine:SetPoint("TOPRIGHT", -3, -(m.queueH + 6))
+  card.queueLine:SetPoint("TOPLEFT", inset, -(m.queueH + 5))
+  card.queueLine:SetPoint("TOPRIGHT", -inset, -(m.queueH + 5))
   card.queueLine:SetHeight(1)
 
-  card.queueBadge:ClearAllPoints()
-  card.queueBadge:SetPoint("LEFT", card.queueBg, "LEFT", m.pad - 1, 0)
-  ApplyFont(card.queueBadge, m.queueFont)
+  card.contrastBtn:ClearAllPoints()
+  card.contrastBtn:SetPoint("RIGHT", card.queueBg, "RIGHT", -math.max(4, m.pad - inset), 0)
+  card.contrastBtn:SetSize(m.contrastW, m.contrastH)
+  ApplyFont(card.contrastBtn.label, math.max(9, m.queueFont - 1), hc)
+  card.contrastBtn.label:SetText(hc and "Modern" or "Contrast")
+  if card.contrastBtn.bg and W and W.SetColor and card.contrastBtn.border then
+    if hc then
+      W.SetColor(card.contrastBtn.bg, 0.14, 0.44, 0.32, 0.92)
+      W.SetColor(card.contrastBtn.border, 0.28, 0.92, 0.68, 0.95)
+      card.contrastBtn.label:SetTextColor(0.92, 1.0, 0.96, 1)
+    else
+      W.SetColor(card.contrastBtn.bg, W.colors.surface)
+      W.SetColor(card.contrastBtn.border, W.colors.borderStrong)
+      card.contrastBtn.label:SetTextColor(unpack(W.colors.label))
+    end
+  end
+
+  card.autoBtn:ClearAllPoints()
+  card.autoBtn:SetPoint("RIGHT", card.contrastBtn, "LEFT", -6, 0)
+  card.autoBtn:SetSize(m.autoW, m.autoH)
+  ApplyFont(card.autoBtn.label, math.max(9, m.queueFont - 1), hc)
 
   card.queuePos:ClearAllPoints()
-  card.queuePos:SetPoint("RIGHT", card.queueBg, "RIGHT", -(m.pad - 1), 0)
-  ApplyFont(card.queuePos, math.max(9, m.queueFont - 1))
+  card.queuePos:SetPoint("RIGHT", card.autoBtn, "LEFT", -6, 0)
+  card.queuePos:SetSize(42, m.queueH - 4)
+  ApplyFont(card.queuePos, math.max(9, m.queueFont - 1), hc)
 
-  local contentTop = -(m.pad + m.queueH + 3)
-  local iconGap = m.pad <= 6 and 6 or 8
+  card.queueBadge:ClearAllPoints()
+  card.queueBadge:SetPoint("LEFT", card.queueBg, "LEFT", math.max(6, m.pad - inset + 2), 0)
+  card.queueBadge:SetPoint("RIGHT", card.queuePos, "LEFT", -6, 0)
+  card.queueBadge:SetHeight(m.queueH - 4)
+  if card.queueBadge.SetWordWrap then card.queueBadge:SetWordWrap(false) end
+  ApplyFont(card.queueBadge, m.queueFont, hc)
+
+  local contentTop = -(m.pad + m.queueH + (hc and 3 or 5))
+  local iconGap = hc and (m.pad <= 6 and 6 or 8) or 10
 
   card.iconBtn:ClearAllPoints()
   card.iconBtn:SetPoint("TOPLEFT", m.pad, contentTop)
   card.iconBtn:SetSize(m.iconSize, m.iconSize)
 
+  -- Keep BoP badge strictly inside iconBtn at all sizes 24..96px.
+  local bopW = math.min(m.iconSize - 4, math.max(18, math.floor(m.iconSize * 0.60)))
+  local bopH = math.min(math.floor(m.iconSize * 0.44), 15)
+  card.bopBg:ClearAllPoints()
+  card.bopBg:SetPoint("TOPLEFT", 2, -2)
+  card.bopBg:SetSize(bopW, bopH)
+  ApplyFont(card.bopBadge, math.max(8, math.min(11, bopH - 3)), true)
+  ApplyFont(card.countText, math.max(10, math.min(16, math.floor(m.iconSize * 0.34))), true)
+
+  local showTimer = not settings or settings.showTimerText ~= false
+  local timerW = showTimer and math.max(36, math.floor(m.timerFont * 2.8)) or 0
   card.timerText:ClearAllPoints()
   card.timerText:SetPoint("TOPRIGHT", -m.pad, contentTop)
-  ApplyFont(card.timerText, m.timerFont)
+  card.timerText:SetSize(math.max(1, timerW), m.timerFont + 6)
+  ApplyFont(card.timerText, m.timerFont, hc)
 
-  local timerSpace = (settings and settings.showTimerText == false) and 0 or math.max(30, math.floor(m.timerFont * 2.5))
+  local textRightInset = m.pad + (showTimer and (timerW + 6) or 0)
   card.nameText:ClearAllPoints()
   card.nameText:SetPoint("TOPLEFT", card.iconBtn, "TOPRIGHT", iconGap, 0)
-  card.nameText:SetPoint("TOPRIGHT", card, "TOPRIGHT", -(m.pad + timerSpace), contentTop)
-  if card.nameText.SetMaxLines then card.nameText:SetMaxLines(m.headerH <= 32 and 1 or 2) end
-  ApplyFont(card.nameText, m.nameFont)
+  card.nameText:SetPoint("TOPRIGHT", card, "TOPRIGHT", -textRightInset, contentTop)
+  card.nameText:SetHeight(m.nameH)
+  if card.nameText.SetMaxLines then card.nameText:SetMaxLines(m.nameMaxLines) end
+  ApplyFont(card.nameText, m.nameFont, hc)
 
+  -- Matched bottom anchors strictly below nameText (headerH >= nameH + subH + 4).
+  local subBottomY = contentTop - m.headerH
   card.subText:ClearAllPoints()
-  card.subText:SetPoint("BOTTOMLEFT", card.iconBtn, "BOTTOMRIGHT", iconGap, 0)
-  card.subText:SetPoint("BOTTOMRIGHT", card, "TOPRIGHT", -m.pad, contentTop - m.headerH)
+  card.subText:SetPoint("BOTTOMLEFT", card, "TOPLEFT", m.pad + m.iconSize + iconGap, subBottomY)
+  card.subText:SetPoint("BOTTOMRIGHT", card, "TOPRIGHT", -m.pad, subBottomY)
+  card.subText:SetHeight(m.subH)
   if card.subText.SetWordWrap then card.subText:SetWordWrap(false) end
-  ApplyFont(card.subText, m.subFont)
+  ApplyFont(card.subText, m.subFont, hc)
 
-  local barY = contentTop - m.headerH - 4
+  local barY = contentTop - m.headerH - (hc and 6 or 8)
   card.barBg:ClearAllPoints()
   card.barBg:SetPoint("TOPLEFT", m.pad, barY)
   card.barBg:SetPoint("TOPRIGHT", -m.pad, barY)
@@ -1534,46 +2319,54 @@ local function ApplyCardGeometry(card, m)
   card.bar:SetPoint("TOPRIGHT", -m.pad, barY)
   card.bar:SetHeight(m.barH)
 
-  local btnY = m.pad
-  local topIn = m.btnH <= 36 and -3 or -5
-  local botIn = m.btnH <= 36 and 2 or 4
+  local leftCount = 2
+  local totalBtnsW = leftCount * m.btnW + m.passW
+  local innerW = m.cardW - m.pad * 2
+  local gap = math.max(m.ngGap, math.floor((innerW - totalBtnsW) / leftCount))
+  local divW = hc and 2 or 1
+  local divH = math.max(16, m.btnH - 8)
+  local divAlpha = hc and 0.36 or 0.24
 
+  local btnY = m.pad
   card.needBtn:ClearAllPoints()
   card.needBtn:SetPoint("BOTTOMLEFT", m.pad, btnY)
   card.needBtn:SetSize(m.btnW, m.btnH)
-  card.needBtn.icon:ClearAllPoints(); card.needBtn.icon:SetPoint("TOP", 0, topIn)
-  card.needBtn.icon:SetSize(m.btnIcon, m.btnIcon)
-  card.needBtn.label:ClearAllPoints(); card.needBtn.label:SetPoint("BOTTOM", 0, botIn)
-  ApplyFont(card.needBtn.label, m.btnFont)
-  ApplyFont(card.needBtn.keyText, m.keyFont)
 
   card.greedBtn:ClearAllPoints()
-  card.greedBtn:SetPoint("BOTTOMLEFT", card.needBtn, "BOTTOMRIGHT", m.ngGap, 0)
+  card.greedBtn:SetPoint("BOTTOMLEFT", card.needBtn, "BOTTOMRIGHT", gap, 0)
   card.greedBtn:SetSize(m.btnW, m.btnH)
-  card.greedBtn.icon:ClearAllPoints(); card.greedBtn.icon:SetPoint("TOP", 0, topIn)
-  card.greedBtn.icon:SetSize(m.btnIcon, m.btnIcon)
-  card.greedBtn.label:ClearAllPoints(); card.greedBtn.label:SetPoint("BOTTOM", 0, botIn)
-  ApplyFont(card.greedBtn.label, m.btnFont)
-  ApplyFont(card.greedBtn.keyText, m.keyFont)
 
-  card.passDivider:ClearAllPoints()
-  card.passDivider:SetPoint("LEFT", card.greedBtn, "RIGHT", math.floor(m.passGap / 2), 0)
-  card.passDivider:SetSize(2, math.max(12, m.btnH - 8))
+  card.needGreedDivider:ClearAllPoints()
+  card.needGreedDivider:SetPoint("LEFT", card.needBtn, "RIGHT", math.floor((gap - divW) / 2), 0)
+  card.needGreedDivider:SetSize(divW, divH)
+  SetSolid(card.needGreedDivider, 1, 1, 1, divAlpha)
+  card.needGreedDivider:Show()
 
+  local leftEnd = m.pad + m.btnW * 2 + gap
   card.passBtn:ClearAllPoints()
   card.passBtn:SetPoint("BOTTOMRIGHT", -m.pad, btnY)
-  card.passBtn:SetSize(m.btnW, m.btnH)
-  card.passBtn.icon:ClearAllPoints(); card.passBtn.icon:SetPoint("TOP", 0, topIn)
-  card.passBtn.icon:SetSize(m.btnIcon, m.btnIcon)
-  card.passBtn.label:ClearAllPoints(); card.passBtn.label:SetPoint("BOTTOM", 0, botIn)
-  ApplyFont(card.passBtn.label, m.btnFont)
-  ApplyFont(card.passBtn.keyText, m.keyFont)
+  card.passBtn:SetSize(m.passW, m.btnH)
+
+  local passLeft = m.cardW - m.pad - m.passW
+  local passGapActual = math.max(m.passGap, passLeft - leftEnd)
+  card.passDivider:ClearAllPoints()
+  card.passDivider:SetPoint("LEFT", card.greedBtn, "RIGHT", math.floor((passGapActual - divW) / 2), 0)
+  card.passDivider:SetSize(divW, divH)
+  SetSolid(card.passDivider, 1, 1, 1, divAlpha)
+  card.passDivider:Show()
 end
 
 local function UpdateCardTimerVisual(card, leftMs, durationMs)
   if leftMs < 0 then leftMs = 0 end
-  card.bar:SetMinMaxValues(0, math.max(1, durationMs))
-  card.bar:SetValue(leftMs)
+  local maxDur = math.max(1, durationMs or 60000)
+  if card.lastDurationMs ~= maxDur then
+    card.lastDurationMs = maxDur
+    card.bar:SetMinMaxValues(0, maxDur)
+  end
+  if card.lastBarVal == nil or leftMs == 0 or math.abs(card.lastBarVal - leftMs) >= 16 then
+    card.lastBarVal = leftMs
+    card.bar:SetValue(leftMs)
+  end
   local sec = math.ceil(leftMs / 1000)
   if sec ~= card.lastSec then
     card.lastSec = sec
@@ -1584,28 +2377,15 @@ local function UpdateCardTimerVisual(card, leftMs, durationMs)
       card.timerText:Hide()
     end
     if sec <= 7 then
-      card.bar:SetStatusBarColor(0.98, 0.28, 0.30)
-      card.timerText:SetTextColor(1.0, 0.38, 0.40)
+      card.bar:SetStatusBarColor(0.96, 0.30, 0.34)
+      card.timerText:SetTextColor(1.0, 0.42, 0.44)
     elseif sec <= 15 then
-      card.bar:SetStatusBarColor(1.00, 0.72, 0.16)
-      card.timerText:SetTextColor(1.0, 0.84, 0.32)
+      card.bar:SetStatusBarColor(0.98, 0.72, 0.18)
+      card.timerText:SetTextColor(1.0, 0.84, 0.34)
     else
-      card.bar:SetStatusBarColor(0.20, 0.84, 0.58)
-      card.timerText:SetTextColor(0.96, 0.97, 0.98)
+      card.bar:SetStatusBarColor(0.18, 0.80, 0.58)
+      card.timerText:SetTextColor(0.92, 0.95, 0.98)
     end
-  end
-end
-
-local function UpdateButtonKeyBadge(btn, showKey, keyLabel)
-  if showKey and type(keyLabel) == "string" and keyLabel ~= "" then
-    btn.keyText:SetText(keyLabel)
-    local tw = btn.keyText.GetStringWidth and btn.keyText:GetStringWidth() or (#keyLabel * 8)
-    btn.keyBg:SetWidth(math.max(24, math.ceil(tw) + 10))
-    btn.keyBg:Show()
-    btn.keyText:Show()
-  else
-    btn.keyBg:Hide()
-    btn.keyText:Hide()
   end
 end
 
@@ -1613,36 +2393,57 @@ local function PopulateCard(card, roll, m, queueIndex, queueTotal)
   card.roll = roll
   card.queueIndex = queueIndex or 1
   card.lastSec = nil
-  ApplyCardGeometry(card, m)
+  card.lastDurationMs = nil
+  card.lastBarVal = nil
+  card.graceLocked = IsInClickGrace(roll)
 
   local isNext = (card.queueIndex == 1)
+  local r, g, b = QualityColor(roll.quality)
+  ApplyCardGeometry(card, m, isNext, r, g, b)
+
+  local hc = m.hc
+  local activeRule = roll.preview and roll.previewRule or (roll.itemID and LootRoll.GetAutoRule(roll.itemID)) or nil
+  PaintAutoButton(card.autoBtn, activeRule, hc)
   local bindsActive = settings and settings.keybinds ~= false
   if isNext then
-    SetSolid(card.queueBg, 0.09, 0.30, 0.20, 0.98)
-    SetSolid(card.queueLine, 0.22, 0.88, 0.58, 0.90)
+    if hc then
+      SetSolid(card.queueBg, 0.09, 0.30, 0.20, 0.98)
+      SetSolid(card.queueLine, 0.22, 0.88, 0.58, 0.90)
+    else
+      SetSolid(card.queueBg, 0.08, 0.16, 0.13, 0.70)
+      SetSolid(card.queueLine, 0.20, 0.82, 0.58, 0.35)
+    end
     local hasBinds = bindsActive and LootRoll.HasAnyBind()
     local tag
-    if m.cardW < 280 then
+    if m.cardW < 340 then
       tag = hasBinds and "#1 · NEXT (KEYS)" or "#1 · NEXT"
     else
       tag = hasBinds and "#1  ·  NEXT (KEYBINDS)" or "#1  ·  NEXT IN QUEUE"
     end
     card.queueBadge:SetText(tag)
-    card.queueBadge:SetTextColor(1.0, 0.90, 0.36)
+    if hc then
+      card.queueBadge:SetTextColor(1.0, 0.90, 0.36)
+      card.queuePos:SetTextColor(0.86, 1.0, 0.92)
+    else
+      card.queueBadge:SetTextColor(0.32, 0.92, 0.68)
+      card.queuePos:SetTextColor(0.76, 0.86, 0.82)
+    end
     card.queuePos:SetText(("1 of %d"):format(queueTotal or 1))
-    card.queuePos:SetTextColor(0.86, 1.0, 0.92)
   else
-    SetSolid(card.queueBg, 0.08, 0.09, 0.11, 0.96)
-    SetSolid(card.queueLine, 1, 1, 1, 0.10)
+    if hc then
+      SetSolid(card.queueBg, 0.08, 0.09, 0.11, 0.96)
+      SetSolid(card.queueLine, 1, 1, 1, 0.12)
+    else
+      SetSolid(card.queueBg, 0.08, 0.088, 0.105, 0.65)
+      SetSolid(card.queueLine, 1, 1, 1, 0.065)
+    end
     card.queueBadge:SetText(("#%d  ·  QUEUED"):format(card.queueIndex))
-    card.queueBadge:SetTextColor(0.72, 0.76, 0.82)
+    card.queueBadge:SetTextColor(0.68, 0.72, 0.78)
     card.queuePos:SetText(("%d of %d"):format(card.queueIndex, queueTotal or card.queueIndex))
-    card.queuePos:SetTextColor(0.60, 0.64, 0.70)
+    card.queuePos:SetTextColor(0.56, 0.60, 0.68)
   end
 
-  local r, g, b = QualityColor(roll.quality)
-  card.setBorder(r, g, b, isNext and 1.0 or 0.82)
-  card.iconBtn.setBorder(r, g, b, 1.0)
+  card.iconBtn.setBorder(r, g, b, hc and 1.0 or 0.78)
   card.iconBtn.tex:SetTexture(roll.texture or FALLBACK_ICON)
 
   if (roll.count or 1) > 1 then
@@ -1662,20 +2463,21 @@ local function PopulateCard(card, roll, m, queueIndex, queueTotal)
     card.subText:SetTextColor(1.0, 0.84, 0.25)
   else
     card.subText:SetText(roll.subline or "")
-    card.subText:SetTextColor(0.80, 0.84, 0.90)
+    card.subText:SetTextColor(hc and 0.82 or 0.66, hc and 0.86 or 0.71, hc and 0.92 or 0.78)
   end
-
-  SetButtonEnabled(card.needBtn, roll.canNeed == true, roll.reasonNeed)
-  SetButtonEnabled(card.greedBtn, roll.canGreed == true, roll.reasonGreed)
-  SetButtonEnabled(card.passBtn, true, 0)
 
   local showKeys = isNext and bindsActive
   local _, needKey = LootRoll.GetBind("need")
   local _, greedKey = LootRoll.GetBind("greed")
   local _, passKey = LootRoll.GetBind("pass")
-  UpdateButtonKeyBadge(card.needBtn, showKeys, needKey)
-  UpdateButtonKeyBadge(card.greedBtn, showKeys, greedKey)
-  UpdateButtonKeyBadge(card.passBtn, showKeys, passKey)
+
+  LayoutActionButtonInternals(card.needBtn, m, showKeys, needKey)
+  LayoutActionButtonInternals(card.greedBtn, m, showKeys, greedKey)
+  LayoutActionButtonInternals(card.passBtn, m, showKeys, passKey)
+
+  SetButtonEnabled(card.needBtn, roll.canNeed == true, roll.reasonNeed, roll)
+  SetButtonEnabled(card.greedBtn, roll.canGreed == true, roll.reasonGreed, roll)
+  SetButtonEnabled(card.passBtn, true, 0, roll)
 
   local leftMs
   if roll.preview then
@@ -1689,15 +2491,38 @@ local function PopulateCard(card, roll, m, queueIndex, queueTotal)
   UpdateCardTimerVisual(card, leftMs, roll.durationMs or 60000)
 end
 
+local function SyncCardButtonsGrace(card, roll)
+  SyncButtonAlpha(card.needBtn, roll)
+  SyncButtonAlpha(card.greedBtn, roll)
+  SyncButtonAlpha(card.passBtn, roll)
+end
+
+local function IsConfirmPopupVisible(rollID)
+  local findVis = _G and _G.StaticPopup_FindVisible
+  if type(findVis) == "function" then
+    return Read(findVis, "CONFIRM_LOOT_ROLL", rollID) ~= nil
+  end
+  if type(StaticPopup_Visible) == "function" then
+    return Read(StaticPopup_Visible, "CONFIRM_LOOT_ROLL") ~= nil
+  end
+  return false
+end
+
+local function HasConfirmPopupCheck()
+  return (_G and type(_G.StaticPopup_FindVisible) == "function")
+    or type(StaticPopup_Visible) == "function"
+end
+
 local function OnAnchorUpdate()
   local queue, isPreview = CurrentQueue()
-  if #queue == 0 then
+  local total = #queue
+  if total == 0 then
     StopUpdates()
     return
   end
   local nowClock = Clock()
-  local expiredAny = false
-  for i = #queue, 1, -1 do
+  local expCount = 0
+  for i = 1, total do
     local roll = queue[i]
     local leftMs
     if isPreview then
@@ -1712,45 +2537,63 @@ local function OnAnchorUpdate()
         end
       end
     end
+    frameLeftMs[i] = leftMs
     if leftMs <= 0 then
-      if not isPreview then
-        hijacked[roll.rollID] = nil
-        activeByID[roll.rollID] = nil
-      end
-      table.remove(queue, i)
-      expiredAny = true
+      expCount = expCount + 1
+      expiredIDs[expCount] = roll.rollID
     end
   end
-  if expiredAny then
+  if expCount > 0 then
     if isPreview then
+      for i = total, 1, -1 do
+        if (frameLeftMs[i] or 0) <= 0 then
+          table.remove(queue, i)
+        end
+      end
       if SyncPreviewBar then SyncPreviewBar() end
+      LayoutCards()
     else
-      SyncBlizzardContainer()
+      -- Route live roll expiry through FinishRoll so history, BoP popups, and container stay clean.
+      for i = 1, expCount do
+        FinishRoll(expiredIDs[i])
+      end
     end
-    LayoutCards()
     return
   end
-  local limit = math.min(#queue, MaxVisible())
+
+  local limit = math.min(total, MaxVisible())
+  local hasStaticVisible = HasConfirmPopupCheck()
   for i = 1, limit do
     local card = cardPool[i]
     local roll = queue[i]
     if card and roll and card:IsShown() then
-      local leftMs
-      if isPreview then
-        leftMs = math.max(0, (roll.endClock - nowClock) * 1000)
-      else
-        leftMs = ReadRollTimeLeftMs(roll.rollID)
-        if leftMs == nil then
-          leftMs = math.max(0, (roll.endClock - nowClock) * 1000)
+      UpdateCardTimerVisual(card, frameLeftMs[i] or 0, roll.durationMs or 60000)
+      if card.graceLocked and not IsInClickGrace(roll) then
+        card.graceLocked = false
+        SyncCardButtonsGrace(card, roll)
+      end
+      -- Detect cancelled BoP confirmation popup without tainting StaticPopupDialogs.
+      if roll.awaitingConfirm and hasStaticVisible then
+        local vis = IsConfirmPopupVisible(roll.rollID)
+        if vis then
+          roll.confirmPopupSeen = true
+        elseif roll.confirmPopupSeen then
+          roll.awaitingConfirm = nil
+          roll.confirmPopupSeen = nil
+          roll.confirming = nil
+          roll.pendingChoice = nil
+          card.subText:SetText(roll.subline or "")
+          local hc = IsHighContrast()
+          card.subText:SetTextColor(hc and 0.82 or 0.66, hc and 0.86 or 0.71, hc and 0.92 or 0.78)
         end
       end
-      UpdateCardTimerVisual(card, leftMs, roll.durationMs or 60000)
     end
   end
 end
 
 StopUpdates = function()
   if anchor then
+    ForwardDragStop(false)
     anchor:SetScript("OnUpdate", nil)
     if anchor.EnableMouse then anchor:EnableMouse(false) end
     if anchor.EnableMouseWheel then anchor:EnableMouseWheel(false) end
@@ -1769,6 +2612,8 @@ end
 
 LayoutCards = function()
   local queue = CurrentQueue()
+  local limit = MaxVisible()
+  local visible = math.min(#queue, limit)
   local m = CardMetrics()
   if anchor then anchor:SetSize(m.cardW, m.cardH) end
   if #queue == 0 then
@@ -1783,10 +2628,7 @@ LayoutCards = function()
     and ((Helper.Unlock.Active and Helper.Unlock.Active()) or (Helper.Unlock.Previewing and Helper.Unlock.Previewing()))
   if not unlockHiding and anchor.SetAlpha then anchor:SetAlpha(1) end
 
-  local limit = MaxVisible()
-  local visible = math.min(#queue, limit)
   local grow = GrowDirection()
-
   for i = 1, visible do
     local card = GetCard(i)
     PopulateCard(card, queue[i], m, i, #queue)
@@ -1810,8 +2652,19 @@ LayoutCards = function()
 
   local extra = #queue - visible
   if extra > 0 then
-    overflowBanner:SetSize(m.cardW, m.s <= 36 and 20 or 24)
-    ApplyFont(overflowBanner.text, math.max(10, m.queueFont + 1))
+    overflowBanner:SetSize(m.cardW, m.hc and (m.s <= 36 and 22 or 26) or 26)
+    if not m.hc and overflowBanner.modBg then
+      overflowBanner.modBg:Show()
+      overflowBanner.modBorder:Show()
+      overflowBanner.bg:Hide()
+      overflowBanner.setBorderShown(false)
+    else
+      if overflowBanner.modBg then overflowBanner.modBg:Hide() end
+      if overflowBanner.modBorder then overflowBanner.modBorder:Hide() end
+      overflowBanner.bg:Show()
+      overflowBanner.setBorderShown(true)
+    end
+    ApplyFont(overflowBanner.text, math.max(10, m.queueFont + 1), m.hc)
     overflowBanner.text:SetText(("+%d more %s waiting"):format(extra, extra == 1 and "item" or "items"))
     overflowBanner:ClearAllPoints()
     if grow == "down" then
@@ -1828,11 +2681,10 @@ LayoutCards = function()
   anchor:SetScript("OnUpdate", OnAnchorUpdate)
 end
 
--- Live roll lifecycle -------------------------------------------------------------------------------------
+-- Live roll lifecycle (works everywhere; history tracks dungeons & raids only) ----------------------------
 
 local function IngestRoll(rollID, eventRollTime)
   if not settings or not settings.enabled then return false end
-  if not InPartyDungeon() then return false end
   if type(rollID) ~= "number" then return false end
 
   if LootRoll.IsPreviewing() then
@@ -1844,10 +2696,56 @@ local function IngestRoll(rollID, eventRollTime)
   local info = ReadRollItemInfo(rollID)
   if not info then return false end
   local link = Read(GetLootRollItemLink, rollID)
+  local itemID = ItemIDOf(link)
   local durationMs = ReadRollDurationMs(rollID, eventRollTime)
   local leftMs = ReadRollTimeLeftMs(rollID) or durationMs
 
   local existing = activeByID[rollID]
+  local skippedAutoGreed = false
+  if not existing and not autoRolledIDs[rollID] and itemID then
+    local rule = LootRoll.GetAutoRule(itemID)
+    if rule == "pass" or (rule == "greed" and info.canGreed == true) then
+      local roll = {
+        rollID = rollID,
+        texture = info.texture,
+        name = info.name,
+        count = info.count,
+        quality = info.quality,
+        bop = info.bop,
+        canNeed = info.canNeed,
+        canGreed = info.canGreed,
+        reasonNeed = info.reasonNeed,
+        reasonGreed = info.reasonGreed,
+        link = link,
+        itemID = itemID,
+        subline = ItemSubline(link, info.bop),
+        durationMs = durationMs,
+        spawnClock = Clock(),
+        endClock = Clock() + (leftMs / 1000),
+        autoRolled = rule,
+        autoHidden = true,
+        pendingChoice = rule,
+      }
+      activeByID[rollID] = roll
+      hijacked[rollID] = true
+      autoRolledIDs[rollID] = true
+      local entry = RecordHistoryStart(roll)
+      if entry then entry.autoRolled = rule end
+      SuppressBlizzardFrames()
+      if type(RollOnLoot) == "function" then
+        pcall(RollOnLoot, rollID, rule == "greed" and 2 or 0)
+      end
+      if ShouldReportChat() then
+        Helper.Print(("Loot rolls: Auto-%s %s."):format(
+          rule == "greed" and "Greeded" or "Passed",
+          link or info.name or ("Item #" .. tostring(itemID))))
+      end
+      return true
+    elseif rule == "greed" then
+      skippedAutoGreed = true
+    end
+  end
+
   if existing then
     existing.texture = info.texture
     existing.name = info.name
@@ -1861,6 +2759,10 @@ local function IngestRoll(rollID, eventRollTime)
     existing.link = link or existing.link
     existing.subline = ItemSubline(existing.link, existing.bop)
   else
+    local baseSub = ItemSubline(link, info.bop)
+    local subline = skippedAutoGreed
+      and ((baseSub ~= "" and (baseSub .. "  ·  ") or "") .. "Auto-Greed skipped (Greed unavailable)")
+      or baseSub
     local roll = {
       rollID = rollID,
       texture = info.texture,
@@ -1873,9 +2775,10 @@ local function IngestRoll(rollID, eventRollTime)
       reasonNeed = info.reasonNeed,
       reasonGreed = info.reasonGreed,
       link = link,
-      itemID = ItemIDOf(link),
-      subline = ItemSubline(link, info.bop),
+      itemID = itemID,
+      subline = subline,
       durationMs = durationMs,
+      spawnClock = Clock(),
       endClock = Clock() + (leftMs / 1000),
     }
     activeRolls[#activeRolls + 1] = roll
@@ -1889,9 +2792,13 @@ local function IngestRoll(rollID, eventRollTime)
   return true
 end
 
-local function FinishRoll(rollID)
+FinishRoll = function(rollID)
   local roll = activeByID[rollID]
   hijacked[rollID] = nil
+  autoRolledIDs[rollID] = nil
+  if rollID ~= nil then
+    HideConfirmPopups(rollID)
+  end
   if not roll then return end
   activeByID[rollID] = nil
   for i = #activeRolls, 1, -1 do
@@ -1902,7 +2809,7 @@ local function FinishRoll(rollID)
   end
   local entry = FindHistoryByRollID(rollID)
   if entry and not entry.myChoice then
-    if roll.pendingChoice then
+    if roll.pendingChoice and not roll.awaitingConfirm then
       UpsertPartyRoll(entry, PlayerName(), roll.pendingChoice, nil, true)
     else
       UpsertPartyRoll(entry, PlayerName(), "autopass", nil, true)
@@ -1914,18 +2821,29 @@ local function FinishRoll(rollID)
 end
 
 local function FinishAllRolls()
-  if #activeRolls == 0 then
+  local seen, ids = {}, {}
+  for i = 1, #activeRolls do
+    local id = activeRolls[i].rollID
+    if id ~= nil and not seen[id] then
+      seen[id] = true
+      ids[#ids + 1] = id
+    end
+  end
+  for id in pairs(activeByID) do
+    if not seen[id] then
+      seen[id] = true
+      ids[#ids + 1] = id
+    end
+  end
+  if #ids == 0 then
     SyncBlizzardContainer()
     return
   end
-  local ids = {}
-  for i = 1, #activeRolls do ids[i] = activeRolls[i].rollID end
   for i = 1, #ids do FinishRoll(ids[i]) end
 end
 
 local function RecoverActiveRolls()
   if not settings or not settings.enabled then return end
-  if not InPartyDungeon() then return end
   if type(GetActiveLootRollIDs) ~= "function" then return end
   local ok, list = pcall(GetActiveLootRollIDs)
   if not ok or type(list) ~= "table" then return end
@@ -1941,42 +2859,43 @@ local function ReleaseAllToBlizzard()
     snapshot[i] = activeRolls[i]
   end
   for k in pairs(hijacked) do hijacked[k] = nil end
+  for k in pairs(autoRolledIDs) do autoRolledIDs[k] = nil end
   for k in pairs(activeByID) do activeByID[k] = nil end
   for i = #activeRolls, 1, -1 do activeRolls[i] = nil end
   containerSuppressed = false
-  if GroupLootContainer and GroupLootContainer.EnableMouse and not IsProtectedInCombat(GroupLootContainer) then
-    pcall(GroupLootContainer.EnableMouse, GroupLootContainer, true)
-  end
+  RestoreContainerMouse()
   RestoreFallbackFrames()
   LayoutCards()
-  if type(GroupLootFrame_OpenNewFrame) == "function" then
+  local reopenFn = (type(GroupLootContainer_AddRoll) == "function" and GroupLootContainer_AddRoll)
+    or (type(GroupLootContainer_OpenNewFrame) == "function" and GroupLootContainer_OpenNewFrame)
+  if reopenFn then
     for _, roll in ipairs(snapshot) do
       local leftMs = ReadRollTimeLeftMs(roll.rollID)
       if leftMs and leftMs > 0 then
-        pcall(GroupLootFrame_OpenNewFrame, roll.rollID, roll.durationMs or leftMs)
+        pcall(reopenFn, roll.rollID, roll.durationMs or leftMs)
       end
     end
   end
 end
 
-local function SyncDungeonState(recover)
+local function SyncInstanceState(recover)
   if not settings or not settings.enabled then return end
-  local inDungeon, dungeonName, mapID = InPartyDungeon()
-  if inDungeon then
-    EnsureDungeonHistory(dungeonName, mapID)
-    if recover then RecoverActiveRolls() end
+  local inTracked, instanceName, mapID = InTrackedInstance()
+  if inTracked then
+    EnsureInstanceHistory(instanceName, mapID)
   else
     local h = settings.history
     if type(h) == "table" and h.dungeon and h.outsideAt == nil then
       h.outsideAt = Now()
     end
   end
+  if recover then RecoverActiveRolls() end
 end
 
 -- Public API ----------------------------------------------------------------------------------------------
 
 function LootRoll.InDungeon()
-  return InPartyDungeon()
+  return InTrackedInstance()
 end
 
 function LootRoll.ActiveCount()
@@ -2011,12 +2930,17 @@ function LootRoll.RollNext(kind)
     end
     return false
   end
-
   if isPreview then
     DismissPreview(roll.rollID)
     return true
   end
 
+  if kind == "pass" then
+    roll.confirming = nil
+    roll.awaitingConfirm = nil
+    roll.confirmPopupSeen = nil
+    HideConfirmPopups(roll.rollID)
+  end
   roll.pendingChoice = kind
   if type(RollOnLoot) == "function" then
     pcall(RollOnLoot, roll.rollID, style.rollType)
@@ -2035,9 +2959,9 @@ end
 
 function LootRoll.ClearHistory()
   if not settings then return end
-  local inDungeon, dungeonName, mapID = InPartyDungeon()
-  if inDungeon then
-    settings.history = { dungeon = dungeonName, mapID = mapID, startedAt = Now(), items = {}, runs = {} }
+  local inTracked, instanceName, mapID = InTrackedInstance()
+  if inTracked then
+    settings.history = { dungeon = instanceName, mapID = mapID, startedAt = Now(), items = {}, runs = {} }
   else
     settings.history = { items = {}, runs = {} }
   end
@@ -2058,7 +2982,8 @@ local function FillPreviewSamples()
       texture = "Interface\\Icons\\INV_Chest_Chain_07",
       name = "Tunic of Westfall",
       count = 1, quality = 3, bop = true,
-      canNeed = true, canGreed = true, reasonNeed = 0, reasonGreed = 0,
+      canNeed = true, canGreed = true,
+      reasonNeed = 0, reasonGreed = 0,
       subline = "Leather  ·  Chest  ·  Bind on Pickup",
       durationMs = 60000, endClock = now + 60,
     },
@@ -2067,7 +2992,8 @@ local function FillPreviewSamples()
       texture = "Interface\\Icons\\INV_Sword_04",
       name = "Cruel Barb",
       count = 1, quality = 3, bop = true,
-      canNeed = false, canGreed = true, reasonNeed = 1, reasonGreed = 0,
+      canNeed = false, canGreed = true,
+      reasonNeed = 1, reasonGreed = 0,
       subline = "Sword  ·  One-Hand  ·  Bind on Pickup",
       durationMs = 60000, endClock = now + 52,
     },
@@ -2076,7 +3002,8 @@ local function FillPreviewSamples()
       texture = "Interface\\Icons\\INV_Jewelry_Ring_03",
       name = "Lavishly Jeweled Ring",
       count = 1, quality = 3, bop = true,
-      canNeed = true, canGreed = true, reasonNeed = 0, reasonGreed = 0,
+      canNeed = true, canGreed = true,
+      reasonNeed = 0, reasonGreed = 0,
       subline = "Finger  ·  Bind on Pickup",
       durationMs = 60000, endClock = now + 44,
     },
@@ -2085,14 +3012,15 @@ local function FillPreviewSamples()
       texture = "Interface\\Icons\\INV_Scroll_03",
       name = "Pattern: Deviate Scale Belt",
       count = 1, quality = 2, bop = false,
-      canNeed = true, canGreed = true, reasonNeed = 0, reasonGreed = 0,
+      canNeed = true, canGreed = true,
+      reasonNeed = 0, reasonGreed = 0,
       subline = "Leatherworking",
       durationMs = 60000, endClock = now + 38,
     },
   }
 end
 
-local function SetPref(key, value, label)
+SetPref = function(key, value, label)
   if not settings then return end
   if Helper.Store and type(Helper.Store.Set) == "function" then
     Helper.Store.Set("lootRoll", key, value, label)
@@ -2168,9 +3096,9 @@ local function MakePreviewSlider(parent, labelText, low, high, step, onChange)
   else
     SetSolid(fill, 0.16, 0.76, 0.52, 1)
   end
-  fill:SetPoint("TOPLEFT", rail, "TOPLEFT")
-  fill:SetPoint("BOTTOMLEFT", rail, "BOTTOMLEFT")
+  fill:SetPoint("LEFT", rail, "LEFT")
   fill:SetPoint("RIGHT", thumb, "CENTER")
+  fill:SetHeight(6)
 
   s:SetScript("OnValueChanged", function(_, raw)
     if syncingBar then return end
@@ -2191,6 +3119,7 @@ SyncPreviewBar = function()
   local sz = ButtonSize()
   local mv = MaxVisible()
   local dir = GrowDirection()
+  local hc = IsHighContrast()
   if math.abs((previewBar.sizeSlider.slider:GetValue() or 0) - sz) > 0.01 then
     previewBar.sizeSlider.slider:SetValue(sz)
   end
@@ -2200,10 +3129,16 @@ SyncPreviewBar = function()
   end
   previewBar.maxSlider.valueText:SetText(tostring(mv))
   previewBar.growBtn.label:SetText(dir == "down" and "Stack: Down" or "Stack: Up")
+  if previewBar.contrastBtn then
+    previewBar.contrastBtn.label:SetText(hc and "Style: High Contrast" or "Style: Modern")
+    if Helper.Widgets and Helper.Widgets.Style then
+      Helper.Widgets.Style(previewBar.contrastBtn, hc and "info" or nil)
+    end
+  end
   if #previewRolls == 0 then
     previewBar.hint:SetText("All 4 sample rolls finished — click Refill to test again or Done to return.")
   else
-    previewBar.hint:SetText("Drag any roll card to move · Click buttons or press keybinds to test queue · Esc closes")
+    previewBar.hint:SetText("Drag any roll card to move · Toggle Modern / High Contrast live · Esc closes")
   end
   syncingBar = false
 end
@@ -2213,14 +3148,22 @@ local function EnsurePreviewBar()
   local W = Helper.Widgets
   local bar = CreateFrame("Frame", "ReadyToWorkLootRollPreviewBar", UIParent)
   bar:SetFrameStrata("FULLSCREEN_DIALOG")
-  bar:SetSize(580, 120)
+  bar:SetSize(640, 122)
   bar:SetPoint("TOP", UIParent, "TOP", 0, -28)
   bar:SetMovable(true)
   bar:SetClampedToScreen(true)
   bar:EnableMouse(true)
   bar:RegisterForDrag("LeftButton")
-  bar:SetScript("OnDragStart", function(self) self:StartMoving() end)
-  bar:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
+  bar:SetScript("OnDragStart", function(self)
+    self.moving = true
+    self:StartMoving()
+  end)
+  bar:SetScript("OnDragStop", function(self)
+    if self.moving then
+      self.moving = nil
+      self:StopMovingOrSizing()
+    end
+  end)
 
   if W and W.Shadow and W.Surface then
     W.Shadow(bar, 14, 0.52)
@@ -2243,17 +3186,17 @@ local function EnsurePreviewBar()
   if hint.SetWordWrap then hint:SetWordWrap(false) end
   bar.hint = hint
 
-  local doneBtn = MakePreviewButton(bar, "Done", "primary", 68, 26)
+  local doneBtn = MakePreviewButton(bar, "Done", "primary", 64, 26)
   doneBtn:SetPoint("TOPRIGHT", -14, -12)
   doneBtn:SetScript("OnClick", function() LootRoll.HidePreview() end)
   bar.doneBtn = doneBtn
 
-  local resetBtn = MakePreviewButton(bar, "Reset pos", nil, 80, 26)
+  local resetBtn = MakePreviewButton(bar, "Reset pos", nil, 76, 26)
   resetBtn:SetPoint("RIGHT", doneBtn, "LEFT", -6, 0)
   resetBtn:SetScript("OnClick", function() LootRoll.ResetPosition() end)
   bar.resetBtn = resetBtn
 
-  local refillBtn = MakePreviewButton(bar, "Refill", nil, 64, 26)
+  local refillBtn = MakePreviewButton(bar, "Refill", nil, 56, 26)
   refillBtn:SetPoint("RIGHT", resetBtn, "LEFT", -6, 0)
   refillBtn:SetScript("OnClick", function()
     FillPreviewSamples()
@@ -2262,7 +3205,7 @@ local function EnsurePreviewBar()
   end)
   bar.refillBtn = refillBtn
 
-  local growBtn = MakePreviewButton(bar, "Stack: Up", nil, 96, 26)
+  local growBtn = MakePreviewButton(bar, "Stack: Up", nil, 88, 26)
   growBtn:SetPoint("RIGHT", refillBtn, "LEFT", -6, 0)
   growBtn:SetScript("OnClick", function()
     local nextDir = GrowDirection() == "down" and "up" or "down"
@@ -2271,6 +3214,14 @@ local function EnsurePreviewBar()
   end)
   bar.growBtn = growBtn
 
+  local contrastBtn = MakePreviewButton(bar, "Style: Modern", nil, 134, 26)
+  contrastBtn:SetPoint("RIGHT", growBtn, "LEFT", -6, 0)
+  contrastBtn:SetScript("OnClick", function()
+    SetPref("highContrast", not IsHighContrast(), "High-contrast mode")
+    SyncPreviewBar()
+  end)
+  bar.contrastBtn = contrastBtn
+
   local sizeSlider = MakePreviewSlider(bar, "Roll button size", MIN_BTN_SIZE, MAX_BTN_SIZE, 4, function(val)
     if val ~= ButtonSize() then
       SetPref("buttonSize", val, "Roll button size")
@@ -2278,7 +3229,7 @@ local function EnsurePreviewBar()
     if previewBar then previewBar.sizeSlider.valueText:SetText(("%dpx"):format(val)) end
   end)
   sizeSlider:SetPoint("BOTTOMLEFT", 16, 12)
-  sizeSlider:SetWidth(264)
+  sizeSlider:SetWidth(292)
   bar.sizeSlider = sizeSlider
 
   local maxSlider = MakePreviewSlider(bar, "Visible roll cards", MIN_VISIBLE, MAX_VISIBLE, 1, function(val)
@@ -2288,11 +3239,15 @@ local function EnsurePreviewBar()
     if previewBar then previewBar.maxSlider.valueText:SetText(tostring(val)) end
   end)
   maxSlider:SetPoint("BOTTOMRIGHT", -16, 12)
-  maxSlider:SetWidth(264)
+  maxSlider:SetWidth(292)
   bar.maxSlider = maxSlider
 
   bar:Hide()
-  bar:SetScript("OnHide", function()
+  bar:SetScript("OnHide", function(self)
+    if self.moving then
+      self.moving = nil
+      self:StopMovingOrSizing()
+    end
     if not hidingPreviewBar and previewActive then
       LootRoll.HidePreview()
     end
@@ -2328,7 +3283,7 @@ end
 
 function LootRoll.Preview(onStop)
   if #activeRolls > 0 then
-    Helper.Print("Cannot preview while live dungeon rolls are open.")
+    Helper.Print("Cannot preview while live loot rolls are open.")
     return false
   end
   previewActive = true
@@ -2342,8 +3297,600 @@ function LootRoll.Preview(onStop)
   return true
 end
 
+-- Pop-out Auto-roll Rules Manager (O(1) 10-row pagination, Search, Filters, Bag/History pickers) ----------
+
+local RULES_PAGE_SIZE = 10
+local rulesWin
+local rulesFilter = "all"     -- "all" | "greed" | "pass"
+local rulesSearch = ""
+local rulesPage = 1
+local rulesPicker = nil       -- nil | "bags" | "history"
+local rulesConfirmClear = false
+local rulesCurrentMatches = {}
+
+local function StyleMgrButton(btn, active, danger)
+  local W = Helper.Widgets
+  if W and W.Style then
+    W.Style(btn, danger and "danger" or (active and "primary" or nil))
+    return
+  end
+  if btn.bg then
+    if danger then
+      SetSolid(btn.bg, 0.34, 0.10, 0.12, 0.96)
+    elseif active then
+      SetSolid(btn.bg, 0.10, 0.32, 0.24, 0.96)
+    else
+      SetSolid(btn.bg, 0.12, 0.14, 0.18, 0.96)
+    end
+  end
+end
+
+local function MakeMgrButton(parent, text, style, w, h)
+  local W = Helper.Widgets
+  local btn
+  if W and W.Button then
+    btn = W.Button(parent, text, style)
+  else
+    btn = CreateFrame("Button", nil, parent)
+    btn.bg = btn:CreateTexture(nil, "BACKGROUND")
+    btn.bg:SetAllPoints()
+    SetSolid(btn.bg, 0.12, 0.14, 0.18, 0.96)
+    btn.setBorder = MakeBorder(btn, 1)
+    btn.setBorder(1, 1, 1, 0.18)
+    btn.label = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    btn.label:SetPoint("CENTER")
+    btn.label:SetText(text or "")
+  end
+  btn:SetSize(w, h)
+  return btn
+end
+
+local function MatchesSearch(name, label, itemID, needle)
+  if needle == "" then return true end
+  if tostring(itemID or ""):find(needle, 1, true) then return true end
+  local plain = (type(label) == "string" and (label:match("|h%[(.-)%]|h") or label)) or name or ""
+  if plain:lower():find(needle, 1, true) then return true end
+  if type(name) == "string" and name:lower():find(needle, 1, true) then return true end
+  return false
+end
+
+local function BuildPickerEntries(kind)
+  local list = {}
+  if kind == "bags" then
+    for id, link in pairs(LootRoll.BagItems()) do
+      local plain = link:match("|h%[(.-)%]|h") or link
+      local icon = (C_Item and type(C_Item.GetItemIconByID) == "function" and Read(C_Item.GetItemIconByID, id))
+        or FALLBACK_ICON
+      list[#list + 1] = { itemID = id, name = plain, label = link, sort = plain:lower(), icon = icon }
+    end
+    table.sort(list, function(a, b)
+      if a.sort ~= b.sort then return a.sort < b.sort end
+      return a.itemID < b.itemID
+    end)
+  elseif kind == "history" then
+    for _, item in ipairs(LootRoll.HistoryItems()) do
+      local plain = item.link:match("|h%[(.-)%]|h") or item.name or ("Item #" .. tostring(item.itemID))
+      list[#list + 1] = {
+        itemID = item.itemID,
+        name = plain,
+        label = item.link,
+        sort = plain:lower(),
+        icon = item.icon or FALLBACK_ICON,
+      }
+    end
+  end
+  return list
+end
+
+local function RefreshRulesManagerUI()
+  if not (rulesWin and rulesWin:IsShown()) then return end
+  local allRules = LootRoll.AutoRules()
+  local totalCount, greedCount, passCount = #allRules, 0, 0
+  for i = 1, totalCount do
+    if allRules[i].action == "greed" then greedCount = greedCount + 1
+    elseif allRules[i].action == "pass" then passCount = passCount + 1 end
+  end
+
+  rulesWin.subtitle:SetText(("Per-character  ·  %d saved (%d Greed  ·  %d Pass)"):format(
+    totalCount, greedCount, passCount))
+
+  rulesWin.allPill.label:SetText(("All (%d)"):format(totalCount))
+  rulesWin.greedPill.label:SetText(("Greed (%d)"):format(greedCount))
+  rulesWin.passPill.label:SetText(("Pass (%d)"):format(passCount))
+  StyleMgrButton(rulesWin.allPill, rulesPicker == nil and rulesFilter == "all", false)
+  StyleMgrButton(rulesWin.greedPill, rulesPicker == nil and rulesFilter == "greed", false)
+  StyleMgrButton(rulesWin.passPill, rulesPicker == nil and rulesFilter == "pass", false)
+
+  rulesWin.pickBagsBtn.label:SetText(rulesPicker == "bags" and "Back to rules" or "+ From bags")
+  rulesWin.pickHistBtn.label:SetText(rulesPicker == "history" and "Back to rules" or "+ From history")
+  StyleMgrButton(rulesWin.pickBagsBtn, rulesPicker == "bags", false)
+  StyleMgrButton(rulesWin.pickHistBtn, rulesPicker == "history", false)
+
+  local needle = (rulesSearch or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+  local source = rulesPicker and BuildPickerEntries(rulesPicker) or allRules
+  local matches = {}
+  for i = 1, #source do
+    local rec = source[i]
+    local filterOk = (rulesPicker ~= nil) or (rulesFilter == "all") or (rec.action == rulesFilter)
+    if filterOk and MatchesSearch(rec.name, rec.label, rec.itemID, needle) then
+      matches[#matches + 1] = rec
+    end
+  end
+  rulesCurrentMatches = matches
+
+  local totalPages = math.max(1, math.ceil(#matches / RULES_PAGE_SIZE))
+  if rulesPage > totalPages then rulesPage = totalPages end
+  if rulesPage < 1 then rulesPage = 1 end
+
+  local startIdx = (rulesPage - 1) * RULES_PAGE_SIZE + 1
+  local inPicker = rulesPicker ~= nil
+  for i = 1, RULES_PAGE_SIZE do
+    local row = rulesWin.rows[i]
+    local rec = matches[startIdx + i - 1]
+    if rec then
+      row.record = rec
+      row.icon:SetTexture(rec.icon or FALLBACK_ICON)
+      row.name:SetText(rec.label or rec.name)
+      if inPicker then
+        row.modeBtn:Hide()
+        row.removeBtn:Hide()
+        row.addGreedBtn:Show()
+        row.addPassBtn:Show()
+      else
+        row.addGreedBtn:Hide()
+        row.addPassBtn:Hide()
+        row.modeBtn:Show()
+        row.removeBtn:Show()
+        local isGreed = rec.action == "greed"
+        row.modeBtn.label:SetText(isGreed and "Greed" or "Pass")
+        if row.modeBtn.label.SetTextColor then
+          if isGreed then
+            row.modeBtn.label:SetTextColor(1.0, 0.86, 0.34, 1)
+          else
+            row.modeBtn.label:SetTextColor(0.98, 0.48, 0.50, 1)
+          end
+        end
+      end
+      row:Show()
+    else
+      row.record = nil
+      row:Hide()
+    end
+  end
+
+  if #matches == 0 then
+    if inPicker then
+      rulesWin.emptyText:SetText(rulesPicker == "bags"
+        and "No unconfigured items found in your bags."
+        or "No unconfigured items found in your recent roll history.")
+    elseif totalCount == 0 then
+      rulesWin.emptyText:SetText("No auto-roll rules yet. Shift-click Auto (Greed) or Alt-click Auto (Pass) on any roll card, drop an item above, or pick from bags/history.")
+    else
+      rulesWin.emptyText:SetText("No rules match your current search or filter.")
+    end
+    rulesWin.emptyText:Show()
+  else
+    rulesWin.emptyText:Hide()
+  end
+
+  local canClear = (not inPicker) and (#matches > 0)
+  rulesWin.clearBtn:SetShown(not inPicker)
+  if rulesWin.clearBtn.SetEnabled then rulesWin.clearBtn:SetEnabled(canClear) end
+  rulesWin.clearBtn:SetAlpha(canClear and 1 or 0.42)
+  if rulesConfirmClear and canClear then
+    rulesWin.clearBtn.label:SetText("Confirm clear?")
+    StyleMgrButton(rulesWin.clearBtn, false, true)
+  else
+    rulesConfirmClear = false
+    local filtered = (rulesFilter ~= "all") or (needle ~= "")
+    rulesWin.clearBtn.label:SetText(filtered and ("Clear shown (%d)"):format(#matches) or "Clear all")
+    StyleMgrButton(rulesWin.clearBtn, false, false)
+  end
+
+  rulesWin.pageText:SetText(("Page %d / %d"):format(rulesPage, totalPages))
+  local hasPrev = rulesPage > 1
+  local hasNext = rulesPage < totalPages
+  if rulesWin.prevBtn.SetEnabled then rulesWin.prevBtn:SetEnabled(hasPrev) end
+  if rulesWin.nextBtn.SetEnabled then rulesWin.nextBtn:SetEnabled(hasNext) end
+  rulesWin.prevBtn:SetAlpha(hasPrev and 1 or 0.42)
+  rulesWin.nextBtn:SetAlpha(hasNext and 1 or 0.42)
+end
+
+local RULES_MANAGER_STRATA = "FULLSCREEN_DIALOG"
+
+local function EnsureRulesManager()
+  if rulesWin then return rulesWin end
+  local W = Helper.Widgets
+  local win = CreateFrame("Frame", "ReadyToWorkLootRollRulesWindow", UIParent)
+  win:SetSize(560, 560)
+  win:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+  win:SetFrameStrata(RULES_MANAGER_STRATA)
+  win:SetToplevel(true)
+  win:SetFrameLevel(20)
+  win:EnableMouse(true)
+  win:SetMovable(true)
+  win:SetClampedToScreen(true)
+  win:RegisterForDrag("LeftButton")
+  win:SetScript("OnDragStart", function(self)
+    if IsProtectedInCombat(self) then return end
+    self.moving = true
+    self:StartMoving()
+  end)
+  win:SetScript("OnDragStop", function(self)
+    if not self.moving then return end
+    self.moving = nil
+    self:StopMovingOrSizing()
+  end)
+  win:SetScript("OnHide", function(self)
+    if self.moving then
+      self.moving = nil
+      self:StopMovingOrSizing()
+    end
+    rulesConfirmClear = false
+  end)
+
+  if W and W.Shadow then W.Shadow(win, 18, 0.58) end
+  if W and W.Surface then
+    W.Surface(win, "lg", W.colors.window, W.colors.borderStrong, "BACKGROUND", -1)
+    if W.TopSheen then W.TopSheen(win, 0.03) end
+  else
+    local bg = win:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints()
+    SetSolid(bg, 0.05, 0.06, 0.08, 0.98)
+    MakeBorder(win, 1)(1, 1, 1, 0.18)
+  end
+
+  if W and W.IconBadge then
+    local badge = W.IconBadge(win, "Interface\\Icons\\INV_Misc_Dice_01", 20, 32)
+    badge:SetPoint("TOPLEFT", 16, -12)
+  else
+    local icon = win:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(32, 32)
+    icon:SetPoint("TOPLEFT", 16, -12)
+    icon:SetTexture("Interface\\Icons\\INV_Misc_Dice_01")
+  end
+
+  local closeBtn = MakeMgrButton(win, "X", nil, 26, 26)
+  closeBtn:SetPoint("TOPRIGHT", -14, -14)
+  closeBtn:SetScript("OnClick", function() win:Hide() end)
+  win.closeBtn = closeBtn
+
+  win.title = (W and W.Font) and W.Font(win, "h1") or win:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  win.title:SetPoint("TOPLEFT", 56, -12)
+  win.title:SetPoint("TOPRIGHT", -50, -12)
+  win.title:SetHeight(18)
+  win.title:SetJustifyH("LEFT")
+  if win.title.SetWordWrap then win.title:SetWordWrap(false) end
+  win.title:SetText("Auto-roll rules")
+
+  win.subtitle = (W and W.Font) and W.Font(win, "dim") or win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.subtitle:SetPoint("TOPLEFT", 56, -32)
+  win.subtitle:SetPoint("TOPRIGHT", -50, -32)
+  win.subtitle:SetHeight(14)
+  win.subtitle:SetJustifyH("LEFT")
+  if win.subtitle.SetWordWrap then win.subtitle:SetWordWrap(false) end
+
+  local hdrLine = win:CreateTexture(nil, "ARTWORK")
+  SetSolid(hdrLine, 1, 1, 1, 0.08)
+  hdrLine:SetPoint("TOPLEFT", 16, -54)
+  hdrLine:SetPoint("TOPRIGHT", -16, -54)
+  hdrLine:SetHeight(1)
+
+  -- Row 1: Search box + All / Greed / Pass filter pills
+  win.passPill = MakeMgrButton(win, "Pass (0)", nil, 78, 28)
+  win.passPill:SetPoint("TOPRIGHT", -16, -64)
+  win.passPill:SetScript("OnClick", function()
+    rulesPicker = nil; rulesFilter = "pass"; rulesPage = 1; rulesConfirmClear = false
+    RefreshRulesManagerUI()
+  end)
+
+  win.greedPill = MakeMgrButton(win, "Greed (0)", nil, 84, 28)
+  win.greedPill:SetPoint("TOPRIGHT", win.passPill, "TOPLEFT", -6, 0)
+  win.greedPill:SetScript("OnClick", function()
+    rulesPicker = nil; rulesFilter = "greed"; rulesPage = 1; rulesConfirmClear = false
+    RefreshRulesManagerUI()
+  end)
+
+  win.allPill = MakeMgrButton(win, "All (0)", nil, 74, 28)
+  win.allPill:SetPoint("TOPRIGHT", win.greedPill, "TOPLEFT", -6, 0)
+  win.allPill:SetScript("OnClick", function()
+    rulesPicker = nil; rulesFilter = "all"; rulesPage = 1; rulesConfirmClear = false
+    RefreshRulesManagerUI()
+  end)
+
+  local searchBox
+  if W and W.Input then
+    searchBox = W.Input(win, "ReadyToWorkLootRollRulesSearch", "Search by name or item ID...")
+  else
+    searchBox = CreateFrame("EditBox", "ReadyToWorkLootRollRulesSearch", win)
+    if searchBox.SetAutoFocus then searchBox:SetAutoFocus(false) end
+    local sbg = searchBox:CreateTexture(nil, "BACKGROUND")
+    sbg:SetAllPoints()
+    SetSolid(sbg, 0.08, 0.09, 0.11, 0.96)
+  end
+  searchBox:SetPoint("TOPLEFT", 16, -64)
+  searchBox:SetPoint("TOPRIGHT", win.allPill, "TOPLEFT", -8, 0)
+  searchBox:SetHeight(28)
+  local onSearchChange = function(self)
+    rulesSearch = (self.GetText and self:GetText()) or ""
+    rulesPage = 1
+    rulesConfirmClear = false
+    RefreshRulesManagerUI()
+  end
+  if searchBox.HookScript then
+    searchBox:HookScript("OnTextChanged", onSearchChange)
+  else
+    searchBox:SetScript("OnTextChanged", onSearchChange)
+  end
+  searchBox.onClear = function()
+    rulesSearch = ""
+    rulesPage = 1
+    rulesConfirmClear = false
+    RefreshRulesManagerUI()
+  end
+  win.searchBox = searchBox
+
+  -- Row 2: Add strip (Drop target + From bags + From history)
+  win.pickHistBtn = MakeMgrButton(win, "+ From history", nil, 116, 28)
+  win.pickHistBtn:SetPoint("TOPRIGHT", -16, -100)
+  win.pickHistBtn:SetScript("OnClick", function()
+    if rulesPicker == "history" then rulesPicker = nil else rulesPicker = "history" end
+    rulesPage = 1; rulesConfirmClear = false
+    RefreshRulesManagerUI()
+  end)
+
+  win.pickBagsBtn = MakeMgrButton(win, "+ From bags", nil, 104, 28)
+  win.pickBagsBtn:SetPoint("TOPRIGHT", win.pickHistBtn, "TOPLEFT", -6, 0)
+  win.pickBagsBtn:SetScript("OnClick", function()
+    if rulesPicker == "bags" then rulesPicker = nil else rulesPicker = "bags" end
+    rulesPage = 1; rulesConfirmClear = false
+    RefreshRulesManagerUI()
+  end)
+
+  local drop = CreateFrame("Button", nil, win)
+  drop:SetPoint("TOPLEFT", 16, -100)
+  drop:SetPoint("TOPRIGHT", win.pickBagsBtn, "TOPLEFT", -8, 0)
+  drop:SetHeight(28)
+  if W and W.Surface then
+    W.Surface(drop, "md", { 0.068, 0.074, 0.088, 1 }, W.colors.accentBorder)
+    if W.Highlight then W.Highlight(drop, "md") end
+  else
+    local dbg = drop:CreateTexture(nil, "BACKGROUND")
+    dbg:SetAllPoints()
+    SetSolid(dbg, 0.07, 0.08, 0.10, 0.96)
+    MakeBorder(drop, 1)(0.20, 0.80, 0.56, 0.55)
+  end
+  drop.label = (W and W.Font) and W.Font(drop, "dim") or drop:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  drop.label:SetPoint("LEFT", 10, 0)
+  drop.label:SetPoint("RIGHT", -10, 0)
+  drop.label:SetHeight(16)
+  drop.label:SetJustifyH("LEFT")
+  if drop.label.SetWordWrap then drop.label:SetWordWrap(false) end
+  drop.label:SetText("Drop a bag item here to add Auto-Greed")
+  drop:SetScript("OnReceiveDrag", function()
+    if LootRoll.DropBagItem("greed") then RefreshRulesManagerUI() end
+  end)
+  drop:SetScript("OnClick", function()
+    if GetCursorInfo and GetCursorInfo() == "item" and LootRoll.DropBagItem("greed") then
+      RefreshRulesManagerUI()
+    end
+  end)
+  win.dropZone = drop
+
+  -- Main list: strictly 10 pre-allocated pooled rows (O(1) widgets for any number of rules!)
+  win.rows = {}
+  for i = 1, RULES_PAGE_SIZE do
+    local row = CreateFrame("Frame", nil, win)
+    local rowTop = -136 - (i - 1) * 36
+    row:SetPoint("TOPLEFT", 16, rowTop)
+    row:SetPoint("TOPRIGHT", -16, rowTop)
+    row:SetHeight(36)
+    row:EnableMouse(true)
+
+    local div = row:CreateTexture(nil, "BACKGROUND")
+    SetSolid(div, 1, 1, 1, 0.065)
+    div:SetPoint("BOTTOMLEFT", 0, 0)
+    div:SetPoint("BOTTOMRIGHT", 0, 0)
+    div:SetHeight(1)
+
+    row.icon = row:CreateTexture(nil, "ARTWORK")
+    row.icon:SetSize(22, 22)
+    row.icon:SetPoint("LEFT", 4, 0)
+    row.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+
+    row.removeBtn = MakeMgrButton(row, "Remove", nil, 68, 26)
+    row.removeBtn:SetPoint("RIGHT", 0, 0)
+    row.removeBtn:SetScript("OnClick", function()
+      local rec = row.record
+      if not rec then return end
+      rulesConfirmClear = false
+      local run = function() LootRoll.SetAutoRule(rec.itemID, nil) end
+      if Helper.Store and type(Helper.Store.Edit) == "function" then
+        Helper.Store.Edit("lootRoll", "Remove auto-roll rule", run)
+      else
+        run()
+      end
+      RefreshRulesManagerUI()
+    end)
+
+    row.modeBtn = MakeMgrButton(row, "Greed", nil, 74, 26)
+    row.modeBtn:SetPoint("RIGHT", row.removeBtn, "LEFT", -6, 0)
+    row.modeBtn:SetScript("OnClick", function()
+      local rec = row.record
+      if not rec then return end
+      rulesConfirmClear = false
+      local nextAction = rec.action == "greed" and "pass" or "greed"
+      local run = function() LootRoll.SetAutoRule(rec.itemID, nextAction, rec.label or rec.name) end
+      if Helper.Store and type(Helper.Store.Edit) == "function" then
+        Helper.Store.Edit("lootRoll", "Toggle auto-roll rule", run)
+      else
+        run()
+      end
+      RefreshRulesManagerUI()
+    end)
+
+    row.addPassBtn = MakeMgrButton(row, "+ Pass", nil, 68, 26)
+    row.addPassBtn:SetPoint("RIGHT", 0, 0)
+    if row.addPassBtn.label and row.addPassBtn.label.SetTextColor then
+      row.addPassBtn.label:SetTextColor(0.98, 0.48, 0.50, 1)
+    end
+    row.addPassBtn:SetScript("OnClick", function()
+      local rec = row.record
+      if not rec then return end
+      local run = function() LootRoll.SetAutoRule(rec.itemID, "pass", rec.label or rec.name) end
+      if Helper.Store and type(Helper.Store.Edit) == "function" then
+        Helper.Store.Edit("lootRoll", "Always Pass item", run)
+      else
+        run()
+      end
+      RefreshRulesManagerUI()
+    end)
+    row.addPassBtn:Hide()
+
+    row.addGreedBtn = MakeMgrButton(row, "+ Greed", nil, 74, 26)
+    row.addGreedBtn:SetPoint("RIGHT", row.addPassBtn, "LEFT", -6, 0)
+    if row.addGreedBtn.label and row.addGreedBtn.label.SetTextColor then
+      row.addGreedBtn.label:SetTextColor(1.0, 0.86, 0.34, 1)
+    end
+    row.addGreedBtn:SetScript("OnClick", function()
+      local rec = row.record
+      if not rec then return end
+      local run = function() LootRoll.SetAutoRule(rec.itemID, "greed", rec.label or rec.name) end
+      if Helper.Store and type(Helper.Store.Edit) == "function" then
+        Helper.Store.Edit("lootRoll", "Always Greed item", run)
+      else
+        run()
+      end
+      RefreshRulesManagerUI()
+    end)
+    row.addGreedBtn:Hide()
+
+    row.name = (W and W.Font) and W.Font(row, "body") or row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    row.name:SetPoint("LEFT", 34, 0)
+    row.name:SetPoint("RIGHT", -156, 0)
+    row.name:SetHeight(18)
+    row.name:SetJustifyH("LEFT")
+    if row.name.SetWordWrap then row.name:SetWordWrap(false) end
+
+    row:SetScript("OnEnter", function(self)
+      local rec = self.record
+      if not (GameTooltip and rec) then return end
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      local shown = false
+      if type(rec.label) == "string" and rec.label:find("|Hitem:", 1, true) and type(GameTooltip.SetHyperlink) == "function" then
+        shown = pcall(GameTooltip.SetHyperlink, GameTooltip, rec.label)
+      elseif type(GameTooltip.SetItemByID) == "function" then
+        shown = pcall(GameTooltip.SetItemByID, GameTooltip, rec.itemID)
+      end
+      if not shown then GameTooltip:SetText(rec.name or ("Item #" .. tostring(rec.itemID)), 1, 1, 1) end
+      if rec.action then
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine(rec.action == "greed" and "Auto-roll rule: Always Greed" or "Auto-roll rule: Always Pass",
+          rec.action == "greed" and 1.0 or 0.96, rec.action == "greed" and 0.84 or 0.42, rec.action == "greed" and 0.28 or 0.44)
+      end
+      GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function(self)
+      if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+    end)
+
+    row:Hide()
+    win.rows[i] = row
+  end
+
+  win.emptyText = (W and W.Font) and W.Font(win, "dim") or win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.emptyText:SetPoint("TOPLEFT", 32, -260)
+  win.emptyText:SetPoint("TOPRIGHT", -32, -260)
+  win.emptyText:SetHeight(48)
+  win.emptyText:SetJustifyH("CENTER")
+  if win.emptyText.SetWordWrap then win.emptyText:SetWordWrap(true) end
+  win.emptyText:Hide()
+
+  -- Footer: 2-click Clear all + Pagination (< Prev | Page X / Y | Next >)
+  local ftrLine = win:CreateTexture(nil, "ARTWORK")
+  SetSolid(ftrLine, 1, 1, 1, 0.08)
+  ftrLine:SetPoint("TOPLEFT", 16, -508)
+  ftrLine:SetPoint("TOPRIGHT", -16, -508)
+  ftrLine:SetHeight(1)
+
+  win.clearBtn = MakeMgrButton(win, "Clear all", nil, 120, 26)
+  win.clearBtn:SetPoint("BOTTOMLEFT", 16, 14)
+  win.clearBtn:SetScript("OnClick", function()
+    if rulesPicker ~= nil or #rulesCurrentMatches == 0 then return end
+    if not rulesConfirmClear then
+      rulesConfirmClear = true
+      RefreshRulesManagerUI()
+      return
+    end
+    rulesConfirmClear = false
+    local toDelete = {}
+    for i = 1, #rulesCurrentMatches do toDelete[i] = rulesCurrentMatches[i].itemID end
+    local clearFn = function()
+      local rules = EnsureAutoRules()
+      if not rules then return end
+      for i = 1, #toDelete do rules[toDelete[i]] = nil end
+      LayoutCards()
+      CoalesceSettingsRefresh()
+    end
+    if Helper.Store and type(Helper.Store.Edit) == "function" then
+      Helper.Store.Edit("lootRoll", "Clear auto-roll rules", clearFn)
+    else
+      clearFn()
+    end
+    RefreshRulesManagerUI()
+  end)
+
+  win.nextBtn = MakeMgrButton(win, "Next >", nil, 68, 26)
+  win.nextBtn:SetPoint("BOTTOMRIGHT", -16, 14)
+  win.nextBtn:SetScript("OnClick", function()
+    rulesConfirmClear = false
+    rulesPage = rulesPage + 1
+    RefreshRulesManagerUI()
+  end)
+
+  win.pageText = (W and W.Font) and W.Font(win, "small") or win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.pageText:SetPoint("RIGHT", win.nextBtn, "LEFT", -8, 0)
+  win.pageText:SetSize(88, 20)
+  win.pageText:SetJustifyH("CENTER")
+
+  win.prevBtn = MakeMgrButton(win, "< Prev", nil, 68, 26)
+  win.prevBtn:SetPoint("RIGHT", win.pageText, "LEFT", -8, 0)
+  win.prevBtn:SetScript("OnClick", function()
+    rulesConfirmClear = false
+    rulesPage = math.max(1, rulesPage - 1)
+    RefreshRulesManagerUI()
+  end)
+
+  win:Hide()
+  if type(UISpecialFrames) == "table" then
+    table.insert(UISpecialFrames, "ReadyToWorkLootRollRulesWindow")
+  end
+  rulesWin = win
+  return win
+end
+
+function LootRoll.OpenRulesManager()
+  local win = EnsureRulesManager()
+  rulesPicker = nil
+  rulesConfirmClear = false
+  win:SetFrameStrata(RULES_MANAGER_STRATA)
+  win:Show()
+  if win.Raise then win:Raise() end
+  RefreshRulesManagerUI()
+  return win
+end
+
+function LootRoll.CloseRulesManager()
+  if rulesWin and rulesWin:IsShown() then rulesWin:Hide() end
+end
+
+function LootRoll.RefreshRulesManager()
+  RefreshRulesManagerUI()
+end
+
 function LootRoll.Apply(changed)
   if not settings then return end
+  if rulesWin and rulesWin:IsShown() then RefreshRulesManagerUI() end
   if settings.enabled ~= true then
     if not changed or changed.enabled then
       LootRoll.HidePreview(true)
@@ -2357,7 +3904,7 @@ function LootRoll.Apply(changed)
     return
   end
   EnsureAnchor()
-  SyncDungeonState(true)
+  SyncInstanceState(true)
   LayoutCards()
   if previewActive then SyncPreviewBar() end
 end
@@ -2370,23 +3917,36 @@ Helper.Feature(function()
   EnsureHistoryTable()
   EnsureAnchor()
 
-  if type(hooksecurefunc) == "function" and type(RollOnLoot) == "function" then
-    hooksecurefunc("RollOnLoot", function(rollID, rollType)
-      if not settings or not settings.enabled then return end
-      local roll = activeByID[rollID]
-      if not roll then return end
-      if rollType == 1 then roll.pendingChoice = "need"
-      elseif rollType == 2 then roll.pendingChoice = "greed"
-      elseif rollType == 0 then roll.pendingChoice = "pass" end
-    end)
+  if type(hooksecurefunc) == "function" then
+    if type(RollOnLoot) == "function" then
+      hooksecurefunc("RollOnLoot", function(rollID, rollType)
+        if not settings or not settings.enabled then return end
+        local roll = activeByID[rollID]
+        if not roll then return end
+        local choice = ROLL_TYPE_TO_CHOICE[rollType]
+        if choice then roll.pendingChoice = choice end
+      end)
+    end
+    if type(ConfirmLootRoll) == "function" then
+      hooksecurefunc("ConfirmLootRoll", function(rollID, rollType)
+        if not settings or not settings.enabled then return end
+        local roll = activeByID[rollID]
+        if not roll then return end
+        local choice = ROLL_TYPE_TO_CHOICE[rollType]
+        if choice then roll.pendingChoice = choice end
+        roll.awaitingConfirm = nil
+        roll.confirmPopupSeen = nil
+        roll.confirming = nil
+      end)
+    end
   end
 
   Helper.On("PLAYER_ENTERING_WORLD", function()
-    SyncDungeonState(true)
+    SyncInstanceState(true)
   end)
 
   Helper.On("ZONE_CHANGED_NEW_AREA", function()
-    SyncDungeonState(false)
+    SyncInstanceState(false)
   end)
 
   Helper.On("START_LOOT_ROLL", function(rollID, rollTime)
@@ -2405,16 +3965,49 @@ Helper.Feature(function()
     if settings and settings.enabled then SyncBlizzardContainer() end
   end)
 
-  Helper.On("CONFIRM_LOOT_ROLL", function(rollID, rollType)
+  local function HandleConfirmRollEvent(rollID, rollType)
     if not settings or not settings.enabled then return end
-    local roll = activeByID[tonumber(Plain(rollID))]
-    if not roll then return end
+    local id = tonumber(Plain(rollID))
     local rt = tonumber(Plain(rollType))
+    if not id then return end
+    local roll = activeByID[id]
+    if AutoConfirmOn() and rt then
+      if roll then
+        local choice = ROLL_TYPE_TO_CHOICE[rt]
+        if choice then roll.pendingChoice = choice end
+        roll.awaitingConfirm = nil
+        roll.confirmPopupSeen = nil
+        roll.confirming = nil
+      end
+      if type(ConfirmLootRoll) == "function" then
+        pcall(ConfirmLootRoll, id, rt)
+      end
+      HideConfirmPopups(id)
+      if C_Timer and type(C_Timer.After) == "function" then
+        C_Timer.After(0, function()
+          HideConfirmPopups(id)
+        end)
+      end
+      return
+    end
+    if not roll then return end
+    if roll.autoHidden then
+      roll.autoHidden = nil
+      activeRolls[#activeRolls + 1] = roll
+    end
+    -- Clear pendingChoice until ConfirmLootRoll runs so a cancelled popup logs "autopass" on expiry.
+    roll.pendingChoice = nil
+    roll.awaitingConfirm = true
+    roll.confirmPopupSeen = IsConfirmPopupVisible(roll.rollID)
     roll.confirming = (rt == 1 and "Confirm BoP Need in popup...")
       or (rt == 2 and "Confirm BoP Greed in popup...")
+      or (rt == 3 and "Confirm Disenchant in popup...")
       or "Confirm Bind on Pickup in popup..."
     LayoutCards()
-  end)
+  end
+
+  Helper.On("CONFIRM_LOOT_ROLL", HandleConfirmRollEvent)
+  Helper.On("CONFIRM_DISENCHANT_ROLL", HandleConfirmRollEvent)
 
   Helper.On("CHAT_MSG_LOOT", function(text)
     OnLootChat(text)
@@ -2438,7 +4031,7 @@ Helper.Feature(function()
     local entry = FindHistoryForChat(link, true)
     if not entry then return end
     local rt = tonumber(Plain(rollType))
-    local choice = (rt == 1 and "need") or (rt == 2 and "greed") or entry.myChoice
+    local choice = ROLL_TYPE_TO_CHOICE[rt] or entry.myChoice
     local rollNum = tonumber(Plain(roll))
     UpsertPartyRoll(entry, PlayerName(), choice, rollNum, true)
     entry.winner = PlayerName()
@@ -2467,7 +4060,11 @@ Helper.Feature(function()
 
   Helper.On("PLAYER_REGEN_ENABLED", function()
     if next(suppressedFallback) then RestoreFallbackFrames() end
-    if containerSuppressed then SyncBlizzardContainer() end
+    if containerMouseDeferred and not containerSuppressed then
+      RestoreContainerMouse()
+    elseif containerSuppressed then
+      SyncBlizzardContainer()
+    end
   end)
 
   Helper.On("UPDATE_BINDINGS", function()
@@ -2486,9 +4083,78 @@ Helper.Feature(function()
         Helper.Print("Loot roll preview hidden.")
       else
         if LootRoll.Preview() then
-          Helper.Print("Showing sample dungeon loot rolls (click any button to test queue, drag to move).")
+          Helper.Print("Showing sample loot rolls (click any button to test queue, drag to move).")
         end
       end
+      return
+    end
+    if first == "contrast" or first == "hc" or first == "highcontrast" then
+      if second == "on" then settings.highContrast = true
+      elseif second == "off" then settings.highContrast = false
+      else settings.highContrast = not IsHighContrast() end
+      LayoutCards()
+      if previewActive then SyncPreviewBar() end
+      CoalesceSettingsRefresh()
+      Helper.Print("Loot rolls style: " .. (IsHighContrast() and "High-Contrast (Accessibility)." or "Modern Obsidian."))
+      return
+    end
+    if first == "confirm" or first == "autoconfirm" then
+      if second == "on" then settings.autoConfirm = true
+      elseif second == "off" then settings.autoConfirm = false
+      else settings.autoConfirm = not AutoConfirmOn() end
+      LayoutCards()
+      Helper.Print("Auto-confirm Bind on Pickup rolls " .. (AutoConfirmOn() and "on." or "off."))
+      return
+    end
+    if first == "chat" then
+      if second == "on" then settings.reportChat = true
+      elseif second == "off" then settings.reportChat = false
+      else settings.reportChat = (settings.reportChat == false) end
+      Helper.Print("Loot roll auto-roll chat reports " .. (settings.reportChat ~= false and "on." or "off."))
+      return
+    end
+    if first == "greed" or first == "pass" or first == "clearrule" then
+      local id = ItemIDOf(second) or tonumber(second)
+      if not id then
+        Helper.Print(("Use /rtw rolls %s <itemID or item link>."):format(first))
+        return
+      end
+      if first == "clearrule" then
+        LootRoll.SetAutoRule(id, nil)
+        Helper.Print(("Removed auto-roll rule for %s."):format(LootRoll.RuleLabel(id)))
+      else
+        LootRoll.SetAutoRule(id, first, second)
+        Helper.Print(("Always %s saved for %s."):format(first == "greed" and "Greed" or "Pass", LootRoll.RuleLabel(id)))
+      end
+      return
+    end
+    if first == "manage" then
+      LootRoll.OpenRulesManager()
+      return
+    end
+    if first == "rules" then
+      local list = LootRoll.AutoRules()
+      if #list == 0 then
+        Helper.Print("No auto-roll rules saved for this character. Use /rtw rolls manage to add items.")
+      else
+        local shown = math.min(#list, 15)
+        Helper.Print(("Auto-roll rules (%d):"):format(#list))
+        for i = 1, shown do
+          local r = list[i]
+          Helper.Print(("  [%s] %s"):format(r.action == "greed" and "Greed" or "Pass", r.label))
+        end
+        if #list > shown then
+          Helper.Print(("  ...and %d more. Use /rtw rolls manage to browse and search all rules."):format(#list - shown))
+        end
+      end
+      return
+    end
+    if first == "grace" then
+      if second == "on" then settings.clickGrace = true
+      elseif second == "off" then settings.clickGrace = false
+      else settings.clickGrace = not ClickGraceOn() end
+      LayoutCards()
+      Helper.Print("Accidental-click guard (0.6s) " .. (ClickGraceOn() and "on." or "off."))
       return
     end
     if first == "size" then
@@ -2499,6 +4165,7 @@ Helper.Feature(function()
       end
       settings.buttonSize = math.max(MIN_BTN_SIZE, math.min(MAX_BTN_SIZE, math.floor(n + 0.5)))
       LayoutCards()
+      if previewActive then SyncPreviewBar() end
       Helper.Print(("Roll button size set to %dpx."):format(settings.buttonSize))
       return
     end
@@ -2510,6 +4177,7 @@ Helper.Feature(function()
       end
       settings.maxVisible = math.max(MIN_VISIBLE, math.min(MAX_VISIBLE, math.floor(n + 0.5)))
       LayoutCards()
+      if previewActive then SyncPreviewBar() end
       Helper.Print(("Visible roll cards set to %d."):format(settings.maxVisible))
       return
     end
@@ -2518,6 +4186,7 @@ Helper.Feature(function()
       if dir == "up" or dir == "down" then
         settings.growDirection = dir
         LayoutCards()
+        if previewActive then SyncPreviewBar() end
         Helper.Print("Loot roll stack direction: " .. dir .. ".")
       else
         Helper.Print("Use /rtw rolls grow up or /rtw rolls grow down.")
@@ -2529,7 +4198,7 @@ Helper.Feature(function()
       elseif second == "off" then settings.showTimerText = false
       else settings.showTimerText = (settings.showTimerText == false) end
       LayoutCards()
-      Helper.Print("Large countdown text " .. (settings.showTimerText ~= false and "on." or "off."))
+      Helper.Print("Countdown text " .. (settings.showTimerText ~= false and "on." or "off."))
       return
     end
     if first == "keybinds" or first == "keys" then
@@ -2565,7 +4234,7 @@ Helper.Feature(function()
     end
     if first == "clear" then
       LootRoll.ClearHistory()
-      Helper.Print("Dungeon roll history cleared.")
+      Helper.Print("Dungeon & raid roll history cleared.")
       return
     end
     if first == "reset" then
@@ -2575,9 +4244,11 @@ Helper.Feature(function()
     end
     if first == "status" then
       local h = LootRoll.History()
-      Helper.Print(("Loot rolls %s · %dpx buttons · up to %d shown · %s (%d recorded).")
-        :format(settings.enabled and "on" or "off", ButtonSize(), MaxVisible(),
-          h.dungeon or "no dungeon", #(h.items or {})))
+      Helper.Print(("Loot rolls %s · %s · %dpx · up to %d shown · %s (%d recorded).")
+        :format(settings.enabled and "on" or "off",
+          IsHighContrast() and "High-Contrast" or "Modern",
+          ButtonSize(), MaxVisible(),
+          h.dungeon or "no dungeon/raid", #(h.items or {})))
       return
     end
     Helper.Toggle(settings, first, "Loot rolls")
@@ -2589,9 +4260,9 @@ Helper.Feature(function()
   Helper.commands.lootroll = command
   Helper.commands.lootrolls = command
   Helper.help[#Helper.help + 1] =
-    "/rtw rolls [on|off|test|size <24-96>|max <1-6>|grow up|down|timer|keybinds|bind|clear|reset] - dungeon loot roll window"
+    "/rtw rolls [on|off|test|manage|confirm|chat|greed|pass|clearrule|rules|contrast|grace|size <24-96>|max <1-6>|grow up|down|timer|keybinds|bind|clear|reset] - loot roll window"
 
   if settings.enabled then
-    SyncDungeonState(true)
+    SyncInstanceState(true)
   end
 end)

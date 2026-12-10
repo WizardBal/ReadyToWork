@@ -51,12 +51,14 @@ local function Accept()
   end
 end
 
+local DIALOG_STRATA = "FULLSCREEN_DIALOG"
+
 local function BuildBox()
   local W = Helper.Widgets
   if W then
     box = CreateFrame("Frame", "ReadyToWorkBarProfileBox", UIParent)
     box:SetSize(376, 144)
-    box:SetFrameStrata("DIALOG")
+    box:SetFrameStrata(DIALOG_STRATA)
     box:SetToplevel(true)
     Helper.MakeMovable(box, "barProfileBox", false, "TOP", "TOP", 0, -170)
     W.Shadow(box, 16, .52)
@@ -95,7 +97,7 @@ local function BuildBox()
   else
     box = CreateFrame("Frame", "ReadyToWorkBarProfileBox", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     box:SetSize(360, 132)
-    box:SetFrameStrata("DIALOG")
+    box:SetFrameStrata(DIALOG_STRATA)
     box:SetToplevel(true)
     Helper.MakeMovable(box, "barProfileBox", false, "TOP", "TOP", 0, -170)
     if box.SetBackdrop then
@@ -127,7 +129,19 @@ local function BuildBox()
     box.Cancel:SetText(CANCEL or "Cancel")
     box.Cancel:SetScript("OnClick", function() box:Hide() end)
   end
-  box:SetScript("OnHide", function() box.accept = nil box.Input:ClearFocus() end)
+  local onBoxHide = function(self)
+    if self.moving then
+      self.moving = nil
+      pcall(self.StopMovingOrSizing, self)
+    end
+    box.accept = nil
+    box.Input:ClearFocus()
+  end
+  if box.HookScript then
+    box:HookScript("OnHide", onBoxHide)
+  else
+    box:SetScript("OnHide", onBoxHide)
+  end
   box:Hide()
   if type(UISpecialFrames) == "table" then
     table.insert(UISpecialFrames, "ReadyToWorkBarProfileBox")   -- Escape closes it
@@ -152,6 +166,7 @@ local function Ask(title, okText, default, accept)
   box.OK:SetText(okText)
   box.Error:SetText("")
   box.accept = accept
+  box:SetFrameStrata(DIALOG_STRATA)
   box:Show()
   box:Raise()
   if default then
@@ -407,7 +422,9 @@ local function TileFor(index)
     end
   end)
   tile:SetScript("OnEnter", ShowTileTooltip)
-  tile:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  tile:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
   tiles[index] = tile
   return tile
 end
@@ -665,7 +682,9 @@ local function BuildButton()
     end
   end)
   button:SetScript("OnEnter", ShowButtonTooltip)
-  button:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  button:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
   Helper.MakeMovable(button, "barProfiles", true, "BOTTOM", "BOTTOM", 355, 155)
 
   fan = CreateFrame("Frame", nil, UIParent)
@@ -717,8 +736,22 @@ local function BuildRespecCard()
   card:SetClampedToScreen(true)
   card:EnableMouse(true)
   card:RegisterForDrag("LeftButton")
-  card:SetScript("OnDragStart", function(self) self:StartMoving() end)
-  card:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
+  card:SetScript("OnDragStart", function(self)
+    self.moving = true
+    self:StartMoving()
+  end)
+  card:SetScript("OnDragStop", function(self)
+    if self.moving then
+      self.moving = nil
+      self:StopMovingOrSizing()
+    end
+  end)
+  card:SetScript("OnHide", function(self)
+    if self.moving then
+      self.moving = nil
+      pcall(self.StopMovingOrSizing, self)
+    end
+  end)
   card:SetPoint("TOP", UIParent, "TOP", 0, -96)
 
   card.Close = CreateFrame("Button", nil, card)
@@ -759,7 +792,7 @@ local function BuildRespecCard()
     closeText:SetText("x")
     card.Title = card:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     card.Title:SetPoint("TOPLEFT", 14, -12)
-    card.Title:SetPoint("RIGHT", card.Close, "LEFT", -6, 0)
+    card.Title:SetPoint("TOPRIGHT", card.Close, "TOPLEFT", -6, -2)
     card.Subtitle = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     card.Subtitle:SetPoint("TOPLEFT", 14, -32)
     card.Subtitle:SetWidth(276)

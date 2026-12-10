@@ -486,7 +486,9 @@ local function SlotFor(index)
       }, TooltipAnchor(self, stepX ~= 0))
     end
   end)
-  slot:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  slot:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
   slots[index] = slot
   return slot
 end
@@ -831,7 +833,9 @@ local function BuildButton()
       GameTooltip:Show()
     end
   end)
-  button:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  button:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
 
   Helper.MakeMovable(button, "destroy", true, "BOTTOM", "BOTTOM", 295, 155)
 

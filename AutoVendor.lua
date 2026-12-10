@@ -553,8 +553,8 @@ local function BuildButton()
     Vendor.SellNow()
   end)
   button:SetScript("OnEnter", ShowPreview)
-  button:SetScript("OnLeave", function()
-    GameTooltip:Hide()
+  button:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
   end)
   button:Hide()
 
@@ -572,7 +572,9 @@ local function BuildButton()
     GameTooltip:AddLine("Buys back what ReadyToWork sold at this visit, for what the vendor paid.", .6, .6, .6, true)
     GameTooltip:Show()
   end)
-  buybackButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  buybackButton:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
   buybackButton:Hide()
 
   dropButton = MakeMerchantButton("ReadyToWorkVendorDrop", "Drop white/green item to auto-vendor", nil)
@@ -597,7 +599,9 @@ local function BuildButton()
     GameTooltip:AddLine("Drop a white or green item from your bags to remember it for future visits.", 1, 1, 1, true)
     GameTooltip:Show()
   end)
-  dropButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  dropButton:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
 
   LayoutButtons()
 end

@@ -66,25 +66,31 @@ local function ReadSkillLive(id, kind)
   local secretSeen = false
   if info.GetSkillLineInfoByID then
     local ok, attributes = pcall(info.GetSkillLineInfoByID, id)
-    if not ok or not Readable(attributes) then
-      secretSeen = true
-    elseif type(attributes) == "table" then
-      found = attributes
+    if ok then
+      if not Readable(attributes) then
+        secretSeen = true
+      elseif type(attributes) == "table" then
+        found = attributes
+      end
     end
   end
   if not found and not secretSeen and info.GetNumSkillLines and info.GetSkillLineInfo then
     local countOk, count = pcall(info.GetNumSkillLines)
-    if not countOk or not Readable(count) then
-      secretSeen = true
-    elseif type(count) == "number" then
-      for i = 1, count do
-        local lineOk, attributes = pcall(info.GetSkillLineInfo, i)
-        if not lineOk or not Readable(attributes) then
-          secretSeen = true
-          break
-        elseif type(attributes) == "table" and Plain(attributes.skillID) == id then
-          found = attributes
-          break
+    if countOk then
+      if not Readable(count) then
+        secretSeen = true
+      elseif type(count) == "number" then
+        for i = 1, count do
+          local lineOk, attributes = pcall(info.GetSkillLineInfo, i)
+          if lineOk then
+            if not Readable(attributes) then
+              secretSeen = true
+              break
+            elseif type(attributes) == "table" and Plain(attributes.skillID) == id then
+              found = attributes
+              break
+            end
+          end
         end
       end
     end
@@ -94,12 +100,14 @@ local function ReadSkillLive(id, kind)
   local rawRank = found.rank
   if not Readable(rawRank) then return true, nil end
   if type(rawRank) ~= "number" or rawRank <= 0 then return false, nil end
-  local bonus = Plain(found.modifier)
+  local modifier = Plain(found.modifier)
+  local tempPoints = Plain(found.tempPoints)
+  local bonus = (type(modifier) == "number" and modifier or 0) + (type(tempPoints) == "number" and tempPoints or 0)
   local name = Plain(found.name)
   local entry = skillCache[kind]
   if type(entry) ~= "table" then entry = {} end
   entry.rank = rawRank
-  entry.bonus = type(bonus) == "number" and bonus or 0
+  entry.bonus = bonus
   entry.name = type(name) == "string" and name ~= "" and name or SKILL_NAMES[kind]
   return false, entry
 end
@@ -159,8 +167,8 @@ local function You(rank, bonus)
 end
 
 -- One tooltip line for a gathering need: a number, or a list (objects of one name with different locks).
-function Gather.Line(kind, need)
-  local rank, bonus, name = Gather.Skill(kind)
+function Gather.Line(kind, need, rank, bonus, name)
+  if rank == nil then rank, bonus, name = Gather.Skill(kind) end
   name = name or SKILL_NAMES[kind]
   local low, high = need, need
   if type(need) == "table" then low, high = need[1], need[#need] end
@@ -204,7 +212,7 @@ local function ZoneFishingNeed(data, zone, sub)
 end
 
 -- The fishing line for the zone you're in, nil when the zone's skill isn't known.
-function Gather.FishingLine()
+function Gather.FishingLine(rank, bonus, name)
   local data = Helper.GatherData
   local liveZone = GetRealZoneText and Call(GetRealZoneText) or nil
   local liveSub = GetSubZoneText and Call(GetSubZoneText) or nil
@@ -220,13 +228,17 @@ function Gather.FishingLine()
   end
   local need = ZoneFishingNeed(data, zone, sub)
   if need == nil then return nil end
-  local rank, bonus, name = Gather.Skill("fish")
+  if rank == nil then rank, bonus, name = Gather.Skill("fish") end
   name = name or SKILL_NAMES.fish
   local have = rank and rank + (bonus or 0)
   local sure = need + 95
+  local sureTarget = math.max(sure, 1)
   local color = (not have or have < need) and "red" or have < sure and "yellow" or "green"
+  if color == "yellow" and not (settings and settings.showAll == true) then
+    return ("Sure catch at %d · %s"):format(sureTarget, You(rank, bonus)), color
+  end
   local needText = need <= 1 and ("any %s"):format(name) or ("%s %d"):format(name, need)
-  return ("%s here · %s · sure catch at %d"):format(needText, You(rank, bonus), math.max(sure, 1)), color
+  return ("%s here · %s · sure catch at %d"):format(needText, You(rank, bonus), sureTarget), color
 end
 
 local function Add(tooltip, text, color)
@@ -246,14 +258,21 @@ end
 local function KindAllowed(settingKey, skillKind)
   if not settings then return false end
   if settings.mode == "auto" then
-    return Gather.Skill(skillKind) ~= nil
+    local rank, bonus, name = Gather.Skill(skillKind)
+    return rank ~= nil, rank, bonus, name
   end
   return settings[settingKey] == true
 end
 
-local function FilterLine(text, color)
+local function FilterLine(text, color, isFishing)
   if not text then return nil end
-  if color ~= "red" and not (settings and settings.showAll == true) then return nil end
+  if not (settings and settings.showAll == true) then
+    if isFishing then
+      if color ~= "red" and color ~= "yellow" then return nil end
+    elseif color ~= "red" then
+      return nil
+    end
+  end
   return text, color
 end
 
@@ -262,21 +281,28 @@ function Gather.ObjectLine(name, guid)
   local data = Helper.GatherData
   if type(name) ~= "string" or not data then return nil end
   if data.herbs[name] then
-    if KindAllowed("herbs", "herb") then return FilterLine(Gather.Line("herb", data.herbs[name])) end
+    local ok, rank, bonus, sname = KindAllowed("herbs", "herb")
+    if ok then return FilterLine(Gather.Line("herb", data.herbs[name], rank, bonus, sname)) end
     return nil
   end
   if data.mine[name] then
-    if KindAllowed("ore", "mine") then return FilterLine(Gather.Line("mine", data.mine[name])) end
+    local ok, rank, bonus, sname = KindAllowed("ore", "mine")
+    if ok then return FilterLine(Gather.Line("mine", data.mine[name], rank, bonus, sname)) end
     return nil
   end
   local id = guid and ObjectID(guid) or nil
   local lockNeed = (id and data.lockIDs[id]) or data.lock[name]
   if lockNeed then
-    if KindAllowed("chests", "lock") then return FilterLine(Gather.Line("lock", lockNeed)) end
+    local ok, rank, bonus, sname = KindAllowed("chests", "lock")
+    if ok then return FilterLine(Gather.Line("lock", lockNeed, rank, bonus, sname)) end
     return nil
   end
   if data.pools[name] then
-    if KindAllowed("fishing", "fish") then return FilterLine(Gather.FishingLine()) end
+    local ok, rank, bonus, sname = KindAllowed("fishing", "fish")
+    if ok then
+      local text, color = Gather.FishingLine(rank, bonus, sname)
+      return FilterLine(text, color, true)
+    end
     return nil
   end
 end
@@ -292,13 +318,17 @@ function Gather.CorpseLine(lines, level)
       for _, pair in ipairs(CORPSE_LINES) do
         local wanted = _G[pair[1]]
         if type(wanted) == "string" and text == wanted then
-          if auto and not Gather.Skill(pair[2]) then return nil end
+          local rank, bonus, name
+          if auto then
+            rank, bonus, name = Gather.Skill(pair[2])
+            if not rank then return nil end
+          end
           local need = Gather.CorpseNeed(level)
           if not need then
-            local rank, bonus, name = Gather.Skill(pair[2])
+            if rank == nil then rank, bonus, name = Gather.Skill(pair[2]) end
             return FilterLine(("%s: level unknown · %s"):format(name or SKILL_NAMES[pair[2]], You(rank, bonus)), "grey")
           end
-          return FilterLine(Gather.Line(pair[2], need))
+          return FilterLine(Gather.Line(pair[2], need, rank, bonus, name))
         end
       end
     end
@@ -440,6 +470,24 @@ Helper.Feature(function()
     Helper.On(event, RefreshZoneCache)
   end
 
+  local function ProcessWorldObject(tooltip, data)
+    if tooltip ~= GameTooltip or not settings or not settings.enabled then return end
+    if tooltip.IsForbidden and tooltip:IsForbidden() then return end
+    local dataOk = Readable(data) and type(data) == "table"
+    local lines = dataOk and Plain(data.lines) or nil
+    local guid = dataOk and Plain(data.guid) or nil
+    local name = type(lines) == "table" and Text(lines[1]) or nil
+    if not name and _G and _G.GameTooltipTextLeft1 and _G.GameTooltipTextLeft1.GetText then
+      name = Call(_G.GameTooltipTextLeft1.GetText, _G.GameTooltipTextLeft1)
+    end
+    if type(name) ~= "string" or name == "" then return end
+    local text, color = Gather.ObjectLine(name, guid)
+    if text and not HasLine(tooltip, text) then
+      Add(tooltip, text, color)
+    end
+  end
+
+  local hasAllTypesHook = false
   if Helper.GatherData and TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum.TooltipDataType then
     local types = Enum.TooltipDataType
     -- On Forever 1.60.1.71139 (16001):
@@ -449,63 +497,77 @@ Helper.Feature(function()
     --     mark lines[i].leftText, lines[i].leftColor and GameTooltipTextLeft1:GetText() as secret even out of
     --     combat and expose no object ID or GUID (only type, dataInstanceID, lines[i].type = 0), so addons
     --     cannot identify hovered minimap nodes on this build.
-    TooltipDataProcessor.AddTooltipPostCall(types.Object, function(tooltip, data)
-      if tooltip ~= GameTooltip or not settings.enabled then return end
-      local dataOk = Readable(data) and type(data) == "table"
-      local lines = dataOk and Plain(data.lines) or nil
-      local guid = dataOk and Plain(data.guid) or nil
-      local name = type(lines) == "table" and Text(lines[1]) or nil
-      if not name and _G and _G.GameTooltipTextLeft1 and _G.GameTooltipTextLeft1.GetText then
-        name = Call(_G.GameTooltipTextLeft1.GetText, _G.GameTooltipTextLeft1)
-      end
-      local text, color = Gather.ObjectLine(name, guid)
-      if text and not HasLine(tooltip, text) then
-        Add(tooltip, text, color)
-      end
-    end)
-    TooltipDataProcessor.AddTooltipPostCall(types.Unit, function(tooltip, data)
-      if tooltip ~= GameTooltip or not settings.enabled or (settings.mode ~= "auto" and not settings.corpses) then
-        return
-      end
-      local dataOk = Readable(data) and type(data) == "table"
-      local lines = dataOk and Plain(data.lines) or nil
-      if type(lines) ~= "table" then lines = ReadTooltipLines(tooltip) end
-      if type(lines) ~= "table" then return end
-      local guid = dataOk and Plain(data.guid) or nil
-      local unit = type(guid) == "string" and UnitTokenFromGUID and Call(UnitTokenFromGUID, guid) or nil
-      if not unit then
-        local candidate
-        if tooltip.GetUnit then
-          local _, tipUnit = Call(tooltip.GetUnit, tooltip)
-          candidate = tipUnit
+    if types.Object ~= nil then
+      TooltipDataProcessor.AddTooltipPostCall(types.Object, ProcessWorldObject)
+    end
+    if types.Unit ~= nil then
+      TooltipDataProcessor.AddTooltipPostCall(types.Unit, function(tooltip, data)
+        if tooltip ~= GameTooltip or not settings.enabled or (settings.mode ~= "auto" and not settings.corpses) then
+          return
         end
-        if type(candidate) ~= "string" or candidate == "" then candidate = "mouseover" end
-        if UnitExists and Call(UnitExists, candidate) then
-          local candGuid = UnitGUID and Call(UnitGUID, candidate)
-          if not (type(guid) == "string" and type(candGuid) == "string" and guid ~= candGuid) then
-            unit = candidate
+        local dataOk = Readable(data) and type(data) == "table"
+        local lines = dataOk and Plain(data.lines) or nil
+        if type(lines) ~= "table" then lines = ReadTooltipLines(tooltip) end
+        if type(lines) ~= "table" then return end
+        local guid = dataOk and Plain(data.guid) or nil
+        local unit = type(guid) == "string" and UnitTokenFromGUID and Call(UnitTokenFromGUID, guid) or nil
+        if not unit then
+          local candidate
+          if tooltip.GetUnit then
+            local _, tipUnit = Call(tooltip.GetUnit, tooltip)
+            candidate = tipUnit
+          end
+          if type(candidate) ~= "string" or candidate == "" then candidate = "mouseover" end
+          if UnitExists and Call(UnitExists, candidate) then
+            local candGuid = UnitGUID and Call(UnitGUID, candidate)
+            if not (type(guid) == "string" and type(candGuid) == "string" and guid ~= candGuid) then
+              unit = candidate
+            end
           end
         end
+        local dead = unit and UnitIsDead and Call(UnitIsDead, unit)
+        if dead == false then return end
+        local level = unit and UnitLevel and Call(UnitLevel, unit)
+        if type(level) ~= "number" then
+          level = TooltipLevel(lines)
+        end
+        local text, color = Gather.CorpseLine(lines, level)
+        if text and not HasLine(tooltip, text) then
+          Add(tooltip, text, color)
+        end
+      end)
+    end
+    if TooltipDataProcessor.AllTypes ~= nil then
+      hasAllTypesHook = true
+      local nonWorld = {}
+      for _, key in ipairs({
+        "Item", "Spell", "Unit", "Currency", "BattlePet", "UnitAura", "AzeriteEssence",
+        "CompanionPet", "Mount", "PetAction", "Achievement", "EnhancedConduit",
+        "EquipmentSet", "InstanceLock", "PvPBrawl", "RecipeRankInfo", "Totem", "Toy",
+        "CorruptionCleanser", "MinimapMouseover", "Flyout", "Quest", "QuestPartyProgress",
+        "Macro", "Debug", "Outfit",
+      }) do
+        if types[key] ~= nil then nonWorld[types[key]] = true end
       end
-      local dead = unit and UnitIsDead and Call(UnitIsDead, unit)
-      if dead == false then return end
-      local level = unit and UnitLevel and Call(UnitLevel, unit)
-      if type(level) ~= "number" then
-        level = TooltipLevel(lines)
-      end
-      local text, color = Gather.CorpseLine(lines, level)
-      if text and not HasLine(tooltip, text) then
-        Add(tooltip, text, color)
-      end
-    end)
+      TooltipDataProcessor.AddTooltipPostCall(TooltipDataProcessor.AllTypes, function(tooltip, data)
+        if tooltip ~= GameTooltip or not settings or not settings.enabled then return end
+        if tooltip.IsForbidden and tooltip:IsForbidden() then return end
+        local dataOk = Readable(data) and type(data) == "table"
+        local dtype = dataOk and Plain(data.type) or nil
+        if dtype ~= nil and (nonWorld[dtype] or dtype == types.Object) then return end
+        if tooltip.GetItem and Call(tooltip.GetItem, tooltip) ~= nil then return end
+        if tooltip.GetSpell and Call(tooltip.GetSpell, tooltip) ~= nil then return end
+        if tooltip.GetUnit and Call(tooltip.GetUnit, tooltip) ~= nil then return end
+        ProcessWorldObject(tooltip, data)
+      end)
+    end
   end
 
-  if Helper.GatherData and GameTooltip and GameTooltip.HookScript then
+  if not hasAllTypesHook and Helper.GatherData and GameTooltip and GameTooltip.HookScript then
     local inShow = false
     GameTooltip:HookScript("OnShow", function(tooltip)
       if inShow or tooltip ~= GameTooltip or not settings or not settings.enabled then return end
       if tooltip.IsForbidden and tooltip:IsForbidden() then return end
-      if tooltip.NumLines and Call(tooltip.NumLines, tooltip) ~= 1 then return end
       if tooltip.GetItem and Call(tooltip.GetItem, tooltip) ~= nil then return end
       if tooltip.GetSpell and Call(tooltip.GetSpell, tooltip) ~= nil then return end
       if tooltip.GetUnit and Call(tooltip.GetUnit, tooltip) ~= nil then return end
@@ -539,13 +601,13 @@ Helper.Feature(function()
       else settings.showAll = arg == "on" end
       Helper.Print(settings.showAll
         and "Gather tooltips: showing all skill levels (red, orange, yellow, green, gray)."
-        or "Gather tooltips: showing red only (when your skill is too low).")
+        or "Gather tooltips: Red only (plus sure-catch target on fishable pools).")
     elseif word == "red" and (arg == "on" or arg == "off" or arg == "") then
       if arg == "" then settings.showAll = settings.showAll ~= true
       else settings.showAll = arg == "off" end
       Helper.Print(settings.showAll
         and "Gather tooltips: showing all skill levels (red, orange, yellow, green, gray)."
-        or "Gather tooltips: showing red only (when your skill is too low).")
+        or "Gather tooltips: Red only (plus sure-catch target on fishable pools).")
     elseif WORDS[word] and (arg == "on" or arg == "off") then
       settings[word] = arg == "on"
       local suffix = settings.mode == "auto"

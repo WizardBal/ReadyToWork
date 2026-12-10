@@ -1,6 +1,6 @@
 # ReadyToWork
 
-Quality-of-life helpers for **World of Warcraft: Forever** (`v2.2.0`).
+Quality-of-life helpers for **World of Warcraft: Forever** (`v2.3.0`).
 
 Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over automatically, and `/bh`, `/balhelper`, `/minifan`, and `/mmfan` still work alongside `/rtw` and `/readytowork`.
 
@@ -18,7 +18,7 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
   - Left rail with **Search**, **Home** (live summary cards with toggles), **General settings**, every page grouped by category with live on/off status dots, and **What's new** (`CHANGELOG`) at the bottom (`/rtw updates`).
   - Each page shows live summary strips, **Behavior**, **Lists**, and **Appearance & position** (including **Move**), plus a **···** menu (**Restore defaults...**, **Copy from character** on per-character pages, **Undo this page's last change**, **Undo this page's changes since opening**).
   - Footer with **Undo** (takes back the newest change made anywhere: window, `/rtw` command, or frame drag), **Revert visit**, and **Reload UI**.
-  - **Per-character vs. account-wide settings:** **Auto-sell & auto-repair**, **Auto-open**, **Quick destroy**, **Spell ranks**, and **Talk & quests** are saved per character (existing characters keep their lists; new alts start clean). Copy settings between characters via **General settings > Character settings**, a page's **···** menu, or `/rtw copy [character] [helper]`.
+  - **Per-character vs. account-wide settings:** **Auto-sell & auto-repair**, **Auto-open**, **Loot rolls**, **Quick destroy**, **Spell ranks**, and **Talk & quests** are saved per character (existing characters keep their lists; new alts start clean). Copy settings between characters via **General settings > Character settings**, a page's **···** menu, or `/rtw copy [character] [helper]`.
 - **Unlock mode (`/rtw unlock`, **Move frames** button, or key binding):**
   - Outlines ReadyToWork's movable frames (**Destroy button**, **Bar profile swap button**, **Flight timer**, **Loot roll window**), even while hidden.
   - Drag to move, mouse wheel to resize (in place around the center), right-click to reset. **Done**, Escape, or `/rtw unlock` ends it.
@@ -94,7 +94,7 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 - **Commands:** `/rtw train [on|off|all|chat]`.
 
 ### Gather tooltips (`/rtw gather`)
-- Adds required skill vs. your current skill (with gear/racial bonuses) to tooltips of herbs, ore veins, locked chests, fishing pools, and skinnable/gatherable corpses — **red-only by default** (only shown when your skill is too low), with a **Show all skill levels** toggle (`all on|off`) if you also want orange / yellow / green / gray skill-up bands.
+- Adds required skill vs. your current skill (with gear/racial bonuses) to tooltips of herbs, ore veins, locked chests, fishing pools, and skinnable/gatherable corpses — **red-only by default** (only shown when your skill is too low, plus a compact sure-catch target on fishable pools below guaranteed catch), with a **Show all skill levels** toggle (`all on|off`) if you also want orange / yellow / green / gray skill-up bands.
 - **Auto (trained skills)** mode (default) shows tooltips only for your character's trained skills; switch to **Custom selection** to toggle **Herbs**, **Ore**, **Corpses**, **Locked chests**, and **Fishing pools** individually.
 - **Commands:** `/rtw gather [on|off|auto|custom|all [on|off]|red [on|off]|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off]`.
 
@@ -109,11 +109,11 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 - **Commands:** `/rtw fan [on|off|reset|scan|list|status|autoclose|ignore <name>|include <name>]`, `/rtw minimap [on|off]`.
 
 ### Loot rolls (`/rtw rolls`)
-- Low-vision accessibility helper (**off by default**, active only in 5-man dungeons) that replaces Blizzard's dungeon loot roll popups with high-contrast, movable cards featuring oversized **NEED**, **GREED**, and **PASS** icons + bold labels (with **PASS** physically separated to prevent misclicks), large countdown timers, and clear queue order numbers (`#1`, `#2`, `#3` and `1 of N`).
+- Modern Obsidian loot roll helper (**off by default**, per-character under **Bags & Vendors**, works anywhere — dungeons, raids, and open world) replacing Blizzard's group loot popups with wide, movable cards featuring centered **Need | Greed | Pass** buttons separated by clear dividers, a `0.6s` accidental-click guard, countdown timers, queue order numbers (`#1`, `#2`, `#3` and `1 of N`), and an in-card **Contrast / Modern** toggle for **High-Contrast (Accessibility)** styling (`24–96px` button sizing).
+- **BoP auto-confirm & Auto-Greed/Pass rules:** automatically accepts Blizzard's Bind on Pickup roll confirmation popups (`autoConfirm`), and lets you save per-character **Auto-Greed** or **Auto-Pass** rules for repeat drops via `Shift-click` / `Alt-click` on a card's **Auto** pill, right-clicking Roll History rows, or the searchable, paginated **Manage auto-rules** window in the top stats strip (`+ From bags`, `+ From history`, drag-and-drop, 2-click **Clear all**, and Undo).
 - **Queued keybinds:** set Need, Greed, and Pass keybinds directly under **Settings > Loot rolls** (or **Options > Keybindings > ReadyToWork**). Card `#1` is highlighted as the active keybind target and displays your bound keys right on its buttons; pressing a keybind always rolls on item `#1` (working in combat and in **Preview rolls** mode), refuses unavailable Need/Greed without skipping ahead, and advances item `#2` into `#1` as soon as `#1` completes.
-- Shows strictly Need, Greed, and Pass (dimming unavailable Need/Greed with the ineligibility reason on hover), leaves Blizzard's default Bind on Pickup confirmation popup intact, and stacks up to **Visible roll cards** (`1–6`, default `3`) with a **+N more waiting** queue banner.
-- Records a per-dungeon roll history under **Settings > Loot rolls** (surviving `/reload` and corpse runs, resetting automatically whenever you enter a new dungeon or reset the instance), and includes a **Preview rolls** button in Settings so you can tune button size (`48–96px`), test keybinds, and drag the window into place in town.
-- **Commands:** `/rtw rolls [on|off|test|size <48-96>|max <1-6>|grow up|down|timer [on|off]|keybinds [on|off]|bind <need|greed|pass> [<key>|clear]|clear|reset|status]`.
+- Records a collapsible **10-run dungeon & raid roll history** under **Settings > Loot rolls** (surviving `/reload` and corpse runs), and includes a **Preview rolls** button in Settings so you can tune button size (`24–96px`), toggle High-Contrast mode, test keybinds, and drag the window into place in town.
+- **Commands:** `/rtw rolls [on|off|test|manage|confirm|chat|greed|pass|clearrule|rules|contrast|grace|size <24-96>|max <1-6>|grow up|down|timer [on|off]|keybinds [on|off]|bind <need|greed|pass> [<key>|clear]|clear|reset|status]`.
 
 ---
 

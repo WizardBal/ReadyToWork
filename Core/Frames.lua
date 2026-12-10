@@ -194,6 +194,7 @@ function Helper.MakeMovable(target, key, needsAlt, ...)
   target:EnableMouse(true)
   target:RegisterForDrag("LeftButton")
   target:SetScript("OnDragStart", function(self)
+    if not Frames.CanChange(key) then return end
     if not needsAlt or IsAltKeyDown() then
       self.moving = true
       self:StartMoving()
@@ -202,19 +203,32 @@ function Helper.MakeMovable(target, key, needsAlt, ...)
   target:SetScript("OnDragStop", function(self)
     if self.moving then
       self.moving = nil
-      self:StopMovingOrSizing()
-      local point, _, relativePoint, x, y = self:GetPoint(1)
-      Frames.Save(key, point, relativePoint, x, y)
+      if not (InCombat() and Protected(self)) then
+        self:StopMovingOrSizing()
+        local point, _, relativePoint, x, y = self:GetPoint(1)
+        if point then Frames.Save(key, point, relativePoint, x, y) end
+      end
     end
   end)
   target.ResetPosition = function() Frames.Reset(key) end
+  local hook = target.HookScript or target.SetScript
+  if hook then
+    hook(target, "OnHide", function(self)
+      entry.hovered = false
+      if self.moving then
+        self.moving = nil
+        if not (InCombat() and Protected(self)) then
+          pcall(self.StopMovingOrSizing, self)
+        end
+      end
+      if title then SyncWheel(entry) end
+    end)
+  end
   if title then
     if target.EnableMouseWheel then target:EnableMouseWheel(false) end
-    local hook = target.HookScript or target.SetScript
     if hook then
       hook(target, "OnEnter", function() entry.hovered = true; SyncWheel(entry) end)
       hook(target, "OnLeave", function() entry.hovered = false; SyncWheel(entry) end)
-      hook(target, "OnHide", function() entry.hovered = false; SyncWheel(entry) end)
       hook(target, "OnMouseWheel", function(_, delta)
         if type(IsAltKeyDown) ~= "function" or not IsAltKeyDown() then return end
         if not Frames.CanChange(key) then return end
