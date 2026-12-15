@@ -25,6 +25,8 @@ local PREVIEW_LINES = 12
 local open = false
 local generation, startup = 0, 0
 local session, vendorBar, button, buybackButton, dropButton
+local bulkBlocked = false
+local itemInfoRetries = 0
 local addedThisVisit = {}
 local uncertainStacks, uncertainLinks = {}, {}
 local lastSale              -- what ReadyToWork sold at this vendor visit: { visit, rows = { [key] = row }, order }
@@ -147,6 +149,7 @@ function Vendor.SetIncluded(id, label)
   if label and not included[id] and open then addedThisVisit[id] = true end
   included[id] = label and (PlainName(label) or ("Item #" .. id)) or nil
   Vendor.UpdateButton()
+  if Vendor.RefreshItemsManager then Vendor.RefreshItemsManager() end
   if Helper.RefreshSettings then Helper.RefreshSettings("Vendors") end
 end
 
@@ -182,25 +185,145 @@ function Vendor.DropBagItem()
     end
     local included = Helper.db.vendor.included
     if included[id] then
-      Helper.Print(info.hyperlink .. " is already on your vendor list.")
+      if not (open and Vendor.SellItemNow(id)) then
+        Helper.Print(info.hyperlink .. " is already on your vendor list.")
+      end
     else
       local function add()
         Vendor.SetIncluded(id,info.hyperlink)
         Helper.Print(info.hyperlink .. " added to your vendor list.")
       end
       if Helper.ApplyEditorAction then Helper.ApplyEditorAction("vendor","Add vendor item",add) else add() end
+      if open then Vendor.SellItemNow(id) end
     end
   end
   confirm(false)
   return true
 end
 
+function Vendor.ToggleBagSlot(bag, slot)
+  if type(bag) ~= "number" or type(slot) ~= "number" then return false end
+  if not (C_Container and C_Container.GetContainerItemInfo) then return false end
+  local info = C_Container.GetContainerItemInfo(bag, slot)
+  local id = info and not (issecretvalue and issecretvalue(info.itemID)) and info.itemID or nil
+  if type(id) ~= "number" or id <= 0 then return false end
+  local included = Helper.db and Helper.db.vendor and Helper.db.vendor.included
+  if included and included[id] then
+    local function remove()
+      Vendor.SetIncluded(id, nil)
+    end
+    if Helper.Store and type(Helper.Store.Edit) == "function" then
+      Helper.Store.Edit("vendor", "Remove vendor item", remove)
+    elseif Helper.ApplyEditorAction then
+      Helper.ApplyEditorAction("vendor", "Remove vendor item", remove)
+    else
+      remove()
+    end
+    return true
+  end
+  local waited = false
+  local function confirmAdd()
+    local cur = C_Container.GetContainerItemInfo(bag, slot)
+    if not cur or cur.itemID ~= id then return false end
+    local okChoice = saleableChoice(cur, bag, slot) and cur.hyperlink
+    local price = okChoice and Helper.SellPrice(cur.hyperlink)
+    if okChoice and price == nil and not waited and Item and Item.CreateFromItemID then
+      waited = true
+      Item:CreateFromItemID(id):ContinueOnItemLoad(function() confirmAdd() end)
+      return true
+    end
+    if not okChoice or (price or 0) <= 0 then
+      Helper.Print("Choose a white or green item with a vendor price that is clear of quest requirements.")
+      return false
+    end
+    local function add()
+      Vendor.SetIncluded(id, cur.hyperlink)
+      Helper.Print(cur.hyperlink .. " added to your vendor list.")
+    end
+    if Helper.Store and type(Helper.Store.Edit) == "function" then
+      Helper.Store.Edit("vendor", "Add vendor item", add)
+    elseif Helper.ApplyEditorAction then
+      Helper.ApplyEditorAction("vendor", "Add vendor item", add)
+    else
+      add()
+    end
+    if open then Vendor.SellItemNow(id) end
+    return true
+  end
+  return confirmAdd()
+end
+
+-- Alt-clicking a bag item while at an open vendor adds it (if not yet remembered) and sells it right away.
+function Vendor.AltClickAtVendor(bag, slot)
+  if type(bag) ~= "number" or type(slot) ~= "number" then return false end
+  if not (C_Container and C_Container.GetContainerItemInfo) then return false end
+  local info = C_Container.GetContainerItemInfo(bag, slot)
+  local id = info and not (issecretvalue and issecretvalue(info.itemID)) and info.itemID or nil
+  if type(id) ~= "number" or id <= 0 then return false end
+  local waited = false
+  local function confirmAndSell()
+    local cur = C_Container.GetContainerItemInfo(bag, slot)
+    if not cur or cur.itemID ~= id then return false end
+    local okChoice = saleableChoice(cur, bag, slot) and cur.hyperlink
+    local price = okChoice and Helper.SellPrice(cur.hyperlink)
+    if okChoice and price == nil and not waited and Item and Item.CreateFromItemID then
+      waited = true
+      Item:CreateFromItemID(id):ContinueOnItemLoad(function() confirmAndSell() end)
+      return true
+    end
+    if not okChoice or (price or 0) <= 0 then
+      Helper.Print("Choose a white or green item with a vendor price that is clear of quest requirements.")
+      return false
+    end
+    local included = Helper.db and Helper.db.vendor and Helper.db.vendor.included
+    if not (included and included[id]) then
+      local function add()
+        Vendor.SetIncluded(id, cur.hyperlink)
+        Helper.Print(cur.hyperlink .. " added to your vendor list.")
+      end
+      if Helper.Store and type(Helper.Store.Edit) == "function" then
+        Helper.Store.Edit("vendor", "Add vendor item", add)
+      elseif Helper.ApplyEditorAction then
+        Helper.ApplyEditorAction("vendor", "Add vendor item", add)
+      else
+        add()
+      end
+      if open then Vendor.SellItemNow(id) end
+    else
+      if not (open and Vendor.SellItemNow(id)) then
+        Helper.Print(cur.hyperlink .. " is already on your vendor list.")
+      end
+    end
+    return true
+  end
+  return confirmAndSell()
+end
+
+local function IsJunkExcludedBag(bag)
+  if bag == 0 then
+    if C_Container and type(C_Container.GetBackpackSellJunkDisabled) == "function" then
+      local ok, disabled = pcall(C_Container.GetBackpackSellJunkDisabled)
+      if ok and not (issecretvalue and issecretvalue(disabled)) and disabled == true then return true end
+    end
+    return false
+  end
+  if C_Container and type(C_Container.GetBagSlotFlag) == "function" then
+    local flag = (Enum and Enum.BagSlotFlags and Enum.BagSlotFlags.ExcludeJunkSell) or 64
+    local ok, set = pcall(C_Container.GetBagSlotFlag, bag, flag)
+    if ok and not (issecretvalue and issecretvalue(set)) and set == true then return true end
+  end
+  return false
+end
+
 function Vendor.FindJunk(skipNew)
   local junk, loading = {}, false
   for _, bag in ipairs(Helper.Bags()) do
+    local skipGreys = IsJunkExcludedBag(bag)
     for slot = 1, C_Container.GetContainerNumSlots(bag) or 0 do
       local info = C_Container.GetContainerItemInfo(bag, slot)
-      if eligible(info, bag, slot) and not (skipNew and addedThisVisit[info.itemID]) then
+      if eligible(info, bag, slot)
+          and not (skipGreys and info.quality == Helper.POOR)
+          and not (skipNew and addedThisVisit[info.itemID]) then
         local key = Helper.ItemLinkKey(info.hyperlink)
         if key then
           local price = Helper.SellPrice(info.hyperlink)
@@ -227,7 +350,7 @@ function Vendor.Preview()
   for _, item in ipairs(junk) do
     local row = byKey[item.key]
     if not row then
-      row = { key = item.key, link = item.link, count = 0, value = 0, grey = item.grey }
+      row = { key = item.key, itemID = item.itemID, link = item.link, count = 0, value = 0, grey = item.grey }
       byKey[item.key], rows[#rows + 1] = row, row
     end
     row.count, row.value = row.count + item.count, row.value + item.count * item.price
@@ -390,6 +513,7 @@ local function ConfirmBuyback()
   local check = buybackCheck
   if not check then return end
   buybackCheck = nil
+  if not open or check.visit ~= generation then return end
   local still = {}
   for index = 1, GetNumBuybackItems() do
     local signature = BuybackSignature(index)
@@ -409,6 +533,9 @@ local function ConfirmBuyback()
   local settings = Helper.db.vendor
   if items > 0 then
     settings.lifetime = math.max(0, settings.lifetime - copper)
+    local bucket = TodayBucket(settings)
+    bucket.items = math.max(0, (bucket.items or 0) - items)
+    bucket.copper = math.max(0, (bucket.copper or 0) - copper)
     Log({ boughtBack = items, copper = copper })
     Helper.Print(("Bought back %d item%s for %s."):format(items, items == 1 and "" or "s", Helper.Money(copper)))
   else
@@ -422,15 +549,20 @@ end
 function Vendor.BuyBack()
   if not open then Helper.Print("Open a vendor first."); return false end
   if session then Helper.Print("Wait for the sale to finish."); return false end
+  if buybackCheck then return false end
   local rows = Vendor.BuybackRows()
   if #rows == 0 then Helper.Print("Nothing ReadyToWork sold at this visit is on the buyback list."); return false end
+  if Helper.FreeSlots and Helper.FreeSlots() == 0 then
+    Helper.Print("Free at least one bag slot before buying back items.")
+    return false
+  end
   local total = 0
   for _, row in ipairs(rows) do total = total + row.cost end
   if GetMoney() < total then
     Helper.Print(("Buying it all back costs %s, more than you have."):format(Helper.Money(total)))
     return false
   end
-  buybackCheck = { rows = rows }
+  buybackCheck = { visit = generation, rows = rows }
   -- (from the highest index down, so each buyback leaves the lower indexes where they were)
   for _, row in ipairs(rows) do
     if not pcall(BuybackItem, row.index) then break end
@@ -589,14 +721,20 @@ local function BuildButton()
     dropButton.label:SetPoint("RIGHT", -8, 0)
     if dropButton.label.SetWordWrap then dropButton.label:SetWordWrap(false) end
   end
+  if dropButton.RegisterForClicks then dropButton:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
   dropButton:SetScript("OnReceiveDrag", Vendor.DropBagItem)
-  dropButton:SetScript("OnClick", function()
-    if GetCursorInfo() == "item" then Vendor.DropBagItem() end
+  dropButton:SetScript("OnClick", function(_, mouseButton)
+    if mouseButton == "RightButton" then
+      if Vendor.OpenItemsManager then Vendor.OpenItemsManager() end
+    elseif GetCursorInfo() == "item" then
+      Vendor.DropBagItem()
+    end
   end)
   dropButton:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     GameTooltip:SetText("Add to auto-vendor")
-    GameTooltip:AddLine("Drop a white or green item from your bags to remember it for future visits.", 1, 1, 1, true)
+    GameTooltip:AddLine("Drop or Alt-click a white or green item from your bags to remember it and sell it now.", 1, 1, 1, true)
+    GameTooltip:AddLine("Right-click to open the searchable Auto-vendor Items Manager.", .7, .85, 1, true)
     GameTooltip:Show()
   end)
   dropButton:SetScript("OnLeave", function(self)
@@ -661,7 +799,7 @@ local function bulkProgress()
   if removed == batch.total and batch.counted == removed then session.bulk=nil end
 end
 local function nativeSale(junk, fromTicker)
-  if not (C_MerchantFrame and C_MerchantFrame.SellAllJunkItems and C_MerchantFrame.IsSellAllJunkEnabled
+  if bulkBlocked or not (C_MerchantFrame and C_MerchantFrame.SellAllJunkItems and C_MerchantFrame.IsSellAllJunkEnabled
       and C_MerchantFrame.IsSellAllJunkEnabled()) or GetCursorInfo() then return false end
   local batch={items={},money=GetMoney(),at=GetTime(),total=0,credited=0,counted=0,fromTicker=fromTicker or false}
   local counts = bagCounts()
@@ -676,7 +814,10 @@ local function nativeSale(junk, fromTicker)
   if batch.total==0 then return false end
   session.bulk=batch
   local ok=pcall(C_MerchantFrame.SellAllJunkItems)
-  if not ok then batch.blocked = true end
+  if not ok then
+    batch.blocked = true
+    bulkBlocked = true
+  end
   return true
 end
 local function Finish(reason)
@@ -759,12 +900,15 @@ local function Step()
     if session.bulk then
       if not session.bulk.blocked and now-session.bulk.at < SETTLE then return end
       if session.bulk.blocked then
+        bulkBlocked = true
         if not session.byClick or session.bulk.fromTicker then
           Vendor.clickOnly = true
           Helper.Print("The game blocked automatic selling. Use Sell items at the merchant.")
+          Finish("bulk sale blocked")
+          return
         end
-        Finish("bulk sale blocked")
-        return
+        -- Manual click fallback: bulk sale was blocked, clear bulk and proceed one stack at a time.
+        session.bulk = nil
       end
       -- Not all confirmed yet: what is left (greys the bulk sale missed, and the white items you chose) is
       -- sold one stack at a time below. (Before 1.30 the whites were skipped for the visit.)
@@ -788,7 +932,22 @@ local function Step()
   end
   if now - session.startedAt >= MAX_SECONDS then Finish("timeout"); return end
 
-  local junk, loading = Vendor.FindJunk(not session.byClick)
+  local junk, loading = Vendor.FindJunk((not session.byClick) and not session.allowIDs)
+  if session.onlyItemID then
+    local filtered = {}
+    for _, item in ipairs(junk) do
+      if item.itemID == session.onlyItemID then filtered[#filtered + 1] = item end
+    end
+    junk, loading = filtered, false
+  elseif session.allowIDs then
+    local filtered = {}
+    for _, item in ipairs(junk) do
+      if (not session.byClick and not addedThisVisit[item.itemID]) or session.allowIDs[item.itemID] then
+        filtered[#filtered + 1] = item
+      end
+    end
+    junk = filtered
+  end
   if not session.triedBulk then
     if loading and now - session.startedAt < SETTLE then return end
     session.triedBulk = true
@@ -836,9 +995,13 @@ function Vendor.SellNow()
   if not loading then
     session.triedBulk = true
     if nativeSale(junk, false) then
-      bulkProgress()
-      if session.bulk then return end
-      junk = Vendor.FindJunk()
+      if session.bulk and session.bulk.blocked then
+        session.bulk = nil
+      else
+        bulkProgress()
+        if session.bulk then return end
+        junk = Vendor.FindJunk()
+      end
     end
   end
   local now = GetTime()
@@ -850,6 +1013,1095 @@ function Vendor.SellNow()
     if not session or session.pending then break end
   end
   Step()
+end
+
+-- Sells all eligible stacks of one newly added/dropped item immediately at the open vendor.
+function Vendor.SellItemNow(itemID)
+  if not open or type(itemID) ~= "number" or itemID <= 0 then return false end
+  if session then
+    session.allowIDs = session.allowIDs or {}
+    session.allowIDs[itemID] = true
+    if session.onlyItemID and session.onlyItemID ~= itemID then
+      session.allowIDs[session.onlyItemID] = true
+      session.onlyItemID = nil
+    end
+    return true
+  end
+  if GetCursorInfo and GetCursorInfo() ~= nil then return false end
+  local allJunk = Vendor.FindJunk(false)
+  local targets = {}
+  for _, item in ipairs(allJunk) do
+    if item.itemID == itemID then targets[#targets + 1] = item end
+  end
+  if #targets == 0 then return false end
+  if not Begin(true) then return false end
+  session.onlyItemID = itemID
+  session.triedBulk = true
+  local now = GetTime()
+  for index, item in ipairs(targets) do
+    if index > CLICK_MAX then break end
+    Hand(item, now, false)
+    if not session or session.pending then break end
+  end
+  Step()
+  return true
+end
+
+-- Pop-out Auto-vendor Items Manager (O(1) 10-row pagination, Search, Filters, Bag picker & Sale preview) ----------
+
+local ITEMS_MANAGER_STRATA = "FULLSCREEN_DIALOG"
+local ITEMS_PAGE_SIZE = 10
+local FALLBACK_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
+
+local itemsWin
+local itemsFilter = "all"     -- "all" | "white" | "green" | "bags"
+local itemsLogFilter = "all"  -- "all" | "sales" | "repairs" | "buybacks"
+local itemsMode = "list"      -- "list" | "bags" | "preview" | "log"
+local itemsSearch = ""
+local itemsPage = 1
+local itemsConfirmClear = false
+local itemsCurrentMatches = {}
+
+local function SafePlain(v)
+  if v == nil then return nil end
+  if issecretvalue and issecretvalue(v) then return nil end
+  return v
+end
+
+local function IsProtectedInCombat(frame)
+  return InCombatLockdown and InCombatLockdown()
+    and frame and type(frame.IsProtected) == "function" and frame:IsProtected()
+end
+
+local function SetSolid(tex, r, g, b, a)
+  if tex.SetColorTexture then
+    tex:SetColorTexture(r, g, b, a or 1)
+  else
+    tex:SetTexture("Interface\\Buttons\\WHITE8x8")
+    tex:SetVertexColor(r, g, b, a or 1)
+  end
+end
+
+local function MakeBorder(frame, px)
+  local n = px or 1
+  local top = frame:CreateTexture(nil, "BORDER")
+  top:SetPoint("TOPLEFT", 0, 0); top:SetPoint("TOPRIGHT", 0, 0); top:SetHeight(n)
+  local bot = frame:CreateTexture(nil, "BORDER")
+  bot:SetPoint("BOTTOMLEFT", 0, 0); bot:SetPoint("BOTTOMRIGHT", 0, 0); bot:SetHeight(n)
+  local left = frame:CreateTexture(nil, "BORDER")
+  left:SetPoint("TOPLEFT", 0, 0); left:SetPoint("BOTTOMLEFT", 0, 0); left:SetWidth(n)
+  local right = frame:CreateTexture(nil, "BORDER")
+  right:SetPoint("TOPRIGHT", 0, 0); right:SetPoint("BOTTOMRIGHT", 0, 0); right:SetWidth(n)
+  return function(r, g, b, a)
+    SetSolid(top, r, g, b, a)
+    SetSolid(bot, r, g, b, a)
+    SetSolid(left, r, g, b, a)
+    SetSolid(right, r, g, b, a)
+  end
+end
+
+local function StyleMgrButton(btn, active, danger)
+  local W = Helper.Widgets
+  if W and W.Style then
+    W.Style(btn, danger and "danger" or (active and "primary" or nil))
+    return
+  end
+  if btn.bg then
+    if danger then
+      SetSolid(btn.bg, 0.34, 0.10, 0.12, 0.96)
+    elseif active then
+      SetSolid(btn.bg, 0.10, 0.32, 0.24, 0.96)
+    else
+      SetSolid(btn.bg, 0.12, 0.14, 0.18, 0.96)
+    end
+  end
+end
+
+local function MakeMgrButton(parent, text, style, w, h)
+  local W = Helper.Widgets
+  local btn
+  if W and W.Button then
+    btn = W.Button(parent, text, style)
+  else
+    btn = CreateFrame("Button", nil, parent)
+    btn.bg = btn:CreateTexture(nil, "BACKGROUND")
+    btn.bg:SetAllPoints()
+    SetSolid(btn.bg, 0.12, 0.14, 0.18, 0.96)
+    btn.setBorder = MakeBorder(btn, 1)
+    btn.setBorder(1, 1, 1, 0.18)
+    btn.label = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    btn.label:SetPoint("CENTER")
+    btn.label:SetText(text or "")
+  end
+  btn:SetSize(w, h)
+  return btn
+end
+
+local function ItemIcon(id)
+  if C_Item and type(C_Item.GetItemIconByID) == "function" then
+    local ok, icon = pcall(C_Item.GetItemIconByID, id)
+    icon = ok and SafePlain(icon) or nil
+    if icon then return icon end
+  end
+  return FALLBACK_ICON
+end
+
+local function ItemQuality(id, bagEntry)
+  if bagEntry and bagEntry.quality ~= nil then return bagEntry.quality end
+  if C_Item and type(C_Item.GetItemQualityByID) == "function" then
+    local ok, q = pcall(C_Item.GetItemQualityByID, id)
+    q = ok and SafePlain(q) or nil
+    if type(q) == "number" then return q end
+  end
+  local getInfo = C_Item and C_Item.GetItemInfo
+  if type(getInfo) == "function" then
+    local ok, _, _, q = pcall(getInfo, id)
+    q = ok and SafePlain(q) or nil
+    if type(q) == "number" then return q end
+  end
+  return nil
+end
+
+local function ItemUnitPrice(id, label, bagEntry)
+  if bagEntry and type(bagEntry.price) == "number" and bagEntry.price > 0 then
+    return bagEntry.price
+  end
+  if Helper.SellPrice then
+    local p = SafePlain(Helper.SellPrice(label or id))
+    if type(p) == "number" and p > 0 then return p end
+  end
+  return nil
+end
+
+local function BagItemSnapshot()
+  local included = (Helper.db and Helper.db.vendor and Helper.db.vendor.included) or {}
+  local inBags, choicesByID, bagChoices = {}, {}, {}
+  local bags = Helper.Bags and Helper.Bags() or {}
+  for _, bag in ipairs(bags) do
+    local numSlots = (C_Container and C_Container.GetContainerNumSlots and C_Container.GetContainerNumSlots(bag)) or 0
+    for slot = 1, numSlots do
+      local info = C_Container.GetContainerItemInfo(bag, slot)
+      if saleableChoice(info, bag, slot) then
+        local id = SafePlain(info.itemID)
+        local link = SafePlain(info.hyperlink)
+        local quality = SafePlain(info.quality)
+        local stack = SafePlain(info.stackCount) or 1
+        local icon = SafePlain(info.iconFileID)
+        if id then
+          local price = Helper.SellPrice and SafePlain(Helper.SellPrice(link or id)) or nil
+          if price == nil or price > 0 then
+            local entry = inBags[id]
+            if not entry then
+              entry = {
+                link = link,
+                quality = quality,
+                icon = icon or ItemIcon(id),
+                price = (type(price) == "number" and price > 0) and price or nil,
+                count = stack,
+              }
+              inBags[id] = entry
+            else
+              entry.count = entry.count + stack
+              if not entry.link and link then entry.link = link end
+              if not entry.price and type(price) == "number" and price > 0 then entry.price = price end
+            end
+            if not included[id] and not choicesByID[id] then
+              local display = link or Vendor.Label(id)
+              local plain = PlainName(display) or ("Item #" .. tostring(id))
+              local rec = {
+                itemID = id,
+                name = plain,
+                label = display,
+                sort = plain:lower(),
+                quality = quality,
+                icon = entry.icon or FALLBACK_ICON,
+                price = entry.price,
+                count = stack,
+                inBags = true,
+              }
+              choicesByID[id] = rec
+              bagChoices[#bagChoices + 1] = rec
+            elseif choicesByID[id] then
+              choicesByID[id].count = entry.count
+              if not choicesByID[id].price and entry.price then choicesByID[id].price = entry.price end
+            end
+          end
+        end
+      end
+    end
+  end
+  table.sort(bagChoices, function(a, b)
+    if a.sort ~= b.sort then return a.sort < b.sort end
+    return a.itemID < b.itemID
+  end)
+  return inBags, bagChoices
+end
+
+local function BuildIncludedItems(inBags)
+  local included = (Helper.db and Helper.db.vendor and Helper.db.vendor.included) or {}
+  local list = {}
+  for id, savedName in pairs(included) do
+    local bagEntry = inBags and inBags[id] or nil
+    local label = (bagEntry and bagEntry.link) or Vendor.Label(id)
+    local plain = PlainName(label) or (type(savedName) == "string" and savedName) or ("Item #" .. tostring(id))
+    local quality = ItemQuality(id, bagEntry)
+    local icon = (bagEntry and bagEntry.icon) or ItemIcon(id)
+    local price = ItemUnitPrice(id, label, bagEntry)
+    list[#list + 1] = {
+      itemID = id,
+      name = plain,
+      label = label,
+      sort = plain:lower(),
+      quality = quality,
+      icon = icon,
+      price = price,
+      inBags = bagEntry ~= nil,
+      bagCount = bagEntry and bagEntry.count or 0,
+    }
+  end
+  table.sort(list, function(a, b)
+    if a.sort ~= b.sort then return a.sort < b.sort end
+    return a.itemID < b.itemID
+  end)
+  return list
+end
+
+function Vendor.IncludedItems()
+  local inBags = BagItemSnapshot()
+  return BuildIncludedItems(inBags)
+end
+
+local function MatchesSearch(name, label, itemID, needle)
+  if needle == "" then return true end
+  if tostring(itemID or ""):find(needle, 1, true) then return true end
+  local plain = (type(label) == "string" and (label:match("|h%[(.-)%]|h") or label)) or name or ""
+  if plain:lower():find(needle, 1, true) then return true end
+  if type(name) == "string" and name:lower():find(needle, 1, true) then return true end
+  return false
+end
+
+local function BuildPreviewEntries()
+  local rows, total, count, loading = Vendor.Preview()
+  local list = {}
+  for i = 1, #rows do
+    local r = rows[i]
+    local display = r.link or r.key or ("Item #" .. tostring(r.itemID or i))
+    local plain = PlainName(display) or tostring(display)
+    list[#list + 1] = {
+      itemID = r.itemID,
+      name = plain,
+      label = display,
+      sort = plain:lower(),
+      icon = r.itemID and ItemIcon(r.itemID) or FALLBACK_ICON,
+      count = r.count,
+      value = r.value,
+      grey = r.grey == true,
+      isPreview = true,
+    }
+  end
+  return list, total, count, loading
+end
+
+local function BuildLogEntries()
+  local log = (Helper.db and Helper.db.vendor and type(Helper.db.vendor.log) == "table") and Helper.db.vendor.log or {}
+  local list = {}
+  local salesCount, repairsCount, buybacksCount = 0, 0, 0
+  for i = #log, 1, -1 do
+    local entry = log[i]
+    local kind = "other"
+    local icon = "Interface\\Icons\\INV_Misc_Note_01"
+    local amount = ""
+    if type(entry) == "table" then
+      if entry.repair then
+        kind = "repairs"
+        repairsCount = repairsCount + 1
+        icon = "Interface\\Icons\\Trade_BlackSmithing"
+        amount = Helper.Money(entry.repair) .. (entry.guild and " (Guild)" or "")
+      elseif entry.boughtBack then
+        kind = "buybacks"
+        buybacksCount = buybacksCount + 1
+        icon = "Interface\\Icons\\INV_Misc_Bag_08"
+        amount = Helper.Money(entry.copper or 0)
+      elseif entry.items then
+        kind = "sales"
+        salesCount = salesCount + 1
+        icon = "Interface\\Icons\\INV_Misc_Coin_01"
+        amount = Helper.Money(entry.copper or 0)
+      end
+    end
+    local text = Vendor.LogLine(entry)
+    list[#list + 1] = {
+      isLog = true,
+      logKind = kind,
+      name = text,
+      label = text,
+      icon = icon,
+      metaText = amount,
+    }
+  end
+  return list, salesCount, repairsCount, buybacksCount
+end
+
+local function RefreshItemsManagerUI()
+  if not (itemsWin and itemsWin:IsShown()) then return end
+  local inBags, bagChoices = BagItemSnapshot()
+  local allItems = BuildIncludedItems(inBags)
+  local totalCount, whiteCount, greenCount, inBagsCount = #allItems, 0, 0, 0
+  for i = 1, totalCount do
+    local rec = allItems[i]
+    if rec.quality == COMMON then whiteCount = whiteCount + 1
+    elseif rec.quality == UNCOMMON then greenCount = greenCount + 1 end
+    if rec.inBags then inBagsCount = inBagsCount + 1 end
+  end
+
+  local logEntries, salesCount, repairsCount, buybacksCount
+  if itemsMode == "log" then
+    logEntries, salesCount, repairsCount, buybacksCount = BuildLogEntries()
+    itemsWin.subtitle:SetText(("Vendor activity log  ·  %d entries (%d sales  ·  %d repairs  ·  %d buybacks)"):format(
+      #logEntries, salesCount, repairsCount, buybacksCount))
+    itemsWin.allPill.label:SetText(("All (%d)"):format(#logEntries))
+    itemsWin.whitePill.label:SetText(("Sales (%d)"):format(salesCount))
+    itemsWin.greenPill.label:SetText(("Repairs (%d)"):format(repairsCount))
+    itemsWin.inBagsPill.label:SetText(("Buybacks (%d)"):format(buybacksCount))
+    StyleMgrButton(itemsWin.allPill, itemsLogFilter == "all", false)
+    StyleMgrButton(itemsWin.whitePill, itemsLogFilter == "sales", false)
+    StyleMgrButton(itemsWin.greenPill, itemsLogFilter == "repairs", false)
+    StyleMgrButton(itemsWin.inBagsPill, itemsLogFilter == "buybacks", false)
+  else
+    itemsWin.subtitle:SetText(("Per-character  ·  %d saved (%d white  ·  %d green  ·  %d in bags)"):format(
+      totalCount, whiteCount, greenCount, inBagsCount))
+    itemsWin.allPill.label:SetText(("All (%d)"):format(totalCount))
+    itemsWin.whitePill.label:SetText(("White (%d)"):format(whiteCount))
+    itemsWin.greenPill.label:SetText(("Green (%d)"):format(greenCount))
+    itemsWin.inBagsPill.label:SetText(("In bags (%d)"):format(inBagsCount))
+    StyleMgrButton(itemsWin.allPill, itemsMode == "list" and itemsFilter == "all", false)
+    StyleMgrButton(itemsWin.whitePill, itemsMode == "list" and itemsFilter == "white", false)
+    StyleMgrButton(itemsWin.greenPill, itemsMode == "list" and itemsFilter == "green", false)
+    StyleMgrButton(itemsWin.inBagsPill, itemsMode == "list" and itemsFilter == "bags", false)
+  end
+
+  itemsWin.pickBagsBtn.label:SetText(itemsMode == "bags" and "Back to list" or "+ From bags")
+  itemsWin.previewBtn.label:SetText(itemsMode == "preview" and "Back to list" or "Ready to sell")
+  if itemsWin.logBtn then
+    itemsWin.logBtn.label:SetText(itemsMode == "log" and "Back to list" or "Vendor log")
+    StyleMgrButton(itemsWin.logBtn, itemsMode == "log", false)
+  end
+  StyleMgrButton(itemsWin.pickBagsBtn, itemsMode == "bags", false)
+  StyleMgrButton(itemsWin.previewBtn, itemsMode == "preview", false)
+
+  local needle = (itemsSearch or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+  local source, previewTotal, previewCount, previewLoading
+  if itemsMode == "bags" then
+    source = bagChoices
+  elseif itemsMode == "preview" then
+    source, previewTotal, previewCount, previewLoading = BuildPreviewEntries()
+  elseif itemsMode == "log" then
+    source = logEntries
+  else
+    source = allItems
+  end
+
+  local matches = {}
+  for i = 1, #source do
+    local rec = source[i]
+    local filterOk
+    if itemsMode == "log" then
+      filterOk = (itemsLogFilter == "all") or (rec.logKind == itemsLogFilter)
+    else
+      filterOk = (itemsMode ~= "list")
+        or (itemsFilter == "all")
+        or (itemsFilter == "white" and rec.quality == COMMON)
+        or (itemsFilter == "green" and rec.quality == UNCOMMON)
+        or (itemsFilter == "bags" and rec.inBags == true)
+    end
+    if filterOk and MatchesSearch(rec.name, rec.label, rec.itemID, needle) then
+      matches[#matches + 1] = rec
+    end
+  end
+  itemsCurrentMatches = matches
+
+  local totalPages = math.max(1, math.ceil(#matches / ITEMS_PAGE_SIZE))
+  if itemsPage > totalPages then itemsPage = totalPages end
+  if itemsPage < 1 then itemsPage = 1 end
+
+  local startIdx = (itemsPage - 1) * ITEMS_PAGE_SIZE + 1
+  for i = 1, ITEMS_PAGE_SIZE do
+    local row = itemsWin.rows[i]
+    local rec = matches[startIdx + i - 1]
+    if rec then
+      row.record = rec
+      row.icon:SetTexture(rec.icon or FALLBACK_ICON)
+      row.name:SetText(rec.label or rec.name)
+      if itemsMode == "log" then
+        row.addBtn:Hide()
+        row.removeBtn:Hide()
+        row.tag:Hide()
+        row.meta:SetText(rec.metaText or "")
+        if row.meta.SetTextColor then row.meta:SetTextColor(0.82, 0.86, 0.90, 1) end
+      elseif itemsMode == "bags" then
+        row.removeBtn:Hide()
+        row.tag:Hide()
+        row.addBtn:Show()
+        if rec.price then
+          row.meta:SetText(rec.count and rec.count > 1
+            and ("x%d  ·  %s"):format(rec.count, Helper.Money(rec.price))
+            or Helper.Money(rec.price))
+        else
+          row.meta:SetText(rec.count and rec.count > 1 and ("x%d"):format(rec.count) or "")
+        end
+        if row.meta.SetTextColor then row.meta:SetTextColor(0.84, 0.86, 0.90, 1) end
+      elseif itemsMode == "preview" then
+        row.addBtn:Hide()
+        if rec.grey then
+          row.removeBtn:Hide()
+          row.tag:Show()
+        else
+          row.tag:Hide()
+          row.removeBtn:Show()
+        end
+        row.meta:SetText(("x%d  ·  %s"):format(rec.count or 1, Helper.Money(rec.value or 0)))
+        if row.meta.SetTextColor then row.meta:SetTextColor(0.55, 0.92, 0.66, 1) end
+      else
+        row.addBtn:Hide()
+        row.tag:Hide()
+        row.removeBtn:Show()
+        if rec.inBags and rec.price then
+          row.meta:SetText(rec.bagCount and rec.bagCount > 1
+            and ("%s  ·  x%d"):format(Helper.Money(rec.price), rec.bagCount)
+            or (Helper.Money(rec.price) .. "  ·  In bags"))
+          if row.meta.SetTextColor then row.meta:SetTextColor(0.55, 0.92, 0.66, 1) end
+        elseif rec.price then
+          row.meta:SetText(Helper.Money(rec.price))
+          if row.meta.SetTextColor then row.meta:SetTextColor(0.82, 0.84, 0.88, 1) end
+        elseif rec.inBags then
+          row.meta:SetText(rec.bagCount and rec.bagCount > 1 and ("In bags (x%d)"):format(rec.bagCount) or "In bags")
+          if row.meta.SetTextColor then row.meta:SetTextColor(0.55, 0.92, 0.66, 1) end
+        else
+          row.meta:SetText("")
+        end
+      end
+      row:Show()
+    else
+      row.record = nil
+      row:Hide()
+    end
+  end
+
+  if #matches == 0 then
+    if itemsMode == "bags" then
+      itemsWin.emptyText:SetText("No other saleable white or green items found in your bags.")
+    elseif itemsMode == "preview" then
+      itemsWin.emptyText:SetText(needle ~= ""
+        and "No saleable items match your search."
+        or "Nothing in your bags is ready to sell right now.")
+    elseif itemsMode == "log" then
+      itemsWin.emptyText:SetText(needle ~= ""
+        and "No vendor log entries match your search."
+        or "No vendor activity recorded yet.")
+    elseif totalCount == 0 then
+      itemsWin.emptyText:SetText("No remembered white or green items yet. Drop an item above or click + From bags to pick from your bags.")
+    else
+      itemsWin.emptyText:SetText("No remembered items match your current search or filter.")
+    end
+    itemsWin.emptyText:Show()
+  else
+    itemsWin.emptyText:Hide()
+  end
+
+  local showClear = (itemsMode == "list" or itemsMode == "log")
+  local canClear = showClear and (#matches > 0)
+  itemsWin.clearBtn:SetShown(showClear)
+  if itemsWin.clearBtn.SetEnabled then itemsWin.clearBtn:SetEnabled(canClear) end
+  itemsWin.clearBtn:SetAlpha(canClear and 1 or 0.42)
+  if itemsConfirmClear and canClear then
+    itemsWin.clearBtn.label:SetText("Confirm clear?")
+    StyleMgrButton(itemsWin.clearBtn, false, true)
+  else
+    itemsConfirmClear = false
+    if itemsMode == "log" then
+      itemsWin.clearBtn.label:SetText("Clear log")
+    else
+      local filtered = (itemsFilter ~= "all") or (needle ~= "")
+      itemsWin.clearBtn.label:SetText(filtered and ("Clear shown (%d)"):format(#matches) or "Clear all")
+    end
+    StyleMgrButton(itemsWin.clearBtn, false, false)
+  end
+
+  if itemsMode == "preview" then
+    if (previewCount or 0) > 0 then
+      itemsWin.previewSummary:SetText(("Total: %s (%d item%s)%s"):format(
+        Helper.Money(previewTotal or 0),
+        previewCount,
+        previewCount == 1 and "" or "s",
+        previewLoading and "  ·  loading..." or ""))
+    else
+      itemsWin.previewSummary:SetText(previewLoading and "Loading item prices..." or "Nothing ready to sell")
+    end
+    itemsWin.previewSummary:Show()
+  else
+    itemsWin.previewSummary:Hide()
+  end
+
+  itemsWin.pageText:SetText(("Page %d / %d"):format(itemsPage, totalPages))
+  local hasPrev = itemsPage > 1
+  local hasNext = itemsPage < totalPages
+  if itemsWin.prevBtn.SetEnabled then itemsWin.prevBtn:SetEnabled(hasPrev) end
+  if itemsWin.nextBtn.SetEnabled then itemsWin.nextBtn:SetEnabled(hasNext) end
+  itemsWin.prevBtn:SetAlpha(hasPrev and 1 or 0.42)
+  itemsWin.nextBtn:SetAlpha(hasNext and 1 or 0.42)
+end
+
+local function EnsureItemsManager()
+  if itemsWin then return itemsWin end
+  if type(CreateFrame) ~= "function" then return nil end
+  local W = Helper.Widgets
+  local win = CreateFrame("Frame", "ReadyToWorkVendorItemsWindow", UIParent)
+  win:SetSize(600, 560)
+  win:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+  win:SetFrameStrata(ITEMS_MANAGER_STRATA)
+  win:SetToplevel(true)
+  win:SetFrameLevel(20)
+  win:EnableMouse(true)
+  if win.EnableMouseWheel then win:EnableMouseWheel(true) end
+  win:SetScript("OnMouseWheel", function(_, delta)
+    if type(delta) ~= "number" or delta == 0 then return end
+    local step = (type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true) and 5 or 1
+    local totalPages = math.max(1, math.ceil(#itemsCurrentMatches / ITEMS_PAGE_SIZE))
+    local nextPage = delta < 0 and math.min(totalPages, itemsPage + step) or math.max(1, itemsPage - step)
+    if nextPage ~= itemsPage then
+      itemsPage = nextPage
+      itemsConfirmClear = false
+      RefreshItemsManagerUI()
+    end
+  end)
+  win:SetMovable(true)
+  win:SetClampedToScreen(true)
+  win:RegisterForDrag("LeftButton")
+  win:SetScript("OnDragStart", function(self)
+    if IsProtectedInCombat(self) then return end
+    self.moving = true
+    self:StartMoving()
+  end)
+  win:SetScript("OnDragStop", function(self)
+    if not self.moving then return end
+    self.moving = nil
+    if not IsProtectedInCombat(self) then self:StopMovingOrSizing() end
+  end)
+  win:SetScript("OnHide", function(self)
+    if self.moving then
+      self.moving = nil
+      if not IsProtectedInCombat(self) then self:StopMovingOrSizing() end
+    end
+    itemsConfirmClear = false
+    local explicit = self._explicitClose
+    self._explicitClose = nil
+    local closedAt = type(GetTime) == "function" and GetTime() or 0
+    if not explicit and (itemsSearch or "") ~= "" then
+      local keepOver = self._openedOverSettings
+      itemsSearch = ""
+      itemsPage = 1
+      if win.searchBox and win.searchBox.SetText then win.searchBox:SetText("") end
+      if C_Timer and C_Timer.After then
+        C_Timer.After(0, function()
+          local sw = _G.ReadyToWorkSettingsWindow
+          if keepOver and sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
+            if Helper.OpenSettings then Helper.OpenSettings() end
+          end
+          self._openedOverSettings = keepOver
+          self:Show()
+          if self.Raise then self:Raise() end
+          RefreshItemsManagerUI()
+        end)
+      end
+      return
+    end
+    if self._openedOverSettings then
+      self._openedOverSettings = nil
+      if C_Timer and C_Timer.After then
+        C_Timer.After(0, function()
+          local sw = _G.ReadyToWorkSettingsWindow
+          if sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
+            if Helper.OpenSettings then Helper.OpenSettings() end
+          end
+        end)
+      end
+    end
+  end)
+
+  if W and W.Shadow then W.Shadow(win, 18, 0.58) end
+  if W and W.Surface then
+    W.Surface(win, "lg", W.colors.window, W.colors.borderStrong, "BACKGROUND", -1)
+    if W.TopSheen then W.TopSheen(win, 0.03) end
+  else
+    local bg = win:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints()
+    SetSolid(bg, 0.05, 0.06, 0.08, 0.98)
+    MakeBorder(win, 1)(1, 1, 1, 0.18)
+  end
+
+  if W and W.IconBadge then
+    local badge = W.IconBadge(win, "Interface\\Icons\\INV_Misc_Coin_01", 20, 32)
+    badge:SetPoint("TOPLEFT", 16, -12)
+  else
+    local icon = win:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(32, 32)
+    icon:SetPoint("TOPLEFT", 16, -12)
+    icon:SetTexture("Interface\\Icons\\INV_Misc_Coin_01")
+  end
+
+  local closeBtn = MakeMgrButton(win, "X", nil, 26, 26)
+  closeBtn:SetPoint("TOPRIGHT", -14, -14)
+  closeBtn:SetScript("OnClick", function() win._explicitClose = true; win:Hide() end)
+  win.closeBtn = closeBtn
+
+  win.title = (W and W.Font) and W.Font(win, "h1") or win:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  win.title:SetPoint("TOPLEFT", 56, -12)
+  win.title:SetPoint("TOPRIGHT", -50, -12)
+  win.title:SetHeight(18)
+  win.title:SetJustifyH("LEFT")
+  if win.title.SetWordWrap then win.title:SetWordWrap(false) end
+  win.title:SetText("Auto-vendor items")
+
+  win.subtitle = (W and W.Font) and W.Font(win, "dim") or win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.subtitle:SetPoint("TOPLEFT", 56, -32)
+  win.subtitle:SetPoint("TOPRIGHT", -50, -32)
+  win.subtitle:SetHeight(14)
+  win.subtitle:SetJustifyH("LEFT")
+  if win.subtitle.SetWordWrap then win.subtitle:SetWordWrap(false) end
+
+  local hdrLine = win:CreateTexture(nil, "ARTWORK")
+  SetSolid(hdrLine, 1, 1, 1, 0.08)
+  hdrLine:SetPoint("TOPLEFT", 16, -54)
+  hdrLine:SetPoint("TOPRIGHT", -16, -54)
+  hdrLine:SetHeight(1)
+
+  -- Row 1: Search box + All / White / Green / In bags (or Sales / Repairs / Buybacks in log mode)
+  local function cycleVendorPill(_, delta)
+    if type(delta) ~= "number" or delta == 0 then return end
+    local order = itemsMode == "log" and { "all", "sales", "repairs", "buybacks" } or { "all", "white", "green", "bags" }
+    local cur = itemsMode == "log" and itemsLogFilter or itemsFilter
+    local idx = 1
+    for i = 1, #order do if order[i] == cur then idx = i; break end end
+    local nextIdx = math.max(1, math.min(#order, idx + (delta < 0 and 1 or -1)))
+    if nextIdx ~= idx then
+      if itemsMode == "log" then itemsLogFilter = order[nextIdx]
+      else itemsMode = "list"; itemsFilter = order[nextIdx] end
+      itemsPage = 1; itemsConfirmClear = false
+      RefreshItemsManagerUI()
+    end
+  end
+
+  win.inBagsPill = MakeMgrButton(win, "In bags (0)", nil, 86, 28)
+  win.inBagsPill:SetPoint("TOPRIGHT", -16, -64)
+  win.inBagsPill:SetScript("OnClick", function()
+    if itemsMode == "log" then itemsLogFilter = "buybacks" else itemsMode = "list"; itemsFilter = "bags" end
+    itemsPage = 1; itemsConfirmClear = false
+    RefreshItemsManagerUI()
+  end)
+
+  win.greenPill = MakeMgrButton(win, "Green (0)", nil, 82, 28)
+  win.greenPill:SetPoint("TOPRIGHT", win.inBagsPill, "TOPLEFT", -6, 0)
+  win.greenPill:SetScript("OnClick", function()
+    if itemsMode == "log" then itemsLogFilter = "repairs" else itemsMode = "list"; itemsFilter = "green" end
+    itemsPage = 1; itemsConfirmClear = false
+    RefreshItemsManagerUI()
+  end)
+
+  win.whitePill = MakeMgrButton(win, "White (0)", nil, 82, 28)
+  win.whitePill:SetPoint("TOPRIGHT", win.greenPill, "TOPLEFT", -6, 0)
+  win.whitePill:SetScript("OnClick", function()
+    if itemsMode == "log" then itemsLogFilter = "sales" else itemsMode = "list"; itemsFilter = "white" end
+    itemsPage = 1; itemsConfirmClear = false
+    RefreshItemsManagerUI()
+  end)
+
+  win.allPill = MakeMgrButton(win, "All (0)", nil, 72, 28)
+  win.allPill:SetPoint("TOPRIGHT", win.whitePill, "TOPLEFT", -6, 0)
+  win.allPill:SetScript("OnClick", function()
+    if itemsMode == "log" then itemsLogFilter = "all" else itemsMode = "list"; itemsFilter = "all" end
+    itemsPage = 1; itemsConfirmClear = false
+    RefreshItemsManagerUI()
+  end)
+
+  for _, pill in ipairs({ win.allPill, win.whitePill, win.greenPill, win.inBagsPill }) do
+    if pill.EnableMouseWheel then pill:EnableMouseWheel(true) end
+    pill:SetScript("OnMouseWheel", cycleVendorPill)
+  end
+
+  local searchBox
+  if W and W.Input then
+    searchBox = W.Input(win, "ReadyToWorkVendorItemsSearch", "Search by name or item ID...")
+  else
+    searchBox = CreateFrame("EditBox", "ReadyToWorkVendorItemsSearch", win)
+    if searchBox.SetAutoFocus then searchBox:SetAutoFocus(false) end
+    local sbg = searchBox:CreateTexture(nil, "BACKGROUND")
+    sbg:SetAllPoints()
+    SetSolid(sbg, 0.08, 0.09, 0.11, 0.96)
+  end
+  searchBox:SetPoint("TOPLEFT", 16, -64)
+  searchBox:SetPoint("TOPRIGHT", win.allPill, "TOPLEFT", -8, 0)
+  searchBox:SetHeight(28)
+  local onSearchChange = function(self)
+    itemsSearch = (self.GetText and self:GetText()) or ""
+    itemsPage = 1
+    itemsConfirmClear = false
+    RefreshItemsManagerUI()
+  end
+  if searchBox.HookScript then
+    searchBox:HookScript("OnTextChanged", onSearchChange)
+  else
+    searchBox:SetScript("OnTextChanged", onSearchChange)
+  end
+  searchBox.onClear = function()
+    itemsSearch = ""
+    itemsPage = 1
+    itemsConfirmClear = false
+    RefreshItemsManagerUI()
+  end
+  win.searchBox = searchBox
+
+  -- Row 2: Add, Preview & Log strip (Drop target + From bags + Ready to sell + Vendor log)
+  win.logBtn = MakeMgrButton(win, "Vendor log", nil, 86, 28)
+  win.logBtn:SetPoint("TOPRIGHT", -16, -100)
+  win.logBtn:SetScript("OnClick", function()
+    itemsMode = itemsMode == "log" and "list" or "log"
+    itemsLogFilter = "all"; itemsPage = 1; itemsConfirmClear = false
+    RefreshItemsManagerUI()
+  end)
+
+  win.previewBtn = MakeMgrButton(win, "Ready to sell", nil, 108, 28)
+  win.previewBtn:SetPoint("TOPRIGHT", win.logBtn, "TOPLEFT", -6, 0)
+  win.previewBtn:SetScript("OnClick", function()
+    itemsMode = itemsMode == "preview" and "list" or "preview"
+    itemsPage = 1; itemsConfirmClear = false
+    RefreshItemsManagerUI()
+  end)
+
+  win.pickBagsBtn = MakeMgrButton(win, "+ From bags", nil, 98, 28)
+  win.pickBagsBtn:SetPoint("TOPRIGHT", win.previewBtn, "TOPLEFT", -6, 0)
+  win.pickBagsBtn:SetScript("OnClick", function()
+    itemsMode = itemsMode == "bags" and "list" or "bags"
+    itemsPage = 1; itemsConfirmClear = false
+    RefreshItemsManagerUI()
+  end)
+
+  local drop = CreateFrame("Button", nil, win)
+  drop:SetPoint("TOPLEFT", 16, -100)
+  drop:SetPoint("TOPRIGHT", win.pickBagsBtn, "TOPLEFT", -8, 0)
+  drop:SetHeight(28)
+  if W and W.Surface then
+    W.Surface(drop, "md", { 0.068, 0.074, 0.088, 1 }, W.colors.accentBorder)
+    if W.Highlight then W.Highlight(drop, "md") end
+  else
+    local dbg = drop:CreateTexture(nil, "BACKGROUND")
+    dbg:SetAllPoints()
+    SetSolid(dbg, 0.07, 0.08, 0.10, 0.96)
+    MakeBorder(drop, 1)(0.20, 0.80, 0.56, 0.55)
+  end
+  drop.label = (W and W.Font) and W.Font(drop, "dim") or drop:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  drop.label:SetPoint("LEFT", 10, 0)
+  drop.label:SetPoint("RIGHT", -10, 0)
+  drop.label:SetHeight(16)
+  drop.label:SetJustifyH("LEFT")
+  if drop.label.SetWordWrap then drop.label:SetWordWrap(false) end
+  drop.label:SetText("Drop a white/green item here — or Alt-click in bags")
+  drop:SetScript("OnReceiveDrag", function()
+    if Vendor.DropBagItem() then RefreshItemsManagerUI() end
+  end)
+  drop:SetScript("OnClick", function()
+    if GetCursorInfo and GetCursorInfo() == "item" and Vendor.DropBagItem() then
+      RefreshItemsManagerUI()
+    end
+  end)
+  win.dropZone = drop
+
+  -- Main list: strictly 10 pre-allocated pooled rows (O(1) widgets for any number of items)
+  win.rows = {}
+  for i = 1, ITEMS_PAGE_SIZE do
+    local row = CreateFrame("Button", nil, win)
+    if row.RegisterForClicks then row:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
+    local rowTop = -136 - (i - 1) * 36
+    row:SetPoint("TOPLEFT", 16, rowTop)
+    row:SetPoint("TOPRIGHT", -16, rowTop)
+    row:SetHeight(36)
+    row:EnableMouse(true)
+    row:SetScript("OnClick", function(self, mouseBtn)
+      local rec = self.record
+      if not rec then return end
+      local pureAlt = mouseBtn == "LeftButton"
+        and (type(IsAltKeyDown) == "function" and IsAltKeyDown() == true)
+        and not (type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true)
+        and not (type(IsControlKeyDown) == "function" and IsControlKeyDown() == true)
+      if mouseBtn == "LeftButton" and not pureAlt and Helper.Manager and Helper.Manager.HandleModifiedRowClick
+          and Helper.Manager.HandleModifiedRowClick(rec) then
+        return
+      end
+      if (mouseBtn == "RightButton" or pureAlt) and rec.itemID and not rec.isLog then
+        itemsConfirmClear = false
+        if itemsMode == "bags" then
+          local run = function() Vendor.SetIncluded(rec.itemID, rec.label or rec.name) end
+          if Helper.Store and type(Helper.Store.Edit) == "function" then
+            Helper.Store.Edit("vendor", "Add vendor item", run)
+          else
+            run()
+          end
+          if open then Vendor.SellItemNow(rec.itemID) end
+          RefreshItemsManagerUI()
+        elseif itemsMode == "list" or (itemsMode == "preview" and not rec.grey) then
+          local run = function() Vendor.SetIncluded(rec.itemID, nil) end
+          if Helper.Store and type(Helper.Store.Edit) == "function" then
+            Helper.Store.Edit("vendor", "Remove vendor item", run)
+          else
+            run()
+          end
+          RefreshItemsManagerUI()
+        end
+      end
+    end)
+
+    local div = row:CreateTexture(nil, "BACKGROUND")
+    SetSolid(div, 1, 1, 1, 0.065)
+    div:SetPoint("BOTTOMLEFT", 0, 0)
+    div:SetPoint("BOTTOMRIGHT", 0, 0)
+    div:SetHeight(1)
+
+    row.icon = row:CreateTexture(nil, "ARTWORK")
+    row.icon:SetSize(22, 22)
+    row.icon:SetPoint("LEFT", 4, 0)
+    row.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+
+    row.removeBtn = MakeMgrButton(row, "Remove", nil, 74, 26)
+    row.removeBtn:SetPoint("RIGHT", 0, 0)
+    row.removeBtn:SetScript("OnClick", function()
+      local rec = row.record
+      if not (rec and rec.itemID) then return end
+      itemsConfirmClear = false
+      local run = function() Vendor.SetIncluded(rec.itemID, nil) end
+      if Helper.Store and type(Helper.Store.Edit) == "function" then
+        Helper.Store.Edit("vendor", "Remove vendor item", run)
+      else
+        run()
+      end
+      RefreshItemsManagerUI()
+    end)
+
+    row.addBtn = MakeMgrButton(row, "+ Add", nil, 74, 26)
+    row.addBtn:SetPoint("RIGHT", 0, 0)
+    if row.addBtn.label and row.addBtn.label.SetTextColor then
+      row.addBtn.label:SetTextColor(0.36, 0.90, 0.60, 1)
+    end
+    row.addBtn:SetScript("OnClick", function()
+      local rec = row.record
+      if not (rec and rec.itemID) then return end
+      itemsConfirmClear = false
+      local run = function() Vendor.SetIncluded(rec.itemID, rec.label or rec.name) end
+      if Helper.Store and type(Helper.Store.Edit) == "function" then
+        Helper.Store.Edit("vendor", "Add vendor item", run)
+      else
+        run()
+      end
+      if open then Vendor.SellItemNow(rec.itemID) end
+      RefreshItemsManagerUI()
+    end)
+    row.addBtn:Hide()
+
+    row.tag = (W and W.Font) and W.Font(row, "dim") or row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.tag:SetPoint("RIGHT", -8, 0)
+    row.tag:SetSize(66, 18)
+    row.tag:SetJustifyH("RIGHT")
+    row.tag:SetText("Gray")
+    row.tag:Hide()
+
+    row.meta = (W and W.Font) and W.Font(row, "small") or row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.meta:SetPoint("RIGHT", -84, 0)
+    row.meta:SetSize(128, 18)
+    row.meta:SetJustifyH("RIGHT")
+    if row.meta.SetWordWrap then row.meta:SetWordWrap(false) end
+
+    row.name = (W and W.Font) and W.Font(row, "body") or row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    row.name:SetPoint("LEFT", 34, 0)
+    row.name:SetPoint("RIGHT", -220, 0)
+    row.name:SetHeight(18)
+    row.name:SetJustifyH("LEFT")
+    if row.name.SetWordWrap then row.name:SetWordWrap(false) end
+
+    row:SetScript("OnEnter", function(self)
+      local rec = self.record
+      if not (GameTooltip and rec) then return end
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      local shown = false
+      if type(rec.label) == "string" and rec.label:find("|Hitem:", 1, true) and type(GameTooltip.SetHyperlink) == "function" then
+        shown = pcall(GameTooltip.SetHyperlink, GameTooltip, rec.label)
+      elseif rec.itemID and type(GameTooltip.SetItemByID) == "function" then
+        shown = pcall(GameTooltip.SetItemByID, GameTooltip, rec.itemID)
+      end
+      if not shown then GameTooltip:SetText(rec.name or ("Item #" .. tostring(rec.itemID or "")), 1, 1, 1) end
+      if rec.isLog then
+        GameTooltip:Show()
+        return
+      end
+      GameTooltip:AddLine(" ")
+      if rec.isPreview then
+        GameTooltip:AddDoubleLine(rec.grey and "Auto-sold as gray junk" or "Remembered auto-vendor item",
+          Helper.Money(rec.value or 0), 0.55, 0.92, 0.66, 1, 1, 1)
+      elseif itemsMode == "bags" then
+        GameTooltip:AddLine("Click + Add to remember this item for automatic vendor sales.", 0.55, 0.92, 0.66, true)
+      else
+        if rec.price then
+          GameTooltip:AddDoubleLine("Vendor sell price", Helper.Money(rec.price), 0.80, 0.84, 0.90, 1, 1, 1)
+        end
+        GameTooltip:AddLine(rec.inBags and "Currently in your bags — will sell automatically at vendors."
+          or "Remembered for automatic sale at vendors.", 0.55, 0.92, 0.66, true)
+      end
+      GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function(self)
+      if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+    end)
+
+    row:Hide()
+    win.rows[i] = row
+  end
+
+  win.emptyText = (W and W.Font) and W.Font(win, "dim") or win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.emptyText:SetPoint("TOPLEFT", 32, -260)
+  win.emptyText:SetPoint("TOPRIGHT", -32, -260)
+  win.emptyText:SetHeight(48)
+  win.emptyText:SetJustifyH("CENTER")
+  if win.emptyText.SetWordWrap then win.emptyText:SetWordWrap(true) end
+  win.emptyText:Hide()
+
+  -- Footer: 2-click Clear all / Preview total + Pagination (< Prev | Page X / Y | Next >)
+  local ftrLine = win:CreateTexture(nil, "ARTWORK")
+  SetSolid(ftrLine, 1, 1, 1, 0.08)
+  ftrLine:SetPoint("TOPLEFT", 16, -508)
+  ftrLine:SetPoint("TOPRIGHT", -16, -508)
+  ftrLine:SetHeight(1)
+
+  win.clearBtn = MakeMgrButton(win, "Clear all", nil, 128, 26)
+  win.clearBtn:SetPoint("BOTTOMLEFT", 16, 14)
+  win.clearBtn:SetScript("OnClick", function()
+    if (itemsMode ~= "list" and itemsMode ~= "log") or #itemsCurrentMatches == 0 then return end
+    if not itemsConfirmClear then
+      itemsConfirmClear = true
+      RefreshItemsManagerUI()
+      return
+    end
+    itemsConfirmClear = false
+    if itemsMode == "log" then
+      if Helper.db and Helper.db.vendor then Helper.db.vendor.log = {} end
+      RefreshItemsManagerUI()
+      return
+    end
+    local toDelete = {}
+    for i = 1, #itemsCurrentMatches do toDelete[i] = itemsCurrentMatches[i].itemID end
+    local clearFn = function()
+      local included = Helper.db and Helper.db.vendor and Helper.db.vendor.included
+      if not included then return end
+      for i = 1, #toDelete do included[toDelete[i]] = nil end
+      Vendor.UpdateButton()
+      if Helper.RefreshSettings then Helper.RefreshSettings("Vendors") end
+    end
+    if Helper.Store and type(Helper.Store.Edit) == "function" then
+      Helper.Store.Edit("vendor", "Clear vendor items", clearFn)
+    else
+      clearFn()
+    end
+    RefreshItemsManagerUI()
+  end)
+
+  win.previewSummary = (W and W.Font) and W.Font(win, "small") or win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.previewSummary:SetPoint("BOTTOMLEFT", 16, 18)
+  win.previewSummary:SetSize(300, 18)
+  win.previewSummary:SetJustifyH("LEFT")
+  if win.previewSummary.SetWordWrap then win.previewSummary:SetWordWrap(false) end
+  if win.previewSummary.SetTextColor then win.previewSummary:SetTextColor(0.55, 0.92, 0.66, 1) end
+  win.previewSummary:Hide()
+
+  win.nextBtn = MakeMgrButton(win, "Next >", nil, 68, 26)
+  win.nextBtn:SetPoint("BOTTOMRIGHT", -16, 14)
+  win.nextBtn:SetScript("OnClick", function()
+    itemsConfirmClear = false
+    itemsPage = itemsPage + 1
+    RefreshItemsManagerUI()
+  end)
+
+  win.pageBtn = CreateFrame("Button", nil, win)
+  win.pageBtn:SetPoint("RIGHT", win.nextBtn, "LEFT", -8, 0)
+  win.pageBtn:SetSize(88, 26)
+  if win.pageBtn.RegisterForClicks then win.pageBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
+  win.pageBtn:SetScript("OnClick", function(_, mouseBtn)
+    if mouseBtn == "RightButton" and itemsPage ~= 1 then
+      itemsConfirmClear = false
+      itemsPage = 1
+      RefreshItemsManagerUI()
+    end
+  end)
+  win.pageBtn:SetScript("OnEnter", function(self)
+    if not GameTooltip then return end
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetText("Page navigation", 1, 1, 1)
+    GameTooltip:AddLine("Mouse wheel: flip pages · Shift-wheel: jump 5 pages · Right-click: jump to Page 1.", .78, .84, .90, true)
+    GameTooltip:Show()
+  end)
+  win.pageBtn:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
+
+  win.pageText = (W and W.Font) and W.Font(win.pageBtn, "small") or win.pageBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.pageText:SetPoint("LEFT", 0, 0)
+  win.pageText:SetPoint("RIGHT", 0, 0)
+  win.pageText:SetHeight(20)
+  win.pageText:SetJustifyH("CENTER")
+
+  win.prevBtn = MakeMgrButton(win, "< Prev", nil, 68, 26)
+  win.prevBtn:SetPoint("RIGHT", win.pageBtn, "LEFT", -8, 0)
+  win.prevBtn:SetScript("OnClick", function()
+    itemsConfirmClear = false
+    itemsPage = math.max(1, itemsPage - 1)
+    RefreshItemsManagerUI()
+  end)
+
+  win:Hide()
+  if type(UISpecialFrames) == "table" then
+    table.insert(UISpecialFrames, "ReadyToWorkVendorItemsWindow")
+  end
+  itemsWin = win
+  return win
+end
+
+function Vendor.IsSelling()
+  return session ~= nil
+end
+
+function Vendor.OpenItemsManager(mode)
+  local win = EnsureItemsManager()
+  if not win then return nil end
+  if Helper.Store and Helper.Store.EnsureVisit then Helper.Store.EnsureVisit() end
+  if Helper.Manager and Helper.Manager.CloseAll then
+    Helper.Manager.CloseAll("ReadyToWorkVendorItemsWindow")
+  end
+  local sw = _G.ReadyToWorkSettingsWindow
+  win._openedOverSettings = (sw and sw:IsShown()) == true
+  itemsMode = (mode == "bags" or mode == "preview" or mode == "log") and mode or "list"
+  itemsLogFilter = "all"
+  itemsConfirmClear = false
+  win:SetFrameStrata(ITEMS_MANAGER_STRATA)
+  win:Show()
+  if win.Raise then win:Raise() end
+  RefreshItemsManagerUI()
+  return win
+end
+
+function Vendor.CloseItemsManager()
+  if itemsWin and itemsWin:IsShown() then
+    itemsWin._explicitClose = true
+    itemsWin:Hide()
+  end
+end
+
+function Vendor.RefreshItemsManager()
+  RefreshItemsManagerUI()
 end
 
 Helper.Feature(function()
@@ -864,6 +2116,7 @@ Helper.Feature(function()
     uncertainStacks, uncertainLinks = {}, {}
     open = true
     repairCheck, buybackCheck = nil, nil
+    itemInfoRetries = 0
     BuildButton()
     local skip = IsShiftKeyDown()
     local repair = settings.repair and not skip
@@ -873,7 +2126,17 @@ Helper.Feature(function()
         if request ~= startup then return end
         -- (repairs first: a sale is confirmed by the bags, so the two don't get in each other's way)
         if repair then Vendor.Repair(false) end
-        if settings.enabled and not skip and not Vendor.clickOnly then Vendor.Start() else Vendor.UpdateButton() end
+        if settings.enabled and not skip and not Vendor.clickOnly then
+          if repairCheck and C_Timer and C_Timer.After then
+            C_Timer.After(0.25, function()
+              if request == startup and open then Vendor.Start() end
+            end)
+          else
+            Vendor.Start()
+          end
+        else
+          Vendor.UpdateButton()
+        end
       end)
     else
       Vendor.UpdateButton()
@@ -884,19 +2147,36 @@ Helper.Feature(function()
     startup = startup + 1
     Finish("closed")
     open = false
+    repairCheck, buybackCheck = nil, nil
     Vendor.UpdateButton()
   end)
   local function Observe()
+    itemInfoRetries = 0
     Reconcile()
     if open and not session then Vendor.UpdateButton() end
+    if itemsWin and itemsWin:IsShown() then RefreshItemsManagerUI() end
   end
   Helper.On("BAG_UPDATE_DELAYED", Observe)
   Helper.On("MERCHANT_UPDATE", Observe)
   local refreshPending
-  Helper.On("GET_ITEM_INFO_RECEIVED", function()
-    if open and not refreshPending then
-      refreshPending=true
-      C_Timer.After(0.15,function() refreshPending=nil; if open then Observe() end end)
+  Helper.On("GET_ITEM_INFO_RECEIVED", function(_, success)
+    if success == false then return end
+    local mgrShown = itemsWin and itemsWin:IsShown()
+    if not open and not mgrShown then return end
+    if open and itemInfoRetries >= 12 then return end
+    if not refreshPending then
+      refreshPending = true
+      if open then itemInfoRetries = itemInfoRetries + 1 end
+      C_Timer.After(0.15, function()
+        refreshPending = nil
+        if open then
+          Reconcile()
+          if not session then Vendor.UpdateButton() end
+          if itemsWin and itemsWin:IsShown() then RefreshItemsManagerUI() end
+        elseif itemsWin and itemsWin:IsShown() then
+          RefreshItemsManagerUI()
+        end
+      end)
     end
   end)
 
@@ -909,6 +2189,7 @@ Helper.Feature(function()
     end
     if addon == ADDON and session and session.bulk and type(action) == "string" and action:find("SellAllJunkItems", 1, true) then
       session.bulk.blocked = true
+      bulkBlocked = true
     end
     if addon == ADDON and session and session.pending
         and type(action) == "string" and action:find("UseContainerItem", 1, true) then
@@ -927,6 +2208,8 @@ Helper.Feature(function()
           and (" (and " .. Helper.Money(settings.repairGuildSpent) .. " from guild funds)") or ""))
     elseif word == "now" then
       Vendor.SellNow()
+    elseif word == "manage" or word == "items" or word == "list" then
+      Vendor.OpenItemsManager()
     elseif word == "log" then
       local log = type(settings.log) == "table" and settings.log or {}
       if #log == 0 then
@@ -965,6 +2248,6 @@ Helper.Feature(function()
       end
     end
   end
-  Helper.help[#Helper.help + 1] = "/rtw vendor [on|off|now|log|total|buyback] - sell junk and included items when a vendor opens (hold Shift to skip once)"
+  Helper.help[#Helper.help + 1] = "/rtw vendor [on|off|now|manage|log|total|buyback] - sell junk and included items when a vendor opens (hold Shift to skip once)"
   Helper.help[#Helper.help + 1] = "/rtw vendor repair [on|off|now|guild on|guild off] - repair at vendors"
 end)

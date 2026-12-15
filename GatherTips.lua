@@ -19,7 +19,7 @@ Helper.Gather = Gather
 local SKILL_IDS = { herb = 182, mine = 186, skin = 393, fish = 356, lock = 633, eng = 202 }
 local SKILL_NAMES = { herb = "Herbalism", mine = "Mining", skin = "Skinning", fish = "Fishing", lock = "Lockpicking",
   eng = "Engineering" }
-local STATUS_ORDER = { "herb", "mine", "skin", "fish", "lock" }
+local STATUS_ORDER = { "herb", "mine", "skin", "fish", "lock", "eng" }
 local COLORS = {
   red = { 1, .13, .13 }, orange = { 1, .5, .25 }, yellow = { 1, 1, 0 }, green = { .25, .75, .25 }, grey = { .55, .55, .55 },
 }
@@ -36,12 +36,15 @@ local cachedZone, cachedSub
 local function Readable(value)
   if canaccessvalue then
     if not canaccessvalue(value) then return false end
-    if type(value) == "table" and canaccesstable then
-      return canaccesstable(value) == true
+    if type(value) == "table" then
+      if issecrettable and issecrettable(value) then return false end
+      if canaccesstable then return canaccesstable(value) == true end
     end
     return true
   end
-  return not issecretvalue or not issecretvalue(value)
+  if issecretvalue and issecretvalue(value) then return false end
+  if type(value) == "table" and issecrettable and issecrettable(value) then return false end
+  return true
 end
 
 local function Plain(value)
@@ -64,9 +67,11 @@ local function ReadSkillLive(id, kind)
   if not (id and info) then return false, nil end
   local found
   local secretSeen = false
+  local queriedByID = false
   if info.GetSkillLineInfoByID then
     local ok, attributes = pcall(info.GetSkillLineInfoByID, id)
     if ok then
+      queriedByID = true
       if not Readable(attributes) then
         secretSeen = true
       elseif type(attributes) == "table" then
@@ -74,7 +79,7 @@ local function ReadSkillLive(id, kind)
       end
     end
   end
-  if not found and not secretSeen and info.GetNumSkillLines and info.GetSkillLineInfo then
+  if not found and not secretSeen and not queriedByID and info.GetNumSkillLines and info.GetSkillLineInfo then
     local countOk, count = pcall(info.GetNumSkillLines)
     if countOk then
       if not Readable(count) then
@@ -290,7 +295,7 @@ function Gather.ObjectLine(name, guid)
     if ok then return FilterLine(Gather.Line("mine", data.mine[name], rank, bonus, sname)) end
     return nil
   end
-  local id = guid and ObjectID(guid) or nil
+  local id = ObjectID(guid)
   local lockNeed = (id and data.lockIDs[id]) or data.lock[name]
   if lockNeed then
     local ok, rank, bonus, sname = KindAllowed("chests", "lock")
@@ -392,13 +397,26 @@ end
 
 local WORDS = { herbs = "Herbs", ore = "Ore", corpses = "Corpses", chests = "Locked chests", fishing = "Fishing pools" }
 
+local cachedLevelFmt, cachedLevelPat
 local function LevelPattern()
   local fmt = _G and _G.TOOLTIP_UNIT_LEVEL
+  if fmt == cachedLevelFmt and cachedLevelPat then return cachedLevelPat end
+  cachedLevelFmt = fmt
   if type(fmt) == "string" and fmt ~= "" then
-    local pat = fmt:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0"):gsub("%%%%s", ".-"):gsub("%%%%d", "(%%d+)")
-    if pat:find("(%d+)", 1, true) then return pat end
+    local pat = fmt:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")
+    local hasNum = pat:find("%%%%%d*%%?%$?d") ~= nil
+    if hasNum then
+      pat = pat:gsub("%%%%%d*%%?%$?d", "(%%d+)", 1):gsub("%%%%%d*%%?%$?s", ".-")
+    else
+      pat = pat:gsub("%%%%%d*%%?%$?s", "(%%d+)", 1):gsub("%%%%%d*%%?%$?s", ".-")
+    end
+    if pat:find("(%d+)", 1, true) then
+      cachedLevelPat = pat
+      return pat
+    end
   end
-  return "[Ll]evel%s+(%d+)"
+  cachedLevelPat = "[Ll]evel%s+(%d+)"
+  return cachedLevelPat
 end
 
 local function TooltipLevel(lines)
@@ -421,7 +439,7 @@ end
 
 local function TooltipLineCount(tooltip)
   local n = tooltip and tooltip.NumLines and Call(tooltip.NumLines, tooltip)
-  return type(n) == "number" and n > 0 and math.min(n, 12) or 6
+  return type(n) == "number" and n > 0 and math.min(n, 40) or 6
 end
 
 local function ReadTooltipLines(tooltip)
@@ -505,6 +523,7 @@ Helper.Feature(function()
         if tooltip ~= GameTooltip or not settings.enabled or (settings.mode ~= "auto" and not settings.corpses) then
           return
         end
+        if tooltip.IsForbidden and tooltip:IsForbidden() then return end
         local dataOk = Readable(data) and type(data) == "table"
         local lines = dataOk and Plain(data.lines) or nil
         if type(lines) ~= "table" then lines = ReadTooltipLines(tooltip) end
@@ -541,7 +560,7 @@ Helper.Feature(function()
       hasAllTypesHook = true
       local nonWorld = {}
       for _, key in ipairs({
-        "Item", "Spell", "Unit", "Currency", "BattlePet", "UnitAura", "AzeriteEssence",
+        "Item", "Spell", "Unit", "Corpse", "Currency", "BattlePet", "UnitAura", "AzeriteEssence",
         "CompanionPet", "Mount", "PetAction", "Achievement", "EnhancedConduit",
         "EquipmentSet", "InstanceLock", "PvPBrawl", "RecipeRankInfo", "Totem", "Toy",
         "CorruptionCleanser", "MinimapMouseover", "Flyout", "Quest", "QuestPartyProgress",
@@ -552,7 +571,9 @@ Helper.Feature(function()
       TooltipDataProcessor.AddTooltipPostCall(TooltipDataProcessor.AllTypes, function(tooltip, data)
         if tooltip ~= GameTooltip or not settings or not settings.enabled then return end
         if tooltip.IsForbidden and tooltip:IsForbidden() then return end
-        local dataOk = Readable(data) and type(data) == "table"
+        if data ~= nil and not Readable(data) then return end
+        local dataOk = type(data) == "table"
+        if dataOk and not Readable(data.type) then return end
         local dtype = dataOk and Plain(data.type) or nil
         if dtype ~= nil and (nonWorld[dtype] or dtype == types.Object) then return end
         if tooltip.GetItem and Call(tooltip.GetItem, tooltip) ~= nil then return end
@@ -616,8 +637,8 @@ Helper.Feature(function()
     elseif word == "on" or word == "off" or word == "" then
       Helper.Toggle(settings, word, "Gathering skill on tooltips")
     else
-      Helper.Print("/rtw gather [on|off|auto|custom|all [on|off]|red [on|off]|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off]")
+      Helper.Print("/rtw gather [on | off | auto | custom | all [on | off] | red [on | off] | herbs on | off | ore on | off | corpses on | off | chests on | off | fishing on | off]")
     end
   end
-  Helper.help[#Helper.help + 1] = "/rtw gather [on|off] - the skill herbs, ore, chests, fishing pools and corpses need, on their tooltips"
+  Helper.help[#Helper.help + 1] = "/rtw gather [on | off] - the skill herbs, ore, chests, fishing pools and corpses need, on their tooltips"
 end)

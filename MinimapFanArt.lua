@@ -6,6 +6,12 @@ Helper.FanArt = Art
 -- its parent, scripts and click behavior even while the order control is open.
 local function public(...)
   if canaccessallvalues and not canaccessallvalues(...) then return end
+  if issecretvalue then
+    for i = 1, select("#", ...) do
+      local v = select(i, ...)
+      if issecretvalue(v) then return end
+    end
+  end
   return ...
 end
 
@@ -22,7 +28,10 @@ local function box(region, source, depth)
     if not height or height<=0 then height=region:GetStringHeight() end
   end
   if not width or not height or width <= 0 or height <= 0 then return end
-  local scale = region:GetEffectiveScale() / source:GetEffectiveScale()
+  local srcScale = source:GetEffectiveScale()
+  local regScale = region:GetEffectiveScale()
+  if not srcScale or srcScale <= 0 or not regScale or regScale <= 0 then return end
+  local scale = regScale / srcScale
   width, height = width * scale, height * scale
   if region == source then return 0, 0, width, height end
   local x, y = region:GetCenter()
@@ -64,7 +73,10 @@ local function captureRegion(region, source)
     if not x then return end
     local face, size, flags = region:GetFont()
     if not face then return end
-    item = {x=x, y=y, w=w, h=h, text=text, font=face, size=size*region:GetEffectiveScale()/source:GetEffectiveScale(),
+    local srcScale = source:GetEffectiveScale()
+    local regScale = region:GetEffectiveScale()
+    local scale = (srcScale and srcScale > 0 and regScale and regScale > 0) and (regScale / srcScale) or 1
+    item = {x=x, y=y, w=w, h=h, text=text, font=face, size=size*scale,
       flags=flags, color={public(region:GetTextColor())}, shadow={public(region:GetShadowColor())},
       offset={public(region:GetShadowOffset())}, justify=region:GetJustifyH(), vertical=region:GetJustifyV()}
   elseif region:IsObjectType("Texture") and not region:IsObjectType("MaskTexture") then
@@ -84,7 +96,7 @@ local function captureRegion(region, source)
 end
 
 local function captureFrame(owner, source, art, depth, alpha)
-  if owner:IsForbidden() then return end
+  if owner.IsForbidden and owner:IsForbidden() then return end
   if depth > 0 then
     if not owner:IsShown() then return end
     -- Badges can hang over a launcher. Attached popups are separate windows.
@@ -140,7 +152,11 @@ local function paintTexture(region, item)
     local r,g,b,a = item.file:match("^Color%-([%d%.]+)%-([%d%.]+)%-([%d%.]+)%-([%d%.]+)$")
     region:SetColorTexture(tonumber(r) or 1, tonumber(g) or 1, tonumber(b) or 1, tonumber(a) or 1)
   else region:SetTexture(item.file) end
-  if #item.uv == 8 then region:SetTexCoord(unpack(item.uv)) else region:SetTexCoord(0,1,0,1) end
+  if #item.uv == 8 then
+    region:SetTexCoord(unpack(item.uv))
+  elseif not item.atlas then
+    region:SetTexCoord(0,1,0,1)
+  end
 end
 
 -- Pool the mirror's frames and regions, including masks, across reorders.
@@ -153,8 +169,10 @@ function Art.Draw(holder, art, fallback, label)
     holder.mirror = mirror
   end
   local size = art and art.size or 32
+  if size <= 0 then size = 32 end
   mirror:SetSize(size, size)
-  mirror:SetScale(holder:GetWidth() / size)
+  local hw = holder:GetWidth()
+  mirror:SetScale((hw and hw > 0) and (hw / size) or 1)
   for _, region in ipairs(mirror.previous) do region:Hide() end
   mirror.previous = {}
   if not art then
@@ -175,7 +193,7 @@ function Art.Draw(holder, art, fallback, label)
       plane:EnableMouse(false); plane:SetAllPoints(); plane.regions = {}
       mirror.planes[item.level] = plane
     end
-    plane:SetFrameLevel(math.max(0, mirror:GetFrameLevel()+item.level))
+    plane:SetFrameLevel(math.max(0, math.min(9999, mirror:GetFrameLevel()+item.level)))
     local key = (item.text and "f" or "t") .. i
     local r = plane.regions[key]
     if not r then

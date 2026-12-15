@@ -2,9 +2,10 @@
 ## Title: ReadyToWork
 ## Notes: Private quest markers, automatic junk selling, instant fast looting, modern loot rolls anywhere with BoP auto-confirm, Auto-Greed/Pass rules, queued keybinds & 10-run history, safe mailbox gold & item collection, opening clams and other containers, one-click training at class and profession trainers, flight timers, the skill herbs, ore, chests and fishing pools need on their tooltips, skipping NPC chat and accepting or handing in quests (each on its own switch), quick bag cleanup, action bars kept on your highest spell ranks, and named action bar profiles you can swap between, plus one minimap button that fans out your other addons' buttons. Formerly BalHelper and Minimap Fan.
 ## Author: Bal
-## Version: 2.3.0
+## Version: 2.4.0
 ## SavedVariables: ReadyToWorkDB
 ## SavedVariablesPerCharacter: ReadyToWorkTravel
+## OptionalDeps: ForeverDungeonJournal
 ## IconTexture: Interface\AddOns\ReadyToWork\Media\icon_rtw.png
 ## X-Curse-Project-ID: 1831524
 # ## X-Wago-ID: YOUR_WAGO_PROJECT_ID
@@ -34,9 +35,11 @@ BarSwap.lua
 MinimapFanLayout.lua
 MinimapFanArt.lua
 UI\Widgets.lua
+UI\Manager.lua
 UI\Options.lua
 UI\Launcher.lua
 UI\Window.lua
 UI\Unlock.lua
 UI\Intro.lua
+UI\Managers.lua
 UI\Entry.lua

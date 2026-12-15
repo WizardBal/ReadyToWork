@@ -14,6 +14,16 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.4.0",
+    newModule = false,
+    notes = {
+      "Searchable, paginated Manager windows across 12 screens: unified O(1) pooled FULLSCREEN_DIALOG managers (live search, filter pills, mouse-wheel & Shift+wheel paging, Right-click / Alt+click row actions, Shift/Ctrl-click chat linking, two-stage Escape, 2-click Clear, and zero idle CPU) for Auto-vendor items & Vendor log, Quick destroy, Spell ranks, Loot roll history, Bar profiles, Auto-open containers, Minimap buttons, Mailbox recipients, Character copy & cleanup, Flight routes, What's new, and Diagnostics (/rtw diag), plus 5-item 'Showing 5 of N' inline Settings previews.",
+      "Smart Undo & wheel-zoom coalescing: toggling a setting back (or adding and removing an item) cancels cleanly to 0 Undo steps, wheel-resizing any HUD frame or Loot Roll Preview slider collapses 30+ scroll ticks into a single before-and-after Undo step with zero pixel drift, slider value pills support mouse-wheel stepping & Right-click default reset, and Right-clicking Undo opens a history menu to undo any individual change out of order.",
+      "Auto-sell drop-to-sell & conflict-free Bag Alt-click: dropping, adding, or Alt-clicking a saleable white or green item while at a vendor remembers it and sells all stacks immediately (with 1-click Buy back sale) while honoring Forever's ExcludeJunkSell bag flags; Bag Alt-click works across Vendors, Item Managers, and Settings pages while yielding cleanly at the Auction House and outside vendors.",
+      "Professions respec, Loot rolls, Talk & Fishing Auto-open: discovers Forever primary and secondary profession spells (Cooking, Fishing, First Aid, Herbalism, Skinning) via GetProfessions() so respecs never report learned professions as missing; Need/Greed/Pass roll buttons are never blocked or disabled by ReadyToWork; fixed clicking between adjacent quest-giver NPCs; made Auto-open 3-4x faster and cast/channel-safe while fishing (auto-resuming after casts without stuck loot windows); and resolved 50 Forever 1.60.1 secret-value, combat-taint, and UI layout edge cases.",
+    },
+  },
+  {
     version = "2.3.0",
     newModule = false,
     notes = {
@@ -21,7 +31,6 @@ local CHANGELOG = {
       "BoP auto-confirm & Auto-Greed/Pass rules: automatically accepts Blizzard's Bind on Pickup roll confirmation popups, plus per-character Auto-Greed/Pass item rules via Shift/Alt-click on a card's Auto pill, right-clicking Roll history, or the new searchable, paginated Manage auto-rules window in the top stats strip (with + From bags / + From history pickers and Undo).",
       "Fast loot & Auto-open: shared LootWindow coordinator stops Forever's fade-out animation from closing the loot window when your bags are full, adds pre-loot bag-capacity planning and Master Looter stand-down, and fixes Auto-open window visibility and error handling.",
       "Gather tooltips: shows a compact sure-catch target (e.g. 'Sure catch at 75 · you 1') on fishable pools below sure-catch in default mode, plus secret-safe AllTypes hooking, live skill/temp-bonus fallback, and Forever zones (Riverglades, Fresh Wreckage, Mount Hyjal).",
-      "Stability & UI hardening: fixed pop-out dialog z-order above Settings (Manage auto-rules, Bar profile box, Quest marker preview), mid-drag OnHide/combat guards, idle Settings OnUpdate detachment, GameTooltip ownership guards, Forever two-word character names in Bar profiles/Talk, and Bar profiles travel refresh.",
     },
   },
   {
@@ -398,7 +407,9 @@ local function Build()
     row.text = W.Font(row, "dim"); row.text:SetPoint("LEFT", 174, 0); row.text:SetWidth(textW); row.text:SetJustifyH("LEFT")
     if row.text.SetWordWrap then row.text:SetWordWrap(true) end
     row.text:SetText(spec.description)
-    local h = math.max(LINE_HEIGHT, math.ceil((tonumber(row.text.GetStringHeight and row.text:GetStringHeight()) or 0) + 12))
+    local nameH = tonumber(row.name.GetStringHeight and row.name:GetStringHeight()) or 0
+    local textH = tonumber(row.text.GetStringHeight and row.text:GetStringHeight()) or 0
+    local h = math.max(LINE_HEIGHT, math.ceil(math.max(nameH, textH) + 12))
     row:SetSize(rowW, h)
     row.spec = spec
     row:SetScript("OnClick", function(self) ToggleHelper(self.spec) end)
@@ -485,6 +496,18 @@ local function Build()
     end
     if Helper.Unlock and Helper.Unlock.Preview then Helper.Unlock.Preview(false) end
     MarkSeen()
+    if self._openedOverSettings then
+      self._openedOverSettings = nil
+      local closedAt = type(GetTime) == "function" and GetTime() or 0
+      if C_Timer and C_Timer.After then
+        C_Timer.After(0, function()
+          local sw = _G.ReadyToWorkSettingsWindow
+          if sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
+            if Helper.OpenSettings then Helper.OpenSettings() end
+          end
+        end)
+      end
+    end
   end
   if frame.HookScript then
     frame:HookScript("OnHide", onHide)
@@ -499,6 +522,8 @@ end
 
 function Helper.ShowIntro(opts)
   if not frame then Build() end
+  local sw = _G.ReadyToWorkSettingsWindow
+  frame._openedOverSettings = (sw and sw:IsShown()) == true
   MarkSeen()
   Layout(opts)
   SyncAll()
@@ -518,6 +543,7 @@ Helper.Feature(function()
   if not linkRegistered and EventRegistry and type(EventRegistry.RegisterCallback) == "function" then
     linkRegistered = true
     EventRegistry:RegisterCallback("SetItemRef", function(_, link)
+      if issecretvalue and issecretvalue(link) then return end
       if link == WHATS_NEW_LINK_TYPE and Helper.OpenSettings then
         Helper.OpenSettings("updates")
       end

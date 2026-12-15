@@ -39,13 +39,37 @@ local function isFeatureActive(key, db)
   return db ~= nil and db.enabled == true and not (key == "minimapFan" and Helper.fanStandsDown)
 end
 
+local function MeasureTextWidth(fs, fallback)
+  if fs then
+    local w
+    if type(fs.GetUnboundedStringWidth) == "function" then
+      local ok, uw = pcall(fs.GetUnboundedStringWidth, fs)
+      if ok and not (issecretvalue and issecretvalue(uw)) and type(uw) == "number" and uw > 0 then w = uw end
+    end
+    if not w and type(fs.GetStringWidth) == "function" then
+      local ok, sw = pcall(fs.GetStringWidth, fs)
+      if ok and not (issecretvalue and issecretvalue(sw)) and type(sw) == "number" and sw > 0 then w = sw end
+    end
+    if w then return w end
+  end
+  return fallback or 0
+end
+
+local function clearSearchFocus()
+  if searchBox and type(searchBox.ClearFocus) == "function" then
+    pcall(searchBox.ClearFocus, searchBox)
+  end
+end
+
 -- Runs `action` as an undoable edit of `owner` (this page's feature by default).
 local function edit(label, action, owner, profiles)
   local key = owner or (Spec() and current) or "general"
+  local spec = Helper.features[key]
+  local watchProfiles = profiles or (spec and spec.watchProfiles == true)
   local oldOutput = Helper.EditorOutput
   Helper.EditorOutput = function() end
   inWindowEdit = true
-  local ok, a, b = pcall(Store.Edit, key, label, action, { profiles = profiles })
+  local ok, a, b = pcall(Store.Edit, key, label, action, { profiles = watchProfiles })
   inWindowEdit = false
   Helper.EditorOutput = oldOutput
   if not ok then error(a, 0) end
@@ -208,6 +232,22 @@ local function subtitle(label)
   y = y + 28
 end
 
+local PREVIEW_LIMIT = 5
+
+local function plainSortKey(text)
+  if type(text) ~= "string" then return "" end
+  local plain
+  if Helper.Manager and Helper.Manager.StripFormatting then
+    plain = Helper.Manager.StripFormatting(text)
+  else
+    plain = text:match("|h%[(.-)%]|h") or text
+    plain = plain:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
+    plain = plain:gsub("|H.-|h", ""):gsub("|h", ""):gsub("|T.-|t", ""):gsub("|A.-|a", "")
+    plain = plain:match("^%s*(.-)%s*$") or ""
+  end
+  return plain:lower()
+end
+
 local function note(label, style)
   local part = widget(style == "status" and "statusLine" or "note", function(kind)
     return W.Font(content, kind == "statusLine" and "body" or "dim")
@@ -219,6 +259,49 @@ local function note(label, style)
   part:SetHeight(0)
   part:SetText(label)
   local height = math.max(18, math.ceil((part:GetStringHeight() or 16) + 4))
+  part:SetHeight(height)
+  y = y + height + 6
+end
+
+local function truncationNote(total, noun, openFn, limit)
+  local cap = limit or PREVIEW_LIMIT
+  local countPart = (type(noun) == "string" and noun ~= "") and ("%d %s"):format(total, noun) or tostring(total)
+  local msg = ("Showing %d of %s — click to search, filter, and browse all."):format(cap, countPart)
+  if type(openFn) ~= "function" then
+    note(msg)
+    return
+  end
+  local part = widget("moreNote", function()
+    local b = CreateFrame("Button", nil, content)
+    b.bg, b.border = W.Surface(b, "md", { 1, 1, 1, 0 }, { 1, 1, 1, 0 })
+    W.Highlight(b, "md")
+    b.label = W.Font(b, "dim")
+    b.label:SetPoint("TOPLEFT", 6, -4)
+    b.label:SetPoint("TOPRIGHT", -6, -4)
+    if b.label.SetWordWrap then b.label:SetWordWrap(true) end
+    if b.label.SetNonSpaceWrap then b.label:SetNonSpaceWrap(false) end
+    if b.label.SetJustifyH then b.label:SetJustifyH("LEFT") end
+    if b.label.SetJustifyV then b.label:SetJustifyV("TOP") end
+    b:SetScript("OnClick", function(self) if self.openFn then self.openFn() end end)
+    b:SetScript("OnEnter", function(self)
+      self.label:SetTextColor(unpack(W.colors.on))
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:SetText("Open searchable manager", 1, 1, 1)
+      GameTooltip:AddLine("Click to search, filter, and browse all entries.", nil, nil, nil, true)
+      GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function(self)
+      self.label:SetTextColor(unpack(W.colors.label))
+      if GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+    end)
+    return b
+  end, X, y, CW, 24)
+  part.openFn = openFn
+  part.label:SetText(msg)
+  part.label:SetTextColor(unpack(W.colors.label))
+  local textH = math.max(16, math.ceil(part.label:GetStringHeight() or 16))
+  part.label:SetHeight(textH)
+  local height = math.max(24, textH + 8)
   part:SetHeight(height)
   y = y + height + 6
 end
@@ -237,9 +320,13 @@ local function CardStart(title, opts)
     card.chevron:SetPoint("TOPLEFT", 14, -14)
     card.title = W.Font(card, "heading")
     card.title:SetPoint("TOPLEFT", 16, -13)
+    card.title:SetHeight(16)
+    if card.title.SetWordWrap then card.title:SetWordWrap(false) end
     card.badge = W.Font(card, "dim")
     card.badge:SetPoint("TOPRIGHT", -16, -13)
+    card.badge:SetHeight(16)
     card.badge:SetJustifyH("RIGHT")
+    if card.badge.SetWordWrap then card.badge:SetWordWrap(false) end
     card.headerBtn = CreateFrame("Button", nil, card)
     card.headerBtn:SetPoint("TOPLEFT", 0, 0)
     card.headerBtn:SetPoint("TOPRIGHT", 0, 0)
@@ -261,8 +348,17 @@ local function CardStart(title, opts)
     bg.chevron:SetRotation(expanded and 0 or (math.pi / 2))
   end
   local badgeText = opts and opts.badge
+  local hasBadge = type(badgeText) == "string" and badgeText ~= ""
   bg.badge:SetText(badgeText or "")
-  bg.badge:SetShown(type(badgeText) == "string" and badgeText ~= "")
+  if hasBadge then
+    local badgeW = math.min(math.max(60, math.floor(colW * 0.52)), math.ceil(MeasureTextWidth(bg.badge, #badgeText * 6.5)) + 6)
+    bg.badge:SetWidth(badgeW)
+    bg.badge:Show()
+    bg.title:SetPoint("TOPRIGHT", bg.badge, "TOPLEFT", -8, 0)
+  else
+    bg.badge:Hide()
+    bg.title:SetPoint("TOPRIGHT", bg, "TOPRIGHT", -16, -13)
+  end
   bg.divider:SetShown(expanded)
   bg.collapsed = not expanded
   bg.headerBtn:SetShown(collapsible)
@@ -288,10 +384,21 @@ local function renderActionButtons(actions, rowY, height, rightEdge, compact, mi
         if not self.run then return end
         if self.style == "danger" and not (self.confirmUntil and GetTime() <= self.confirmUntil) then
           self.confirmUntil = GetTime() + 4
-          self.label:SetText("Click again: " .. self.text)
+          local token = (self.confirmToken or 0) + 1
+          self.confirmToken = token
+          self.label:SetText("Click again?")
+          if C_Timer and C_Timer.After then
+            C_Timer.After(4, function()
+              if self.confirmToken == token then
+                self.confirmUntil = nil
+                self.label:SetText(self.text or "")
+              end
+            end)
+          end
           return
         end
         self.confirmUntil = nil
+        self.confirmToken = (self.confirmToken or 0) + 1
         self.run()
       end)
       btn:SetScript("OnEnter", function(self)
@@ -306,11 +413,12 @@ local function renderActionButtons(actions, rowY, height, rightEdge, compact, mi
       return btn
     end, 0, curY, 10, h)
     b.text, b.tip, b.run, b.confirmUntil = a.label, a.tip, a.run, nil
+    b.confirmToken = (b.confirmToken or 0) + 1
     b.label:SetText(a.label)
     W.Style(b, a.danger and "danger" or (a.active and "primary" or nil))
     local minW = compact and 64 or 78
     local pad = compact and 20 or 28
-    local width = math.max(minW, math.min(230, (b.label:GetStringWidth() or 80) + pad))
+    local width = math.max(minW, math.min(230, math.ceil(MeasureTextWidth(b.label, #(a.label or "") * 7)) + pad))
     if minLeft and onRow > 0 and (right - width) < minLeft then
       curY = curY + h + 6
       right = edge
@@ -533,7 +641,35 @@ local function tipFor(label, text)
   end
 end
 
-local function range(title, low, high, initial, change, owner, tip, isEnabled)
+local function handleModifiedLink(id, rawText, isSpell)
+  local mod = (type(IsModifiedClick) == "function" and IsModifiedClick() == true)
+    or (type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true)
+    or (type(IsControlKeyDown) == "function" and IsControlKeyDown() == true)
+  if not mod or type(HandleModifiedItemClick) ~= "function" then return false end
+  local link
+  if type(rawText) == "string" and rawText:find("|H", 1, true) then
+    link = rawText
+  elseif isSpell and type(id) == "number" and C_Spell and type(C_Spell.GetSpellLink) == "function" then
+    local ok, l = pcall(C_Spell.GetSpellLink, id)
+    if ok and type(l) == "string" and l ~= "" then link = l end
+  elseif not isSpell and type(id) == "number" and C_Item and type(C_Item.GetItemInfo) == "function" then
+    local ok, _, l = pcall(C_Item.GetItemInfo, id)
+    if ok and type(l) == "string" and l ~= "" then link = l end
+  end
+  if link then
+    pcall(HandleModifiedItemClick, link)
+    return true
+  end
+  return false
+end
+
+local function range(title, low, high, initial, change, owner, tip, isEnabled, step, defaultVal)
+  step = (type(step) == "number" and step > 0) and step or 1
+  local function snap(val)
+    local n = tonumber(val) or low
+    local snapped = low + math.floor((n - low) / step + 0.5) * step
+    return math.max(low, math.min(high, snapped))
+  end
   local slider = widget("slider", function()
     local s = CreateFrame("Slider", nil, content)
     if s.SetMotionScriptsWhileDisabled then s:SetMotionScriptsWhileDisabled(true) end
@@ -565,34 +701,15 @@ local function range(title, low, high, initial, change, owner, tip, isEnabled)
     s.label = W.Font(s, "body")
     s.label:SetPoint("BOTTOMLEFT", s, "TOPLEFT", 0, 6)
 
-    s.valuePill = CreateFrame("Frame", nil, s)
-    s.valuePill:SetSize(44, 20)
-    s.valuePill:SetPoint("BOTTOMRIGHT", s, "TOPRIGHT", 0, 4)
-    s.valuePill.bg, s.valuePill.border = W.Surface(s.valuePill, "pill", W.colors.surface, W.colors.border)
-    s.number = W.Font(s.valuePill, "small")
-    s.number:SetPoint("CENTER")
-    s.number:SetJustifyH("CENTER")
-    s.number:SetTextColor(unpack(W.colors.text))
+    local function snapForSlider(self, raw)
+      local st = self.step or 1
+      local mn = self.minVal or 0
+      local mx = self.maxVal or raw
+      return math.max(mn, math.min(mx, mn + math.floor(((tonumber(raw) or mn) - mn) / st + 0.5) * st))
+    end
 
-    s:SetValueStep(1); s:SetObeyStepOnDrag(true)
-    s:HookScript("OnMouseDown", function(self, key)
-      if key == "LeftButton" then sliderEdit = Store.Begin(self.owner, self.label:GetText()) end
-    end)
-    s:HookScript("OnMouseUp", function()
-      if sliderEdit then Store.Finish(sliderEdit); sliderEdit = nil end
-      draw()
-    end)
-    s:SetScript("OnEnter", function(self)
-      if not self.tip then return end
-      GameTooltip:SetOwner(self, "ANCHOR_TOP")
-      GameTooltip:SetText(self.label:GetText(), 1, 1, 1)
-      GameTooltip:AddLine(self.tip, nil, nil, nil, true)
-      GameTooltip:Show()
-    end)
-    s:SetScript("OnLeave", function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
-    -- (the page is drawn again when the slider is let go: drawing it at every step rebuilt the whole page)
-    s:SetScript("OnValueChanged", function(self, value)
-      value = math.floor(value + .5)
+    local function onValueChanged(self, value)
+      value = snapForSlider(self, value)
       self.number:SetText(tostring(value))
       if not self.change or value == self.lastValue then return end
       self.lastValue = value
@@ -605,15 +722,95 @@ local function range(title, low, high, initial, change, owner, tip, isEnabled)
       else
         edit(self.label:GetText(), function() self.change(value) end, self.owner)
       end
+    end
+
+    local function applyValue(self, raw)
+      if self.IsEnabled and not self:IsEnabled() then return end
+      local target = snapForSlider(self, raw)
+      if target == self.lastValue then return end
+      self:SetValue(target)
+      onValueChanged(self, target)
+      draw()
+    end
+
+    s.valuePill = CreateFrame("Button", nil, s)
+    s.valuePill:SetSize(44, 20)
+    s.valuePill:SetPoint("BOTTOMRIGHT", s, "TOPRIGHT", 0, 4)
+    if s.valuePill.RegisterForClicks then s.valuePill:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
+    if s.valuePill.EnableMouseWheel then s.valuePill:EnableMouseWheel(true) end
+    s.valuePill.bg, s.valuePill.border = W.Surface(s.valuePill, "pill", W.colors.surface, W.colors.border)
+    W.Highlight(s.valuePill, "pill")
+    s.number = W.Font(s.valuePill, "small")
+    s.number:SetPoint("CENTER")
+    s.number:SetJustifyH("CENTER")
+    s.number:SetTextColor(unpack(W.colors.text))
+    s.valuePill:SetScript("OnMouseWheel", function(_, delta)
+      if type(delta) ~= "number" or delta == 0 then return end
+      local st = s.step or 1
+      applyValue(s, (s.lastValue or s.minVal or 0) + (delta > 0 and st or -st))
     end)
+    s.valuePill:SetScript("OnClick", function(_, mouseBtn)
+      if mouseBtn == "RightButton" and s.defaultVal ~= nil then
+        applyValue(s, s.defaultVal)
+      end
+    end)
+    s.valuePill:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:SetText(s.label:GetText() or "Slider", 1, 1, 1)
+      GameTooltip:AddLine("Scroll wheel here to step by " .. tostring(s.step or 1) .. ".", .82, .88, .94, true)
+      if s.defaultVal ~= nil then
+        GameTooltip:AddLine("Right-click to reset to default (" .. tostring(snapForSlider(s, s.defaultVal)) .. ").", .56, .88, .72, true)
+      end
+      GameTooltip:Show()
+    end)
+    s.valuePill:SetScript("OnLeave", function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
+
+    s:SetValueStep(1); s:SetObeyStepOnDrag(true)
+    s:HookScript("OnMouseDown", function(self, key)
+      if key == "LeftButton" and (not self.IsEnabled or self:IsEnabled()) then
+        sliderEdit = Store.Begin(self.owner, self.label:GetText())
+      end
+    end)
+    s:HookScript("OnMouseUp", function(self, key)
+      if key == "RightButton" then
+        if self.defaultVal ~= nil then applyValue(self, self.defaultVal) end
+        return
+      end
+      if key and key ~= "LeftButton" then return end
+      if sliderEdit then
+        inWindowEdit = true
+        local ok, err = pcall(Store.Finish, sliderEdit)
+        inWindowEdit = false
+        sliderEdit = nil
+        if not ok then error(err, 0) end
+      end
+      if not self.IsEnabled or self:IsEnabled() then draw() end
+    end)
+    s:SetScript("OnEnter", function(self)
+      if not self.tip and self.defaultVal == nil then return end
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:SetText(self.label:GetText(), 1, 1, 1)
+      if self.tip then GameTooltip:AddLine(self.tip, nil, nil, nil, true) end
+      if self.defaultVal ~= nil then
+        GameTooltip:AddLine("Scroll the value pill to step · Right-click to reset default (" .. tostring(snapForSlider(self, self.defaultVal)) .. ").", .64, .74, .82, true)
+      end
+      GameTooltip:Show()
+    end)
+    s:SetScript("OnLeave", function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
+    -- (the page is drawn again when the slider is let go: drawing it at every step rebuilt the whole page)
+    s:SetScript("OnValueChanged", onValueChanged)
     return s
   end, X, y + 26, CW, 22)
   slider.change = nil
   slider.owner = owner or current
   slider.tip = tip or Helper.Tip(title)
+  slider.step, slider.minVal, slider.maxVal = step, low, high
+  slider.defaultVal = type(defaultVal) == "number" and defaultVal or nil
+  if slider.SetValueStep then slider:SetValueStep(step) end
   slider:SetMinMaxValues(low, high)
-  slider:SetValue(initial)
-  slider.lastValue = math.floor((initial or low) + .5)
+  local snappedInitial = snap(initial)
+  slider:SetValue(snappedInitial)
+  slider.lastValue = snappedInitial
   slider.label:SetText(title); slider.number:SetText(tostring(slider.lastValue))
   local active = isEnabled ~= false
   slider:SetEnabled(active)
@@ -643,14 +840,19 @@ local function inline(root, owner)
     if #pending > 0 then tiles(pending); pending = {} end
   end
   for _, row in ipairs(root) do
-    local action = row.action
-    if action then
-      row.action = function() edit(row.label, action, owner) end
+    if row.openManager then
+      flush()
+      truncationNote(row.total, row.noun, row.openManager, row.limit)
+    else
+      local action = row.action
+      if action then
+        row.action = function() edit(row.label, action, owner) end
+      end
+      if row.kind == "title" then flush(); subtitle(row.label)
+      elseif #row > 0 then flush(); subtitle(row.label); inline(row, owner)
+      elseif not action then flush(); note(row.label)
+      else pending[#pending + 1] = row end
     end
-    if row.kind == "title" then flush(); subtitle(row.label)
-    elseif #row > 0 then flush(); subtitle(row.label); inline(row, owner)
-    elseif not action then flush(); note(row.label)
-    else pending[#pending + 1] = row end
   end
   flush()
 end
@@ -846,7 +1048,7 @@ editors.fanEditor = function(_, _, _, ownerCard)
   y = y + 102
   range("Icons per page", 1, 24, db.pageSize, function(value)
     db.pageSize = value; Helper.RefreshFan()
-  end, "minimapFan", "How many buttons the fan shows at once. More buttons go on further pages.")
+  end, "minimapFan", "How many buttons the fan shows at once. More buttons go on further pages.", true, 1, 15)
   subtitle("Button order")
   if view and count > 0 then
     note(pages > 1 and "Drag onto an icon to reorder, or onto Previous or Next to move between pages."
@@ -903,21 +1105,48 @@ end
 
 -- Every button the fan found: ticked ones go in the fan, unticked ones stay on the minimap.
 editors.fanButtons = function(_, option, _, card)
+  local openMgr = function()
+    if Helper.OpenMinimapManager then Helper.OpenMinimapManager()
+    elseif Helper.Managers and Helper.Managers.OpenMinimapButtons then Helper.Managers.OpenMinimapButtons() end
+  end
+  if card then
+    card.headerActions[#card.headerActions + 1] = {
+      label = "Manage all...",
+      tip = "Open the searchable Minimap Buttons Manager.",
+      run = openMgr,
+    }
+  end
   if not card or card.titleText ~= option.label then subtitle(option.label) end
   local list = Helper.FanEntries and Helper.FanEntries() or {}
   if #list == 0 then note("No minimap buttons found yet.") return end
   local rows = {}
-  for _, entry in ipairs(list) do
+  local shown = math.min(#list, PREVIEW_LIMIT)
+  for idx = 1, shown do
+    local entry = list[idx]
     local key, ignored = entry.key, entry.ignored
     rows[#rows + 1] = { label = entry.label, kind = "check", check = function() return not ignored end,
       tooltip = tipFor(entry.label, ignored and "On the minimap. Tick it to put it in the fan." or ("In the fan (" .. key .. "). Untick it to leave it on the minimap.")),
       action = function() edit(entry.label, function() Helper.SetFanIgnored(key, not ignored) end, "minimapFan") end }
   end
   tiles(rows, CW < 460 and 1 or nil, CW < 460 and 32 or 34)
+  if #list > PREVIEW_LIMIT then
+    truncationNote(#list, "minimap buttons", openMgr)
+  end
 end
 
 editors.mailRecipients = function(_, option, _, card)
   local db = Helper.db.mailbox
+  local openMgr = function(tab)
+    if Helper.Mailbox and Helper.Mailbox.OpenManager then Helper.Mailbox.OpenManager(tab)
+    elseif Helper.Managers and Helper.Managers.OpenMailbox then Helper.Managers.OpenMailbox(tab) end
+  end
+  if card then
+    card.headerActions[#card.headerActions + 1] = {
+      label = "Manage all...",
+      tip = "Open the searchable Mailbox Recipients & Favorites Manager.",
+      run = function() openMgr() end,
+    }
+  end
   if not card or card.titleText ~= option.label then subtitle(option.label) end
   local alts, recent
   if Helper.Mailbox and Helper.Mailbox.Recipients then
@@ -925,12 +1154,42 @@ editors.mailRecipients = function(_, option, _, card)
   else
     alts, recent = {}, db and db.recent or {}
   end
+  local favorites = (Helper.Mailbox and Helper.Mailbox.Favorites and Helper.Mailbox.Favorites()) or {}
+  if #favorites > 0 then
+    subtitle(("Favorites (%d)"):format(#favorites))
+    local shownFav = math.min(#favorites, PREVIEW_LIMIT)
+    for idx = 1, shownFav do
+      local favName = favorites[idx]
+      local row = widget("mailFav", function()
+        local part = CreateFrame("Frame", nil, content)
+        local c = W.colors.divider
+        local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
+        line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+        part.name = W.Font(part, "body")
+        part.name:SetPoint("LEFT", 4, 0); part.name:SetPoint("RIGHT", -84, 0)
+        if part.name.SetWordWrap then part.name:SetWordWrap(false) end
+        part.remove = W.Button(part, "Unstar"); part.remove:SetSize(74, 24); part.remove:SetPoint("RIGHT")
+        return part
+      end, X, y, CW, 32)
+      row.name:SetText(favName)
+      row.remove:SetScript("OnClick", function()
+        if Helper.Mailbox and Helper.Mailbox.RemoveFavorite then Helper.Mailbox.RemoveFavorite(favName) end
+        draw()
+      end)
+      y = y + 32
+    end
+    if #favorites > PREVIEW_LIMIT then
+      truncationNote(#favorites, "favorites", function() openMgr("fav") end)
+    end
+    y = y + 6
+  end
   subtitle(("Recent recipients (%d)"):format(#recent))
   if #recent == 0 then
     note("No recent recipients saved. Anyone you mail (other than your own alts) appears here.")
   else
-    for _, name in ipairs(recent) do
-      local target = name
+    local shownRecent = math.min(#recent, PREVIEW_LIMIT)
+    for idx = 1, shownRecent do
+      local target = recent[idx]
       local row = widget("mailRecipient", function()
         local part = CreateFrame("Frame", nil, content)
         local c = W.colors.divider
@@ -960,13 +1219,18 @@ editors.mailRecipients = function(_, option, _, card)
       end)
       y = y + 34
     end
+    if #recent > PREVIEW_LIMIT then
+      truncationNote(#recent, "recent recipients", function() openMgr("recent") end)
+    end
   end
   y = y + 6
   subtitle(("Account alts (%d)"):format(#alts))
   if #alts == 0 then
     note("Log in on another character on this account to add them to the Send Mail picker.")
   else
-    for _, alt in ipairs(alts) do
+    local shownAlts = math.min(#alts, PREVIEW_LIMIT)
+    for idx = 1, shownAlts do
+      local alt = alts[idx]
       local row = widget("mailAlt", function()
         local part = CreateFrame("Frame", nil, content)
         local c = W.colors.divider
@@ -980,14 +1244,19 @@ editors.mailRecipients = function(_, option, _, card)
       row.name:SetText(type(alt) == "table" and (alt.label or alt.target or "") or tostring(alt))
       y = y + 26
     end
+    if #alts > PREVIEW_LIMIT then
+      truncationNote(#alts, "account alts", function() openMgr("alts") end)
+    end
     y = y + 4
     note("Account characters are detected automatically and always stay in the Send Mail picker.")
   end
 end
 
-local bagPickerOpen = false
 editors.vendorItems = function(_, option, _, card)
   local db = Helper.db.vendor
+  local openMgr = function()
+    if Helper.Vendor and Helper.Vendor.OpenItemsManager then Helper.Vendor.OpenItemsManager() end
+  end
   if not card or card.titleText ~= option.label then subtitle(option.label) end
   local drop = widget("drop", function()
     local zone = button()
@@ -1010,53 +1279,63 @@ editors.vendorItems = function(_, option, _, card)
   local items = {}
   for id, name in pairs(db.included) do
     local label = Helper.Vendor.Label and Helper.Vendor.Label(id) or (type(name) == "string" and name or ("Item #" .. id))
-    items[#items + 1] = { id = id, name = label, sort = label:match("|h%[(.-)%]|h") or label }
+    items[#items + 1] = { id = id, name = label, sort = plainSortKey(label) }
   end
   table.sort(items, function(a, b) if a.sort ~= b.sort then return a.sort < b.sort end return a.id < b.id end)
   local listHeader = widget("vendorListHeader", function()
     local bar = CreateFrame("Frame", nil, content)
     bar.title = W.Font(bar, "body"); bar.title:SetPoint("LEFT")
-    bar.pick = W.Button(bar, ""); bar.pick:SetSize(142, 26); bar.pick:SetPoint("RIGHT")
-    bar.pick:SetScript("OnClick", function() bagPickerOpen = not bagPickerOpen; draw() end)
+    bar.pick = W.Button(bar, "Manage all..."); bar.pick:SetSize(118, 26); bar.pick:SetPoint("RIGHT")
+    bar.pick:SetScript("OnClick", function()
+      if Helper.Vendor and Helper.Vendor.OpenItemsManager then Helper.Vendor.OpenItemsManager() end
+    end)
     return bar
   end, X, y, CW, 28)
   listHeader.title:SetText(("Remembered items (%d)"):format(#items))
-  listHeader.pick.label:SetText(bagPickerOpen and "Hide bag choices" or "Choose from bags...")
+  listHeader.pick.label:SetText("Manage all...")
   y = y + 34
-  for _, item in ipairs(items) do
+  local shown = math.min(#items, PREVIEW_LIMIT)
+  for idx = 1, shown do
+    local item = items[idx]
     local row = widget("vendorItem", function()
-      local part = CreateFrame("Frame", nil, content)
+      local part = CreateFrame("Button", nil, content)
+      if part.RegisterForClicks then part:RegisterForClicks("LeftButtonUp") end
       local c = W.colors.divider
       local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
       line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
       part.icon = W.Icon(part, questionMark, 22); part.icon:SetPoint("LEFT", 4, 0)
       part.name = W.Font(part, "body"); part.name:SetPoint("LEFT", 36, 0); part.name:SetPoint("RIGHT", -84, 0)
       part.remove = W.Button(part, "Remove"); part.remove:SetSize(74, 26); part.remove:SetPoint("RIGHT")
+      part:SetScript("OnClick", function(self) handleModifiedLink(self._linkID, self._linkText, false) end)
       return part
     end, X, y, CW, 36)
+    row._linkID, row._linkText = item.id, item.name
     row.icon:SetTexture((C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(item.id)) or questionMark)
     row.name:SetText(item.name)
     row.remove:SetScript("OnClick", function() edit("Remove vendor item", function() Helper.Vendor.SetIncluded(item.id, nil) end, "vendor"); draw() end)
     y = y + 36
   end
-  if #items == 0 then note("No white or green items chosen for automatic sale.") end
-  if bagPickerOpen then
-    local choices = {}
-    for id, link in pairs(Helper.Vendor.WhiteItems()) do
-      if not db.included[id] then
-        choices[#choices + 1] = node(link, function() edit("Add vendor item", function() Helper.Vendor.SetIncluded(id, link) end, "vendor") end)
-      end
-    end
-    table.sort(choices, function(a, b)
-      return (a.label:match("|h%[(.-)%]|h") or a.label) < (b.label:match("|h%[(.-)%]|h") or b.label)
-    end)
-    if #choices == 0 then note("No other saleable white or green items in your bags.") else tiles(choices) end
+  if #items == 0 then
+    note("No white or green items chosen for automatic sale.")
+  elseif #items > PREVIEW_LIMIT then
+    truncationNote(#items, nil, openMgr)
   end
 end
 
 local spellPickerOpen = false
-editors.keptSpells = function(_, option)
+editors.keptSpells = function(_, option, _, card)
   local db = Helper.db.maxSpells
+  local openMgr = function(tab)
+    if Helper.MaxSpells and Helper.MaxSpells.OpenManager then Helper.MaxSpells.OpenManager(tab)
+    elseif Helper.Managers and Helper.Managers.OpenSpellRanks then Helper.Managers.OpenSpellRanks(tab) end
+  end
+  if card then
+    card.headerActions[#card.headerActions + 1] = {
+      label = "Manage all...",
+      tip = "Open the searchable Spell Ranks Manager.",
+      run = function() openMgr() end,
+    }
+  end
   subtitle(option.label)
   local drop = widget("spellDrop", function()
     local zone = button()
@@ -1089,9 +1368,9 @@ editors.keptSpells = function(_, option)
   for id, stored in pairs(type(db.keepRanks) == "table" and db.keepRanks or {}) do
     local label = Helper.MaxSpells and Helper.MaxSpells.Label and Helper.MaxSpells.Label(id)
       or (type(stored) == "string" and stored or ("Spell #" .. id))
-    entries[#entries + 1] = { id = id, label = label }
+    entries[#entries + 1] = { id = id, label = label, sort = plainSortKey(label) }
   end
-  table.sort(entries, function(a, b) if a.label ~= b.label then return a.label < b.label end return a.id < b.id end)
+  table.sort(entries, function(a, b) if a.sort ~= b.sort then return a.sort < b.sort end return a.id < b.id end)
   local listHeader = widget("spellListHeader", function()
     local bar = CreateFrame("Frame", nil, content)
     bar.title = W.Font(bar, "body"); bar.title:SetPoint("LEFT")
@@ -1102,17 +1381,22 @@ editors.keptSpells = function(_, option)
   listHeader.title:SetText(("Kept lower ranks (%d)"):format(#entries))
   listHeader.pick.label:SetText(spellPickerOpen and "Hide spellbook choices" or "Choose from spellbook...")
   y = y + 34
-  for _, entry in ipairs(entries) do
+  local shown = math.min(#entries, PREVIEW_LIMIT)
+  for idx = 1, shown do
+    local entry = entries[idx]
     local row = widget("keptSpell", function()
-      local part = CreateFrame("Frame", nil, content)
+      local part = CreateFrame("Button", nil, content)
+      if part.RegisterForClicks then part:RegisterForClicks("LeftButtonUp") end
       local c = W.colors.divider
       local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
       line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
       part.icon = W.Icon(part, questionMark, 22); part.icon:SetPoint("LEFT", 4, 0)
       part.name = W.Font(part, "body"); part.name:SetPoint("LEFT", 36, 0); part.name:SetPoint("RIGHT", -84, 0)
       part.remove = W.Button(part, "Remove"); part.remove:SetSize(74, 26); part.remove:SetPoint("RIGHT")
+      part:SetScript("OnClick", function(self) handleModifiedLink(self._linkID, self._linkText, true) end)
       return part
     end, X, y, CW, 36)
+    row._linkID, row._linkText = entry.id, entry.label
     row.icon:SetTexture((Helper.MaxSpells and Helper.MaxSpells.Icon and Helper.MaxSpells.Icon(entry.id)) or questionMark)
     row.name:SetText(entry.label)
     row.remove:SetScript("OnClick", function()
@@ -1124,10 +1408,17 @@ editors.keptSpells = function(_, option)
     end)
     y = y + 36
   end
-  if #entries == 0 then note("No individually kept lower-rank spells.") end
+  if #entries == 0 then
+    note("No individually kept lower-rank spells.")
+  elseif #entries > PREVIEW_LIMIT then
+    truncationNote(#entries, nil, function() openMgr("pinned") end)
+  end
   if spellPickerOpen then
+    local rawChoices = Helper.MaxSpells and Helper.MaxSpells.LowerRankChoices and Helper.MaxSpells.LowerRankChoices() or {}
     local choices = {}
-    for _, choice in ipairs(Helper.MaxSpells and Helper.MaxSpells.LowerRankChoices and Helper.MaxSpells.LowerRankChoices() or {}) do
+    local shownChoices = math.min(#rawChoices, PREVIEW_LIMIT)
+    for idx = 1, shownChoices do
+      local choice = rawChoices[idx]
       local id, label = choice.id, choice.label
       local text = choice.onBar and (label .. "  (on bar)") or label
       choices[#choices + 1] = node(text, function()
@@ -1136,12 +1427,30 @@ editors.keptSpells = function(_, option)
         end, "maxSpells")
       end)
     end
-    if #choices == 0 then note("No other lower-rank spells available in your spellbook.") else tiles(choices) end
+    if #rawChoices == 0 then
+      note("No other lower-rank spells available in your spellbook.")
+    else
+      tiles(choices)
+      if #rawChoices > PREVIEW_LIMIT then
+        truncationNote(#rawChoices, "spellbook choices", function() openMgr("all") end)
+      end
+    end
   end
 end
 
-editors.protection = function(_, option)
+editors.protection = function(_, option, _, card)
   local db = Helper.db.destroy
+  local openMgr = function(tab)
+    if Helper.Destroy and Helper.Destroy.OpenManager then Helper.Destroy.OpenManager(tab)
+    elseif Helper.Managers and Helper.Managers.OpenQuickDestroy then Helper.Managers.OpenQuickDestroy(tab) end
+  end
+  if card then
+    card.headerActions[#card.headerActions + 1] = {
+      label = "Manage all...",
+      tip = "Open the searchable Quick Destroy Lists Manager.",
+      run = function() openMgr() end,
+    }
+  end
   subtitle(option.label)
   local list = db.keep or {}
   local item = Helper.Destroy.CurrentItem and Helper.Destroy.CurrentItem()
@@ -1172,21 +1481,27 @@ editors.protection = function(_, option)
   local entries = {}
   for id, value in pairs(list) do
     local name = type(value) == "string" and value or C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(id)
-    entries[#entries + 1] = { id = id, name = name or ("Item #" .. id) }
+    local label = name or ("Item #" .. id)
+    entries[#entries + 1] = { id = id, name = label, sort = plainSortKey(label) }
   end
-  table.sort(entries, function(a, b) return a.name < b.name end)
+  table.sort(entries, function(a, b) if a.sort ~= b.sort then return a.sort < b.sort end return a.id < b.id end)
   if #entries == 0 then note("No protected items.") end
-  for _, entry in ipairs(entries) do
+  local shown = math.min(#entries, PREVIEW_LIMIT)
+  for idx = 1, shown do
+    local entry = entries[idx]
     local row = widget("keptItem", function()
-      local f = CreateFrame("Frame", nil, content)
+      local f = CreateFrame("Button", nil, content)
+      if f.RegisterForClicks then f:RegisterForClicks("LeftButtonUp") end
       local c = W.colors.divider
       local line = W.Solid(f, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
       line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
       f.art = W.Icon(f, questionMark, 22); f.art:SetPoint("LEFT", 4, 0)
       f.name = W.Font(f, "body"); f.name:SetPoint("LEFT", f.art, "RIGHT", 10, 0); f.name:SetPoint("RIGHT", -150, 0)
       f.remove = W.Button(f, "Remove protection"); f.remove:SetSize(136, 26); f.remove:SetPoint("RIGHT")
+      f:SetScript("OnClick", function(self) handleModifiedLink(self._linkID, self._linkText, false) end)
       return f
     end, X, y, CW, 36)
+    row._linkID, row._linkText = entry.id, entry.name
     row.name:SetText(entry.name)
     row.art:SetTexture(C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(entry.id) or questionMark)
     row.remove:SetScript("OnClick", function()
@@ -1195,6 +1510,9 @@ editors.protection = function(_, option)
     end)
     y = y + 36
   end
+  if #entries > PREVIEW_LIMIT then
+    truncationNote(#entries, "protected items", function() openMgr("keep") end)
+  end
   y = y + 4
   note("Protected items stay in your bags. Removing protection lets eligible items appear again.")
 end
@@ -1202,39 +1520,64 @@ end
 editors.profiles = function(_, option, ctx, card)
   local bars, ui = Helper.BarLayouts, Helper.BarUI
   local spec = ctx.spec
+  local openMgr = function()
+    if Helper.BarLayouts and Helper.BarLayouts.OpenManager then Helper.BarLayouts.OpenManager()
+    elseif Helper.Managers and Helper.Managers.OpenBarProfiles then Helper.Managers.OpenBarProfiles() end
+  end
+  if card then
+    card.headerActions[#card.headerActions + 1] = {
+      label = "Manage all...",
+      tip = "Open the searchable Bar Profiles Manager.",
+      run = openMgr,
+    }
+  end
   if not card or card.titleText ~= option.label then subtitle(option.label) end
   if not spec then note("Can't tell which spec is active."); return end
   local own, other = bars.Profiles(spec)
   if #own + #other == 0 then note("Save your current bars to create a profile."); return end
+  local ordered = {}
   for _, group in ipairs({ own, other }) do
     for _, entry in ipairs(group) do
-      local part = widget("profile", function()
-        local row = CreateFrame("Frame", nil, content)
-        local c = W.colors.divider
-        local line = W.Solid(row, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
-        line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
-        row.check = W.Glyph(row, "icon_check.png", 15, W.colors.on)
-        row.check:SetPoint("LEFT", 4, 0)
-        row.label = W.Font(row, "body"); row.label:SetPoint("LEFT", 26, 0)
-        row.label:SetPoint("RIGHT", row, "RIGHT", -190, 0); row.label:SetWordWrap(false)
-        row.actions = {}
-        for i, title in ipairs({ "Load", "Rename", "Delete" }) do
-          local btn = W.Button(row, title, i == 3 and "danger" or nil)
-          btn:SetSize(58, 26); btn:SetPoint("RIGHT", -2 - (3 - i) * 62, 0)
-          row.actions[i] = btn
-        end
-        return row
-      end, X, y, CW, 40)
-      local name = entry.name
-      part.check:SetShown(entry.active == true)
-      if entry.spec ~= spec then name = name .. "  (" .. bars.SpecName(entry.spec) .. ")" end
-      part.label:SetText(name)
-      part.label:SetTextColor(unpack(entry.active and W.colors.text or W.colors.label))
-      part.actions[1]:SetScript("OnClick", function() bars.Load(entry.key, spec); draw() end)
-      part.actions[2]:SetScript("OnClick", function() ui.AskRename(entry.name) end)
-      part.actions[3]:SetScript("OnClick", function() ui.AskDelete(entry.name) end)
-      y = y + 40
+      if entry.active == true then ordered[#ordered + 1] = entry end
     end
+  end
+  for _, group in ipairs({ own, other }) do
+    for _, entry in ipairs(group) do
+      if entry.active ~= true then ordered[#ordered + 1] = entry end
+    end
+  end
+  local shown = math.min(#ordered, PREVIEW_LIMIT)
+  for idx = 1, shown do
+    local entry = ordered[idx]
+    local part = widget("profile", function()
+      local row = CreateFrame("Frame", nil, content)
+      local c = W.colors.divider
+      local line = W.Solid(row, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
+      line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+      row.check = W.Glyph(row, "icon_check.png", 15, W.colors.on)
+      row.check:SetPoint("LEFT", 4, 0)
+      row.label = W.Font(row, "body"); row.label:SetPoint("LEFT", 26, 0)
+      row.label:SetPoint("RIGHT", row, "RIGHT", -190, 0); row.label:SetWordWrap(false)
+      row.actions = {}
+      for i, title in ipairs({ "Load", "Rename", "Delete" }) do
+        local btn = W.Button(row, title, i == 3 and "danger" or nil)
+        btn:SetSize(58, 26); btn:SetPoint("RIGHT", -2 - (3 - i) * 62, 0)
+        row.actions[i] = btn
+      end
+      return row
+    end, X, y, CW, 40)
+    local name = entry.name
+    part.check:SetShown(entry.active == true)
+    if entry.spec ~= spec then name = name .. "  (" .. bars.SpecName(entry.spec) .. ")" end
+    part.label:SetText(name)
+    part.label:SetTextColor(unpack(entry.active and W.colors.text or W.colors.label))
+    part.actions[1]:SetScript("OnClick", function() bars.Load(entry.key, spec); draw() end)
+    part.actions[2]:SetScript("OnClick", function() ui.AskRename(entry.name) end)
+    part.actions[3]:SetScript("OnClick", function() ui.AskDelete(entry.name) end)
+    y = y + 40
+  end
+  if #ordered > PREVIEW_LIMIT then
+    truncationNote(#ordered, "profiles", openMgr)
   end
 end
 
@@ -1266,11 +1609,15 @@ editors.questSamples = function()
       if candidate.key == db[kind .. "Icon"] then art = candidate.texture; break end
     end
     panel.icon:SetTexture(art)
+    local size = db.size or 22
+    local barW = (db.placement == "left" or db.placement == "right")
+      and math.min(128, math.max(48, width - 2 * (size + 10)))
+      or math.min(128, math.max(48, width - 20))
+    panel.bar:SetWidth(barW)
     panel.icon:ClearAllPoints()
     if db.placement == "above" then panel.icon:SetPoint("BOTTOM", panel.bar, "TOP", 0, 3)
     elseif db.placement == "right" then panel.icon:SetPoint("LEFT", panel.bar, "RIGHT", 5, 0)
     else panel.icon:SetPoint("RIGHT", panel.bar, "LEFT", -5, 0) end
-    local size = db.size or 22
     panel.icon:SetSize(size, size)
     local sampleCount = i == 1 and 4 or 2
     if Helper.QuestMarkers and Helper.QuestMarkers.updateBadge then
@@ -1279,12 +1626,23 @@ editors.questSamples = function()
       end
       Helper.QuestMarkers.updateBadge(panel, sampleCount, size, db.showCount ~= false)
     end
-    questSampleIcons[i] = { icon = panel.icon, panel = panel, sampleCount = sampleCount }
+    questSampleIcons[i] = { icon = panel.icon, panel = panel, width = width, sampleCount = sampleCount }
   end
   y = y + 100
 end
 
 editors.characterCopy = function(_, _, _, card)
+  local openMgr = function()
+    if Helper.Characters and Helper.Characters.OpenManager then Helper.Characters.OpenManager()
+    elseif Helper.Managers and Helper.Managers.OpenCharacters then Helper.Managers.OpenCharacters() end
+  end
+  if card then
+    card.headerActions[#card.headerActions + 1] = {
+      label = "Manage characters...",
+      tip = "Open the searchable Characters Copy & Cleanup Manager.",
+      run = openMgr,
+    }
+  end
   if card and #card.actions > 0 then
     y = y + 4
     actionRow(card.actions)
@@ -1292,26 +1650,34 @@ editors.characterCopy = function(_, _, _, card)
     y = y + 6
   end
   subtitle("Character settings")
-  note("Auto-sell & auto-repair, Quick destroy, Auto-open, Spell ranks, and Talk & quests are saved per character. Flight timer, Fast loot, Mailbox, Quest markers, Gather tooltips, Minimap buttons, and frame positions are shared account-wide.")
+  note("Auto-sell & auto-repair, Loot rolls, Quick destroy, Auto-open, Spell ranks, and Talk & quests are saved per character. Flight timer, Fast loot, Mailbox, Quest markers, Gather tooltips, Minimap buttons, and frame positions are shared account-wide.")
   local others = Helper.Characters and Helper.Characters.List() or {}
   if #others == 0 then
     note("Log in on another character to copy per-character settings and item lists between characters.")
     return
   end
   local rows = {}
-  for _, info in ipairs(others) do
+  local shown = math.min(#others, PREVIEW_LIMIT)
+  for idx = 1, shown do
+    local info = others[idx]
     local charKey = info.key
     rows[#rows + 1] = {
       label = "Copy from " .. info.label,
-      tooltip = tipFor("Copy from " .. info.label, "Copies Auto-sell & auto-repair, Quick destroy, Auto-open, Spell ranks, and Talk & quests settings and item lists from this character. Undo takes it back."),
+      tooltip = tipFor("Copy from " .. info.label, "Copies Auto-sell & auto-repair, Loot rolls, Quick destroy, Auto-open, Spell ranks, and Talk & quests settings and item lists from this character. Undo takes it back."),
       action = function()
         if Helper.Characters then
-          Helper.Characters.CopyAll(charKey)
+          inWindowEdit = true
+          local ok, err = pcall(Helper.Characters.CopyAll, charKey)
+          inWindowEdit = false
+          if not ok then error(err, 0) end
         end
       end,
     }
   end
   tiles(rows, #rows == 1 and 1 or 2)
+  if #others > PREVIEW_LIMIT then
+    truncationNote(#others, "characters", openMgr)
+  end
 end
 
 function bindState.stop()
@@ -1323,7 +1689,8 @@ function bindState.stop()
       if not (type(InCombatLockdown) == "function" and InCombatLockdown() == true) then
         pcall(f.SetPropagateKeyboardInput, f, true)
       else
-        bindState.restoreProp = f
+        bindState.restoreProp = bindState.restoreProp or {}
+        bindState.restoreProp[f] = true
       end
     end
   end
@@ -1342,11 +1709,18 @@ local BIND_SLOTS = {
 }
 
 local function buildBindCombo(key)
+  local converted = key
+  if type(_G.GetConvertedKeyOrButton) == "function" then
+    local ok, res = pcall(_G.GetConvertedKeyOrButton, key)
+    if ok and type(res) == "string" and res ~= "" then converted = res end
+  elseif key == "MiddleButton" then
+    converted = "BUTTON3"
+  end
   local parts = {}
   if type(IsControlKeyDown) == "function" and IsControlKeyDown() then parts[#parts + 1] = "CTRL" end
   if type(IsShiftKeyDown) == "function" and IsShiftKeyDown() then parts[#parts + 1] = "SHIFT" end
   if type(IsAltKeyDown) == "function" and IsAltKeyDown() then parts[#parts + 1] = "ALT" end
-  parts[#parts + 1] = key:upper()
+  parts[#parts + 1] = converted:upper()
   return table.concat(parts, "-")
 end
 
@@ -1373,11 +1747,17 @@ editors.lootRollBinds = function(_, option)
       b.bg, b.border = W.Surface(b, "md", W.colors.surface, W.colors.border)
       W.Highlight(b, "md")
       b.title = W.Font(b, "small")
-      b.title:SetPoint("TOP", 0, -9)
+      b.title:SetPoint("TOPLEFT", 4, -9)
+      b.title:SetPoint("TOPRIGHT", -4, -9)
+      b.title:SetHeight(14)
       b.title:SetJustifyH("CENTER")
+      if b.title.SetWordWrap then b.title:SetWordWrap(false) end
       b.key = W.Font(b, "body")
-      b.key:SetPoint("BOTTOM", 0, 9)
+      b.key:SetPoint("BOTTOMLEFT", 4, 9)
+      b.key:SetPoint("BOTTOMRIGHT", -4, 9)
+      b.key:SetHeight(16)
       b.key:SetJustifyH("CENTER")
+      if b.key.SetWordWrap then b.key:SetWordWrap(false) end
       b:SetScript("OnHide", function(self)
         if bindState.capture and bindState.capture.frame == self then bindState.stop() end
       end)
@@ -1389,19 +1769,26 @@ editors.lootRollBinds = function(_, option)
     tile.title:SetText(slot.title)
     tile.title:SetTextColor(unpack(slot.labelColor))
 
+    local inCombat = type(InCombatLockdown) == "function" and InCombatLockdown() == true
+    if capturingThis and inCombat then
+      bindState.stop()
+      capturingThis = false
+    end
     if capturingThis then
       bindState.capture.frame = tile
       tile.key:SetText("Press a key...")
       tile.key:SetTextColor(1.0, 0.86, 0.25)
       if tile.border then W.SetColor(tile.border, 1.0, 0.86, 0.25, 0.95) end
       if tile.EnableKeyboard then pcall(tile.EnableKeyboard, tile, true) end
-      if tile.SetPropagateKeyboardInput and not (type(InCombatLockdown) == "function" and InCombatLockdown() == true) then
+      if tile.SetPropagateKeyboardInput then
         pcall(tile.SetPropagateKeyboardInput, tile, false)
+        tile._propDisabled = true
       end
     else
       if tile.EnableKeyboard then pcall(tile.EnableKeyboard, tile, false) end
-      if tile.SetPropagateKeyboardInput and not (type(InCombatLockdown) == "function" and InCombatLockdown() == true) then
+      if tile._propDisabled and tile.SetPropagateKeyboardInput and not inCombat then
         pcall(tile.SetPropagateKeyboardInput, tile, true)
+        tile._propDisabled = nil
       end
       if pretty then
         tile.key:SetText(pretty)
@@ -1420,6 +1807,7 @@ editors.lootRollBinds = function(_, option)
         Helper.Print("Cannot change keybinds during combat.")
         return
       end
+      clearSearchFocus()
       if mouse == "RightButton" then
         bindState.stop()
         if Helper.LootRoll and Helper.LootRoll.ClearBind then Helper.LootRoll.ClearBind(kind) end
@@ -1439,6 +1827,9 @@ editors.lootRollBinds = function(_, option)
     tile:SetScript("OnKeyDown", function(_, key)
       local cap = bindState.capture
       if not cap or cap.kind ~= kind or type(key) ~= "string" then return end
+      if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
+        bindState.stop(); draw(); return
+      end
       if key == "ESCAPE" then
         bindState.stop()
         draw()
@@ -1457,6 +1848,9 @@ editors.lootRollBinds = function(_, option)
     tile:SetScript("OnKeyUp", function(_, key)
       local cap = bindState.capture
       if not cap or cap.kind ~= kind or not cap.pending then return end
+      if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
+        bindState.stop(); draw(); return
+      end
       if key ~= cap.pending.key then return end
       local combo = cap.pending.combo
       bindState.stop()
@@ -1467,6 +1861,9 @@ editors.lootRollBinds = function(_, option)
     tile:SetScript("OnMouseDown", function(_, mouse)
       local cap = bindState.capture
       if not cap or cap.kind ~= kind then return end
+      if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
+        bindState.stop(); draw(); return
+      end
       if mouse == "MiddleButton" or mouse == "Button4" or mouse == "Button5" then
         local combo = buildBindCombo(mouse)
         bindState.stop()
@@ -1520,6 +1917,90 @@ local function formatPartyRolls(rolls)
     end
   end
   return table.concat(parts, "  ·  ")
+end
+
+editors.lootRollRules = function()
+  local db = Helper.db and Helper.db.lootRoll
+  local raw = type(db and db.autoRules) == "table" and db.autoRules or {}
+  local openMgr = function()
+    if Helper.LootRoll and Helper.LootRoll.OpenRulesManager then Helper.LootRoll.OpenRulesManager() end
+  end
+  local rules = {}
+  for id, entry in pairs(raw) do
+    local act = type(entry) == "table" and entry.action or (type(entry) == "string" and entry or nil)
+    if act == "greed" or act == "pass" then
+      local label = (type(entry) == "table" and (entry.link or entry.name))
+        or (C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(id))
+        or ("Item #" .. tostring(id))
+      rules[#rules + 1] = { id = id, action = act, name = label, sort = plainSortKey(label) }
+    end
+  end
+  table.sort(rules, function(a, b) if a.sort ~= b.sort then return a.sort < b.sort end return a.id < b.id end)
+  local listHeader = widget("lootRollRulesHeader", function()
+    local bar = CreateFrame("Frame", nil, content)
+    bar.title = W.Font(bar, "body"); bar.title:SetPoint("LEFT")
+    bar.pick = W.Button(bar, "Manage all..."); bar.pick:SetSize(118, 26); bar.pick:SetPoint("RIGHT")
+    bar.pick:SetScript("OnClick", function()
+      if Helper.LootRoll and Helper.LootRoll.OpenRulesManager then Helper.LootRoll.OpenRulesManager() end
+    end)
+    return bar
+  end, X, y, CW, 28)
+  listHeader.title:SetText(("Auto-roll rules (%d)"):format(#rules))
+  listHeader.pick.label:SetText("Manage all...")
+  y = y + 34
+  local shown = math.min(#rules, PREVIEW_LIMIT)
+  for idx = 1, shown do
+    local rule = rules[idx]
+    local row = widget("lootRollRule", function()
+      local part = CreateFrame("Button", nil, content)
+      if part.RegisterForClicks then part:RegisterForClicks("LeftButtonUp") end
+      local c = W.colors.divider
+      local line = W.Solid(part, "BACKGROUND", c[1], c[2], c[3], c[4] or .065)
+      line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+      part.icon = W.Icon(part, questionMark, 22); part.icon:SetPoint("LEFT", 4, 0)
+      part.name = W.Font(part, "body"); part.name:SetPoint("LEFT", 34, 0); part.name:SetPoint("RIGHT", -142, 0)
+      if part.name.SetWordWrap then part.name:SetWordWrap(false) end
+      part.mode = W.Button(part, "Greed"); part.mode:SetSize(60, 26); part.mode:SetPoint("RIGHT", -74, 0)
+      part.remove = W.Button(part, "Remove"); part.remove:SetSize(68, 26); part.remove:SetPoint("RIGHT", 0, 0)
+      part:SetScript("OnClick", function(self) handleModifiedLink(self._linkID, self._linkText, false) end)
+      return part
+    end, X, y, CW, 36)
+    row._linkID, row._linkText = rule.id, rule.name
+    row.icon:SetTexture((C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(rule.id)) or questionMark)
+    row.name:SetText(rule.name)
+    row.mode.label:SetText(rule.action == "pass" and "Pass" or "Greed")
+    W.Style(row.mode, rule.action == "pass" and "danger" or "primary")
+    row.mode:SetScript("OnClick", function()
+      local nextAct = rule.action == "pass" and "greed" or "pass"
+      edit("Toggle auto-roll rule", function()
+        if Helper.LootRoll and Helper.LootRoll.SetAutoRule then
+          Helper.LootRoll.SetAutoRule(rule.id, nextAct, rule.name)
+        elseif type(db and db.autoRules) == "table" then
+          db.autoRules[rule.id] = { action = nextAct, name = rule.name }
+        end
+      end, "lootRoll")
+      if Helper.LootRoll and Helper.LootRoll.RefreshRulesManager then Helper.LootRoll.RefreshRulesManager() end
+      draw()
+    end)
+    row.remove:SetScript("OnClick", function()
+      edit("Remove auto-roll rule", function()
+        if Helper.LootRoll and Helper.LootRoll.SetAutoRule then
+          Helper.LootRoll.SetAutoRule(rule.id, nil)
+        elseif type(db and db.autoRules) == "table" then
+          db.autoRules[rule.id] = nil
+        end
+      end, "lootRoll")
+      if Helper.LootRoll and Helper.LootRoll.RefreshRulesManager then Helper.LootRoll.RefreshRulesManager() end
+      draw()
+    end)
+    y = y + 36
+  end
+  if #rules == 0 then
+    note("No Auto-Greed or Auto-Pass item rules saved yet.")
+  elseif #rules > PREVIEW_LIMIT then
+    truncationNote(#rules, nil, openMgr)
+  end
+  y = y + 8
 end
 
 editors.lootRollHistory = function(_, option, _, card)
@@ -1631,7 +2112,9 @@ editors.lootRollHistory = function(_, option, _, card)
     y = y + 36
 
     if expanded then
-      for i = #runItems, 1, -1 do
+      local shownItems = math.min(#runItems, PREVIEW_LIMIT)
+      for idx = 1, shownItems do
+        local i = #runItems - idx + 1
         local item = runItems[i]
         local summary = formatPartyRolls(item.rolls)
         local rowH = summary ~= "" and 54 or 40
@@ -1734,6 +2217,8 @@ editors.lootRollHistory = function(_, option, _, card)
         row.name:SetText(displayName)
 
         row.choice:SetPoint("TOPRIGHT", -4, -7)
+        row.choice:SetSize(145, 16)
+        if row.choice.SetWordWrap then row.choice:SetWordWrap(false) end
         local ci = item.myChoice and CHOICE_LABELS[item.myChoice]
         if ci then
           local label = ci[1]
@@ -1753,6 +2238,8 @@ editors.lootRollHistory = function(_, option, _, card)
         end
 
         row.outcome:SetPoint("BOTTOMRIGHT", -4, 7)
+        row.outcome:SetSize(145, 16)
+        if row.outcome.SetWordWrap then row.outcome:SetWordWrap(false) end
         if item.allPassed then
           row.outcome:SetText("All passed")
           row.outcome:SetTextColor(0.55, 0.59, 0.66)
@@ -1772,6 +2259,12 @@ editors.lootRollHistory = function(_, option, _, card)
           row.outcome:SetTextColor(0.55, 0.59, 0.66)
         end
         y = y + rowH
+      end
+      if #runItems > PREVIEW_LIMIT then
+        truncationNote(#runItems, "rolls in this run", function()
+          if Helper.LootRoll and Helper.LootRoll.OpenHistoryManager then Helper.LootRoll.OpenHistoryManager()
+          elseif Helper.Managers and Helper.Managers.OpenLootHistory then Helper.Managers.OpenLootHistory() end
+        end)
       end
       y = y + 6
     end
@@ -1834,20 +2327,34 @@ local function renderOptions(spec, list, ctx, card, cardName)
           range(label, option.min, option.max, value, function(n)
             Options.Set(spec, option, n, ctx)
             if spec.key == "questKills" and option.key == "size" and questSampleIcons then
-              local showCount = Helper.db.questKills.showCount ~= false
+              local qdb = Helper.db.questKills
+              local showCount = qdb.showCount ~= false
               for _, sample in ipairs(questSampleIcons) do
+                if sample.panel and sample.panel.bar and sample.width then
+                  local bw = (qdb.placement == "left" or qdb.placement == "right")
+                    and math.min(128, math.max(48, sample.width - 2 * (n + 10)))
+                    or math.min(128, math.max(48, sample.width - 20))
+                  sample.panel.bar:SetWidth(bw)
+                end
                 sample.icon:SetSize(n, n)
                 if Helper.QuestMarkers and Helper.QuestMarkers.updateBadge and sample.panel then
                   Helper.QuestMarkers.updateBadge(sample.panel, sample.sampleCount, n, showCount)
                 end
               end
             end
-          end, owner, tip, isEnabled)
+          end, owner, tip, isEnabled, option.step, spec.defaults and option.key and spec.defaults[option.key])
         elseif kind == "action" then
           local bucket = option.header and card.headerActions or card.actions
           bucket[#bucket + 1] = { label = label, tip = option.tip, danger = option.danger,
             enabled = Options.Enabled(spec, option, ctx),
-            run = function() edit(label, function() Options.Run(spec, option, ctx) end, owner); draw() end }
+            run = function()
+              if option.noEdit then
+                Options.Run(spec, option, ctx)
+              else
+                edit(label, function() Options.Run(spec, option, ctx) end, owner)
+                draw()
+              end
+            end }
         elseif kind == "build" then
           local root = node()
           root.settingsWindow = true
@@ -1937,9 +2444,9 @@ local function statChips(spec, db, ctx, raw)
       pill.k:SetText(kText)
       pill.v:SetText(vText)
       pill.v:SetTextColor(unpack(CHIP_TONES[entry.tone] or W.colors.text))
-      local kW = pill.k.GetStringWidth and pill.k:GetStringWidth() or (#kText * 6)
-      local vW = pill.v.GetStringWidth and pill.v:GetStringWidth() or (#vText * 7)
-      local need = math.max(minChipW, math.ceil(math.max(kW or 0, vW or 0)) + 26)
+      local kW = MeasureTextWidth(pill.k, #kText * 6)
+      local vW = MeasureTextWidth(pill.v, #vText * 7)
+      local need = math.max(minChipW, math.ceil(math.max(kW, vW)) + 26)
       if equalW and need > equalW then equalFits = false end
       pills[i] = { frame = pill, width = math.min(CW, need) }
     end
@@ -1990,7 +2497,7 @@ local function statChips(spec, db, ctx, raw)
     btn:SetFrameLevel(content:GetFrameLevel() + 2)
     btn:SetEnabled(action.enabled ~= false)
     btn:SetAlpha(action.enabled == false and .42 or 1)
-    local labelW = (btn.label.GetStringWidth and btn.label:GetStringWidth()) or (#btn.text * 7)
+    local labelW = MeasureTextWidth(btn.label, #btn.text * 7)
     local minActW = math.max(148, math.ceil(labelW) + 28)
     local actY = rowY
     local actX, actW
@@ -2049,12 +2556,16 @@ local function placeHeaderButtons()
 
   local minLeft = left + 50 + titleW + scopeW + 12
   local maxRight = left + panelW - rightW - 10
-  if focused and (maxRight - minLeft) < btnW and scopeBadge and scopeBadge:IsShown() then
+  if (maxRight - minLeft) < btnW and scopeBadge and scopeBadge:IsShown() then
     scopeBadge:Hide()
     minLeft = left + 50 + titleW + 12
   end
+  if (maxRight - minLeft) < btnW then
+    moveFramesButton:Hide()
+    return
+  end
   local idealLeft = left + math.floor((panelW - btnW) / 2)
-  local upperLeft = math.max(minLeft, maxRight - btnW)
+  local upperLeft = maxRight - btnW
   local x = math.max(minLeft, math.min(idealLeft, upperLeft))
   moveFramesButton:ClearAllPoints()
   moveFramesButton:SetPoint("TOPLEFT", window, "TOPLEFT", math.floor(x + 0.5), -13)
@@ -2070,7 +2581,7 @@ local function setHeader(iconName, title, description, scope)
     W.SetColor(scopeBadge.border, .35, .62, .95, .45)
     scopeBadge.tipTitle = "Per-character setting"
     scopeBadge.tipBody = "Saved separately for this character."
-    scopeBadge:SetWidth(math.max(78, math.ceil((scopeBadge.text.GetStringWidth and scopeBadge.text:GetStringWidth() or 72) + 18)))
+    scopeBadge:SetWidth(math.max(78, math.ceil(MeasureTextWidth(scopeBadge.text, 72) + 18)))
     scopeBadge:Show()
   elseif scope == "account" then
     scopeBadge.text:SetText("Account-wide")
@@ -2079,7 +2590,7 @@ local function setHeader(iconName, title, description, scope)
     W.SetColor(scopeBadge.border, unpack(W.colors.accentBorder))
     scopeBadge.tipTitle = "Account-wide setting"
     scopeBadge.tipBody = "Shared across all characters on your account."
-    scopeBadge:SetWidth(math.max(78, math.ceil((scopeBadge.text.GetStringWidth and scopeBadge.text:GetStringWidth() or 72) + 18)))
+    scopeBadge:SetWidth(math.max(78, math.ceil(MeasureTextWidth(scopeBadge.text, 72) + 18)))
     scopeBadge:Show()
   else
     scopeBadge:Hide()
@@ -2342,10 +2853,19 @@ local function drawUpdates()
     note("No release notes available.")
     return
   end
-  for i, entry in ipairs(changelog) do
+  local shownReleases = math.min(#changelog, PREVIEW_LIMIT)
+  for i = 1, shownReleases do
+    local entry = changelog[i]
     local title = "Version " .. tostring(entry.version or "") .. (entry.newModule and "  ·  New module" or "")
     local card = CardStart(title)
     if i == 1 then
+      card.headerActions[#card.headerActions + 1] = {
+        label = "Search all releases",
+        tip = "Open the searchable, paginated release notes archive.",
+        run = function()
+          if Helper.Managers and Helper.Managers.OpenUpdates then Helper.Managers.OpenUpdates() end
+        end,
+      }
       card.headerActions[#card.headerActions + 1] = {
         label = "Introduction",
         tip = "Open the ReadyToWork overview window.",
@@ -2357,6 +2877,11 @@ local function drawUpdates()
     end
     CardFinish(card)
   end
+  if #changelog > PREVIEW_LIMIT then
+    truncationNote(#changelog, "releases", function()
+      if Helper.Managers and Helper.Managers.OpenUpdates then Helper.Managers.OpenUpdates() end
+    end)
+  end
 end
 
 local function drawSearch()
@@ -2366,22 +2891,28 @@ local function drawSearch()
   if #results == 0 then note("No settings match. Try a shorter word."); return end
   for _, result in ipairs(results) do
     local spec = result.spec
-    local ctx = Options.Context(spec, true)
+    local unavailable = spec.command and not Helper.commands[spec.command]
     local card = CardStart(spec.title)
-    local plain, deep = {}, {}
-    for _, option in ipairs(result.options) do
-      if option.type == "custom" or option.type == "build" or not Options.Shown(spec, option, ctx) then
-        deep[#deep + 1] = option
-      else
-        plain[#plain + 1] = option
+    if unavailable then
+      note(spec.title .. " is currently unavailable.")
+    else
+      local ctx = Options.Context(spec, true)
+      local plain, deep = {}, {}
+      for _, option in ipairs(result.options) do
+        if option.type == "custom" or option.type == "build" or not Options.Shown(spec, option, ctx) then
+          deep[#deep + 1] = option
+        else
+          plain[#plain + 1] = option
+        end
       end
-    end
-    renderOptions(spec, plain, ctx, card)
-    for _, option in ipairs(deep) do
-      if not Options.Shown(spec, option, ctx) and option.requires then
-        note(("%s: on the %s page (requires %s)."):format(option.label, spec.title, option.requires))
-      else
-        note(("%s: on the %s page."):format(option.label, spec.title))
+      renderOptions(spec, plain, ctx, card)
+      for _, option in ipairs(deep) do
+        local optLabel = option.label or option.name or "Option"
+        if not Options.Shown(spec, option, ctx) and option.requires then
+          note(("%s: on the %s page (requires %s)."):format(optLabel, spec.title, option.requires))
+        else
+          note(("%s: on the %s page."):format(optLabel, spec.title))
+        end
       end
     end
     card.actions[#card.actions + 1] = { label = "Open " .. spec.title, run = function() Helper.OpenSettings(spec.key) end }
@@ -2424,7 +2955,9 @@ draw = function()
   used = {}; y = 4
   colX, colW = 0, WIDTH
   X, CW = 0, WIDTH
-  confirmBar:Hide()
+  if not (confirmBar:IsShown() and confirmBar.key == current and searchText == "") then
+    confirmBar:Hide()
+  end
   local spec = Spec()
   if searchText ~= "" then drawSearch()
   elseif current == "updates" then drawUpdates()
@@ -2528,6 +3061,7 @@ local function railEntry(key, title, iconName, navY, hasDot, height)
       return
     end
     stopDrag()
+    clearSearchFocus()
     if searchBox and searchBox:GetText() ~= "" then searchBox:SetText(""); searchText = "" end
     current = key; scroll:SetVerticalScroll(0); draw()
   end)
@@ -2567,6 +3101,7 @@ end
 local function build()
   window = CreateFrame("Frame", "ReadyToWorkSettingsWindow", UIParent)
   window:SetPoint("CENTER"); window:SetFrameStrata("DIALOG")
+  if window.SetToplevel then window:SetToplevel(true) end
   window:SetClampedToScreen(true); window:EnableMouse(true); window:SetMovable(true)
   window:RegisterForDrag("LeftButton")
   window:SetResizable(true)
@@ -2690,6 +3225,7 @@ local function build()
   updatesTab.setUnread = setUnread
   updatesTab:SetScript("OnClick", function()
     stopDrag()
+    clearSearchFocus()
     if searchBox and searchBox:GetText() ~= "" then searchBox:SetText(""); searchText = "" end
     current = "updates"; scroll:SetVerticalScroll(0); draw()
   end)
@@ -2803,9 +3339,11 @@ local function build()
 
   confirmBar = CreateFrame("Frame", nil, window)
   confirmBar:SetHeight(36); confirmBar:SetFrameLevel(window:GetFrameLevel() + 20)
+  confirmBar:EnableMouse(true)
   confirmBar.bg, confirmBar.border = W.Surface(confirmBar, "md", W.colors.dangerBg, W.colors.dangerBorder)
   confirmBar.text = W.Font(confirmBar, "small")
   confirmBar.text:SetPoint("LEFT", 12, 0); confirmBar.text:SetPoint("RIGHT", -174, 0)
+  if confirmBar.text.SetWordWrap then confirmBar.text:SetWordWrap(true) end
   local yes = W.Button(confirmBar, "Restore", "danger"); yes:SetSize(74, 24); yes:SetPoint("RIGHT", -86, 0)
   local no = W.Button(confirmBar, "Cancel"); no:SetSize(74, 24); no:SetPoint("RIGHT", -8, 0)
   yes:SetScript("OnClick", function()
@@ -2865,7 +3403,32 @@ local function build()
   local footerLevel = window:GetFrameLevel() + 2
   undoButton = W.Button(window, "Undo", "primary")
   undoButton:SetSize(72, 26); undoButton:SetFrameLevel(footerLevel)
-  undoButton:SetScript("OnClick", function()
+  if undoButton.RegisterForClicks then undoButton:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
+  undoButton:SetScript("OnClick", function(self, mouseBtn)
+    if mouseBtn == "RightButton" then
+      local count, _, _, since = Store.Count()
+      if count > 0 and MenuUtil and MenuUtil.CreateContextMenu and Store.Recent then
+        MenuUtil.CreateContextMenu(self, function(_, root)
+          root:CreateTitle("Undo one change")
+          for _, item in ipairs(Store.Recent(8)) do
+            local sp = Helper.features[item.feature]
+            local line = ("%s  (%s)"):format(item.label or "Change", sp and sp.title or tostring(item.feature or ""))
+            root:CreateButton(line, function()
+              Store.UndoAt(item.index)
+              draw()
+            end)
+          end
+          if since > 0 then
+            root:CreateDivider()
+            root:CreateButton("Revert entire visit", function()
+              Store.Undo(nil, true)
+              draw()
+            end)
+          end
+        end)
+      end
+      return
+    end
     local ok2, problem = pcall(Store.Undo)
     draw()
     if not ok2 then error(problem, 0) end
@@ -2874,7 +3437,7 @@ local function build()
     local count, label, feature = Store.Count()
     if count == 0 then return "Nothing to undo since you logged in." end
     local spec = Helper.features[feature]
-    return ("Takes back the newest settings change, wherever you made it: %s (%s). History lasts until logout or UI reload."):format(label or "?", spec and spec.title or feature)
+    return ("Left-click: undo newest change (%s · %s).\nRight-click: pick a specific recent change to undo."):format(label or "?", spec and spec.title or feature)
   end, "ANCHOR_TOP")
   revertButton = W.Button(window, "Revert visit")
   revertButton:SetSize(88, 26); revertButton:SetPoint("LEFT", undoButton, "RIGHT", 6, 0); revertButton:SetFrameLevel(footerLevel)
@@ -2900,6 +3463,7 @@ local function build()
   ghost.label = W.Font(ghost, "body"); ghost.label:SetPoint("LEFT", ghost.icon, "RIGHT", 8, 0); ghost.label:SetPoint("RIGHT", -6, 0); ghost:Hide()
 
   window:SetScript("OnHide", function(self)
+    self._closedAt = type(GetTime) == "function" and GetTime() or 0
     if self.moving then
       self.moving = nil
       self:StopMovingOrSizing()
@@ -2923,11 +3487,30 @@ local function build()
       "TRAINER_CLOSED", "GET_ITEM_INFO_RECEIVED" }) do
     pcall(window.RegisterEvent, window, event)
   end
+  local lootItemDrawPending = false
+  local function lootHistoryHasItem(id)
+    local h = Helper.db and Helper.db.lootRoll and Helper.db.lootRoll.history
+    if type(h) ~= "table" then return false end
+    for _, item in ipairs(h.items or {}) do
+      if type(item) == "table" and (item.itemID == id or item.id == id) then return true end
+    end
+    for _, run in ipairs(h.runs or {}) do
+      if type(run) == "table" then
+        for _, item in ipairs(run.items or {}) do
+          if type(item) == "table" and (item.itemID == id or item.id == id) then return true end
+        end
+      end
+    end
+    return false
+  end
   window:SetScript("OnEvent", function(self, event, itemID, success)
     if event == "PLAYER_REGEN_ENABLED" and bindState.restoreProp then
-      local f = bindState.restoreProp
+      local map = bindState.restoreProp
       bindState.restoreProp = nil
-      if f and f.SetPropagateKeyboardInput then pcall(f.SetPropagateKeyboardInput, f, true) end
+      for f in pairs(map) do
+        if f and f.SetPropagateKeyboardInput then pcall(f.SetPropagateKeyboardInput, f, true) end
+        if f then f._propDisabled = nil end
+      end
     end
     if event == "PLAYER_REGEN_DISABLED" and bindState.capture then
       bindState.stop()
@@ -2941,9 +3524,20 @@ local function build()
     elseif (event == "MERCHANT_SHOW" or event == "MERCHANT_CLOSED") and (key == "vendor" or key == "home") then draw()
     elseif (event == "MAIL_SHOW" or event == "MAIL_CLOSED" or event == "MAIL_INBOX_UPDATE") and (key == "mailbox" or key == "home") then draw()
     elseif (event == "TRAINER_SHOW" or event == "TRAINER_UPDATE" or event == "TRAINER_CLOSED") and (key == "trainAll" or key == "home") then draw()
-    elseif event == "GET_ITEM_INFO_RECEIVED" and success and key == "destroy" and Helper.db.destroy.keep and Helper.db.destroy.keep[itemID] == true then draw()
-    elseif event == "GET_ITEM_INFO_RECEIVED" and success and key == "lootRoll" and Helper.db.lootRoll and type(Helper.db.lootRoll.history) == "table" and ((type(Helper.db.lootRoll.history.items) == "table" and #Helper.db.lootRoll.history.items > 0) or (type(Helper.db.lootRoll.history.runs) == "table" and #Helper.db.lootRoll.history.runs > 0)) then draw()
-    elseif event == "BAG_UPDATE_DELAYED" and (key == "open" or key == "destroy" or key == "home" or (key == "vendor" and bagPickerOpen)) then
+    elseif event == "GET_ITEM_INFO_RECEIVED" then
+      if (issecretvalue and (issecretvalue(itemID) or issecretvalue(success))) or not success then return end
+      if key == "destroy" and Helper.db.destroy and ((Helper.db.destroy.keep and Helper.db.destroy.keep[itemID] == true) or (Helper.db.destroy.included and Helper.db.destroy.included[itemID])) then
+        draw()
+      elseif key == "vendor" and Helper.db.vendor and Helper.db.vendor.included and Helper.db.vendor.included[itemID] then
+        draw()
+      elseif key == "lootRoll" and lootHistoryHasItem(itemID) and not lootItemDrawPending then
+        lootItemDrawPending = true
+        C_Timer.After(0.2, function()
+          lootItemDrawPending = false
+          if window and window:IsShown() and current == "lootRoll" then draw() end
+        end)
+      end
+    elseif event == "BAG_UPDATE_DELAYED" and (key == "open" or key == "destroy" or key == "home") then
       if not bagDrawPending then
         bagDrawPending = true
         C_Timer.After(0.25, function()
@@ -2984,6 +3578,7 @@ open = function(name, oneFeature, keepVisit)
   finishResize(); stopDrag()
   if not window:IsShown() and not keepVisit then Store.StartVisit() end
   focused = oneFeature == true and spec ~= nil
+  clearSearchFocus()
   if searchBox and searchBox:GetText() ~= "" then searchBox:SetText(""); searchText = "" end
   local left = leftEdge()
   Helper.db.settingsWindow = Helper.db.settingsWindow or {}
@@ -2991,19 +3586,26 @@ open = function(name, oneFeature, keepVisit)
   WIDTH = math.max(560, math.min(1040, tonumber(saved.contentWidth) or 760))
   local height = math.max(minHeight, math.min(920, tonumber(saved.height) or math.max(700, minHeight)))
   local width = left + WIDTH + 42
-  local scale = math.min(1, (UIParent:GetWidth() - 12) / (left + 560 + 42), (UIParent:GetHeight() - 12) / minHeight)
-  width = math.min(width, (UIParent:GetWidth() - 12) / scale)
-  height = math.min(height, (UIParent:GetHeight() - 12) / scale)
+  local uiW = math.max(200, tonumber(UIParent:GetWidth()) or 1280)
+  local uiH = math.max(200, tonumber(UIParent:GetHeight()) or 720)
+  local scale = math.max(0.5, math.min(1, (uiW - 12) / (left + 560 + 42), (uiH - 12) / minHeight))
+  width = math.min(width, (uiW - 12) / scale)
+  height = math.min(height, (uiH - 12) / scale)
   WIDTH = width - left - 42
   window:SetScale(scale)
-  window:SetResizeBounds(left + 560 + 42, minHeight, math.min(left + 1040 + 42, (UIParent:GetWidth() - 12) / scale), math.min(920, (UIParent:GetHeight() - 12) / scale))
+  window:SetResizeBounds(left + 560 + 42, minHeight, math.min(left + 1040 + 42, (uiW - 12) / scale), math.min(920, (uiH - 12) / scale))
   window:SetSize(width, height)
   content:SetWidth(WIDTH)
   window:ClearAllPoints()
-  if saved.position then window:SetPoint(saved.position[1], UIParent, saved.position[2], saved.position[3], saved.position[4])
-  else window:SetPoint("CENTER", UIParent, "CENTER", 0, 0) end
+  if type(saved.position) == "table" and type(saved.position[1]) == "string" then
+    window:SetPoint(saved.position[1], UIParent, saved.position[2], saved.position[3], saved.position[4])
+  else
+    window:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+  end
   layout()
-  window:Show(); scroll:SetVerticalScroll(0); draw()
+  window:Show()
+  if window.Raise then window:Raise() end
+  scroll:SetVerticalScroll(0); draw()
 end
 
 -- Opens the settings window: on the page `name` names (a title, an older title, a key or a command word), or
@@ -3011,12 +3613,21 @@ end
 function Helper.OpenSettings(name) open(name, false) end
 -- Opens one page on its own, without the page list (from a helper's own button); "Show all" adds the list.
 function Helper.OpenFeatureSettings(name) open(name, true) end
+function Helper.ActiveSettingsPage()
+  if window and window:IsShown() and searchText == "" then return current end
+  return nil
+end
 function Helper.ShowVendorHistory()
-  open("vendor", false)
+  if Helper.Vendor and Helper.Vendor.OpenItemsManager then
+    Helper.Vendor.OpenItemsManager("log")
+  else
+    open("vendor", false)
+  end
 end
 function Helper.RefreshSettings(name)
   local spec = Helper.FeatureByName(name)
   if window and window:IsShown() and spec and (spec.key == current or current == "home") then draw() end
+  if Helper.Manager and Helper.Manager.RefreshAll then Helper.Manager.RefreshAll() end
 end
 
 -- A change made anywhere else shows at once: the footer always, the page when it is the one on show.

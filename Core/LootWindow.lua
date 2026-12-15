@@ -33,10 +33,16 @@ local function IsEditMode(frame)
   return false
 end
 
-local function UsableLootFrame()
+local function RawLootFrame()
   local lf = _G.LootFrame
   if not lf then return nil end
   if lf.IsForbidden and Read(lf.IsForbidden, lf) == true then return nil end
+  return lf
+end
+
+local function UsableLootFrame()
+  local lf = RawLootFrame()
+  if not lf then return nil end
   if IsEditMode(lf) then return nil end
   return lf
 end
@@ -52,8 +58,7 @@ end
 local function EnsureHooks(lf)
   if not lf then return end
   if hookedFrame ~= lf and type(lf.HookScript) == "function" then
-    hookedFrame = lf
-    pcall(lf.HookScript, lf, "OnShow", function(self)
+    local ok = pcall(lf.HookScript, lf, "OnShow", function(self)
       if next(owners) ~= nil and not IsEditMode(self)
           and not (self.IsForbidden and Read(self.IsForbidden, self) == true) then
         StopAnim(self.HideAnim)
@@ -62,11 +67,11 @@ local function EnsureHooks(lf)
         if type(self.EnableMouse) == "function" then pcall(self.EnableMouse, self, false) end
       end
     end)
+    if ok then hookedFrame = lf end
   end
   local showAnim = lf.ShowAnim
   if showAnim and hookedShowAnim ~= showAnim and type(showAnim.HookScript) == "function" then
-    hookedShowAnim = showAnim
-    pcall(showAnim.HookScript, showAnim, "OnPlay", function(anim)
+    local ok = pcall(showAnim.HookScript, showAnim, "OnPlay", function(anim)
       local frame = UsableLootFrame()
       if frame and next(owners) ~= nil then
         StopAnim(anim)
@@ -74,6 +79,7 @@ local function EnsureHooks(lf)
         if type(frame.EnableMouse) == "function" then pcall(frame.EnableMouse, frame, false) end
       end
     end)
+    if ok then hookedShowAnim = showAnim end
   end
 end
 
@@ -108,7 +114,7 @@ function LootWindow.Release(owner)
   local hadOwner = owners[key] ~= nil
   owners[key] = nil
   if not hadOwner or next(owners) ~= nil then return end
-  local lf = UsableLootFrame()
+  local lf = RawLootFrame()
   if not lf then return end
   if type(lf.SetAlpha) == "function" then pcall(lf.SetAlpha, lf, 1) end
   if type(lf.EnableMouse) == "function" then pcall(lf.EnableMouse, lf, true) end
@@ -117,7 +123,7 @@ end
 -- Unconditionally reveals LootFrame (used when items remain, bags are full, BoP confirms, or loot is blocked).
 function LootWindow.Reveal()
   for k in pairs(owners) do owners[k] = nil end
-  local lf = UsableLootFrame()
+  local lf = RawLootFrame()
   if not lf then return end
   StopAnim(lf.HideAnim)
   StopAnim(lf.ShowAnim)

@@ -211,6 +211,21 @@ local function RefreshSoon()
   end)
 end
 
+local function DeletePopupVisible()
+  if type(StaticPopup_Visible) ~= "function" then return false end
+  local ok1, v1 = pcall(StaticPopup_Visible, "DELETE_GOOD_ITEM")
+  if ok1 and v1 then return true end
+  local ok2, v2 = pcall(StaticPopup_Visible, "DELETE_ITEM")
+  if ok2 and v2 then return true end
+  return false
+end
+
+local function MerchantOrVendorBusy()
+  if MerchantFrame and MerchantFrame.IsShown and MerchantFrame:IsShown() then return true end
+  if Helper.Vendor and Helper.Vendor.IsSelling and Helper.Vendor.IsSelling() then return true end
+  return false
+end
+
 local function CheckDeletion(timedOut)
   if not deletion or deletion.issuing then return end
   local item = deletion.item
@@ -225,6 +240,13 @@ local function CheckDeletion(timedOut)
     end
     RefreshSoon()
     return "confirmed"
+  end
+  if timedOut and DeletePopupVisible() then
+    local attempt = deletion
+    C_Timer.After(DELETE_TIMEOUT, function()
+      if deletion == attempt then CheckDeletion(true) end
+    end)
+    return "pending"
   end
   if timedOut or (deletion.cursorCleared and kind ~= nil) then
     deletion = nil
@@ -251,6 +273,9 @@ function Destroy.DestroyItem(item)
   if not settings.enabled or not item or deletion or not Helper.PickupItem or not DeleteCursorItem then
     return "unavailable"
   end
+  if MerchantOrVendorBusy() then
+    return "unavailable"
+  end
   if (item.quality or 0) >= 2 then
     local key = (item.guid or "") .. ":" .. tostring(item.bag) .. ":" .. tostring(item.slot)
     if confirmKey ~= key or GetTime() > (confirmUntil or 0) then
@@ -265,7 +290,7 @@ function Destroy.DestroyItem(item)
     Helper.Print("Empty your cursor before destroying an item.")
     return "unavailable"
   end
-  if MAGE_WATER[item.itemID] or MAGE_FOOD[item.itemID] then
+  if MAGE_WATER[item.itemID] or MAGE_FOOD[item.itemID] or item.included then
     local current = Destroy.List(1, item.itemID)[1]
     if not current or current.count ~= item.count then
       Destroy.Refresh() -- show the new stack size before acting
@@ -313,9 +338,127 @@ end
 
 -- Puts an item on the "never destroy" list.
 function Destroy.Keep(itemID, link)
-  settings.keep[itemID] = link or settings.keep[itemID] or true
+  local function apply()
+    settings.keep[itemID] = link or settings.keep[itemID] or true
+  end
+  if Helper.Store then Helper.Store.Edit("destroy", "Protect item", apply) else apply() end
   Helper.Print((link or "That item") .. " is protected. Manage protected items in Quick destroy settings.")
   Destroy.Refresh()
+  if Helper.RefreshSettings then Helper.RefreshSettings("Quick destroy") end
+end
+
+function Destroy.SetKept(itemID, linkOrNil)
+  if type(itemID) ~= "number" or itemID <= 0 or not settings then return false end
+  local label = linkOrNil and "Protect item" or "Remove protection"
+  local function apply()
+    settings.keep[itemID] = linkOrNil or nil
+    if linkOrNil then settings.included[itemID] = nil end
+  end
+  if Helper.Store and Helper.Store.Edit then
+    Helper.Store.Edit("destroy", label, apply)
+  else
+    apply()
+  end
+  Destroy.Refresh()
+  if Helper.RefreshSettings then Helper.RefreshSettings("Quick destroy") end
+  return true
+end
+
+function Destroy.SetIncluded(itemID, labelOrNil)
+  if type(itemID) ~= "number" or itemID <= 0 or not settings then return false end
+  local label = labelOrNil and "Include destroy item" or "Remove included item"
+  local function apply()
+    settings.included[itemID] = labelOrNil or nil
+    if labelOrNil then settings.keep[itemID] = nil end
+  end
+  if Helper.Store and Helper.Store.Edit then
+    Helper.Store.Edit("destroy", label, apply)
+  else
+    apply()
+  end
+  Destroy.Refresh()
+  if Helper.RefreshSettings then Helper.RefreshSettings("Quick destroy") end
+  return true
+end
+
+function Destroy.IsNaturalCandidate(itemID, quality)
+  return quality == Helper.POOR or MAGE_WATER[itemID] ~= nil or MAGE_FOOD[itemID] ~= nil
+end
+
+function Destroy.ToggleSmart(itemID, label, quality, mode)
+  if type(itemID) ~= "number" or itemID <= 0 or not settings then return false end
+  local disp = (type(label) == "string" and label ~= "") and label or ("Item #" .. tostring(itemID))
+  local hasInc = type(settings.included) == "table" and settings.included[itemID] ~= nil
+  local hasKeep = type(settings.keep) == "table" and settings.keep[itemID] ~= nil
+  local muted = Helper.ChatMuted and Helper.ChatMuted()
+  if mode == "included" then
+    Destroy.SetIncluded(itemID, (not hasInc) and disp or nil)
+    if not muted then
+      Helper.Print(disp .. (hasInc and " removed from Quick destroy." or " added to Quick destroy."))
+    end
+  elseif mode == "keep" then
+    Destroy.SetKept(itemID, (not hasKeep) and disp or nil)
+    if not muted then
+      Helper.Print(disp .. (hasKeep and " is no longer protected from Quick destroy." or " protected from Quick destroy."))
+    end
+  else
+    if hasInc then
+      Destroy.SetIncluded(itemID, nil)
+      if not muted then Helper.Print(disp .. " removed from Quick destroy.") end
+    elseif hasKeep then
+      Destroy.SetKept(itemID, nil)
+      if not muted then Helper.Print(disp .. " is no longer protected from Quick destroy.") end
+    elseif Destroy.IsNaturalCandidate(itemID, quality) then
+      Destroy.SetKept(itemID, disp)
+      if not muted then Helper.Print(disp .. " protected from Quick destroy.") end
+    else
+      Destroy.SetIncluded(itemID, disp)
+      if not muted then Helper.Print(disp .. " added to Quick destroy.") end
+    end
+  end
+  return true
+end
+
+function Destroy.BagCandidates()
+  local byID, list = {}, {}
+  local bags = Helper.Bags and Helper.Bags() or {}
+  for _, bag in ipairs(bags) do
+    local numSlots = (C_Container and C_Container.GetContainerNumSlots and C_Container.GetContainerNumSlots(bag)) or 0
+    for slot = 1, numSlots do
+      local info = C_Container.GetContainerItemInfo(bag, slot)
+      if info and info.itemID and not info.isLocked then
+        local id = info.itemID
+        local rec = byID[id]
+        if not rec then
+          local link = info.hyperlink
+          local plain = (type(link) == "string" and (link:match("|h%[(.-)%]|h") or link))
+            or (C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(id))
+            or ("Item #" .. tostring(id))
+          local price = link and Helper.SellPrice and Helper.SellPrice(link) or 0
+          rec = {
+            itemID = id,
+            link = link or plain,
+            name = plain,
+            icon = info.iconFileID or (C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(id)),
+            quality = info.quality,
+            count = info.stackCount or 1,
+            value = (price or 0) * (info.stackCount or 1),
+            kept = settings and settings.keep and settings.keep[id] ~= nil or false,
+            included = settings and settings.included and settings.included[id] ~= nil or false,
+          }
+          byID[id] = rec
+          list[#list + 1] = rec
+        else
+          rec.count = rec.count + (info.stackCount or 1)
+        end
+      end
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.name:lower() ~= b.name:lower() then return a.name:lower() < b.name:lower() end
+    return a.itemID < b.itemID
+  end)
+  return list
 end
 
 function Destroy.KeptCount()
@@ -551,14 +694,14 @@ local function FillFan()
     end
     SetSlotBorder(slot, item.grey)
     slot:Show()
-    if GameTooltip:IsOwned(slot) then
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(slot) then
       slot:GetScript("OnEnter")(slot)
     end
   end
   for index = #list + 1, #slots do
     slots[index].item = nil
     slots[index]:Hide()
-    if GameTooltip:IsOwned(slots[index]) then
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(slots[index]) then
       GameTooltip:Hide()
     end
   end
@@ -647,14 +790,27 @@ local function IncludeCursorItem()
   pausedUntil = GetTime() + CLICK_PAUSE -- a drop can also dispatch a click-up
   local label = link or ("Item %d"):format(itemID)
   local alreadyIncluded = settings.included[itemID] ~= nil
-  settings.included[itemID] = label
+  local function apply()
+    settings.included[itemID] = label
+    settings.keep[itemID] = nil
+  end
+  if Helper.Store then Helper.Store.Edit("destroy", "Include item", apply) else apply() end
   ClearCursor()
   Helper.Print(label .. (alreadyIncluded and " is already included in the destroy button." or " added to the destroy button."))
   RefreshSoon()
+  if Helper.RefreshSettings then Helper.RefreshSettings("Quick destroy") end
 end
 
 function Destroy.Refresh()
   if not button or deletion then
+    return
+  end
+  if MerchantOrVendorBusy() then
+    target = nil
+    button:Hide()
+    if fanOpen then
+      Destroy.CloseFan()
+    end
     return
   end
   local dragging = settings.enabled and Helper.CursorBagItem() ~= nil
@@ -686,7 +842,7 @@ function Destroy.Refresh()
       Helper.Print("Click the red-edged button to see what can be destroyed, cheapest first. Click an item to destroy it, right-click to protect it. Alt-drag moves the button.")
     end
   end
-  if GameTooltip:IsOwned(button) then
+  if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(button) then
     button:GetScript("OnEnter")(button)
   end
 end
@@ -717,20 +873,41 @@ end
 function Destroy.AddIncludedItemsMenu(root)
   local submenu = root:CreateButton("Manually included items")
   if Helper.Explain then Helper.Explain(submenu, "Manually included items") end
-  local itemIDs = {}
-  for itemID in pairs(settings.included) do
-    itemIDs[#itemIDs + 1] = itemID
+  local entries = {}
+  local function sortKey(text)
+    if type(text) ~= "string" then return "" end
+    local p = text:match("|h%[(.-)%]|h") or text
+    p = p:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
+    return p:lower()
   end
-  if #itemIDs == 0 then
+  for itemID, label in pairs(settings.included) do
+    local text = type(label) == "string" and label or ("Item #" .. tostring(itemID))
+    entries[#entries + 1] = { id = itemID, label = text, sort = sortKey(text) }
+  end
+  if #entries == 0 then
     submenu:CreateButton(MENU_DROP_HINT)
+    return
   end
-  table.sort(itemIDs)
-  for _, itemID in ipairs(itemIDs) do
-    local label = settings.included[itemID]
-    submenu:CreateButton("Remove " .. label, AsEdit("Remove " .. label, function()
-      settings.included[itemID] = nil
+  table.sort(entries, function(a, b)
+    if a.sort ~= b.sort then return a.sort < b.sort end
+    return a.id < b.id
+  end)
+  local limit = root.settingsWindow and math.min(#entries, 5) or #entries
+  for i = 1, limit do
+    local e = entries[i]
+    submenu:CreateButton("Remove " .. e.label, AsEdit("Remove " .. e.label, function()
+      settings.included[e.id] = nil
       Destroy.Refresh()
     end))
+  end
+  if root.settingsWindow and #entries > 5 then
+    local more = submenu:CreateButton("")
+    more.total = #entries
+    more.noun = "included items"
+    more.openManager = function()
+      if Destroy.OpenManager then Destroy.OpenManager("included")
+      elseif Helper.Managers and Helper.Managers.OpenQuickDestroy then Helper.Managers.OpenQuickDestroy("included") end
+    end
   end
 end
 
@@ -879,7 +1056,10 @@ Helper.Feature(function()
     wasDragging = dragging
   end)
   Helper.On("PLAYER_ENTERING_WORLD", RefreshSoon)
-  Helper.On("GET_ITEM_INFO_RECEIVED", function()
+  Helper.On("MERCHANT_SHOW", RefreshSoon)
+  Helper.On("MERCHANT_CLOSED", RefreshSoon)
+  Helper.On("GET_ITEM_INFO_RECEIVED", function(_, success)
+    if success == false then return end
     -- a value the game had not loaded; an item that never loads stops asking after a while
     if Destroy.unpriced and unpricedTries < 20 then
       unpricedTries = unpricedTries + 1
@@ -887,6 +1067,7 @@ Helper.Feature(function()
     end
   end)
   Helper.On("ITEM_LOCK_CHANGED", function()
+    if MerchantOrVendorBusy() then return end
     if button and button:IsShown() then RefreshSoon() end
   end)
   RefreshSoon()

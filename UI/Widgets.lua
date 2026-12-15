@@ -454,7 +454,18 @@ function W.Input(parent, name, placeholder)
     self.hint:SetShown(empty)
     self.clear:SetShown(not empty)
   end)
-  box:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+  box:SetScript("OnEscapePressed", function(self)
+    if self.clearOnEscape ~= false and (self:GetText() or "") ~= "" then
+      self:SetText("")
+      if self.onClear then
+        self.onClear(self)
+      elseif self.scripts and self.scripts.OnTextChanged then
+        self.scripts.OnTextChanged(self, true)
+      end
+    end
+    self:ClearFocus()
+  end)
+  box:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
   return box
 end
 

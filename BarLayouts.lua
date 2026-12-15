@@ -284,17 +284,23 @@ local function Macros()
   return macroCache
 end
 
+local function NormalizeMacroBody(body)
+  if type(body) ~= "string" then return nil end
+  return body:gsub("\r\n", "\n"):gsub("%s+$", "")
+end
+
 -- The macro a saved button means: by name (and account or character scope, when saved). The text only tells
 -- apart macros that share a name, so editing a macro's text keeps it in every profile. nil when no macro has
 -- the name, or several do and none has the saved text.
 local function resolveMacro(want)
   local named, exact = 0, nil
   local only
+  local wantBody = NormalizeMacroBody(want.body)
   for _, m in ipairs(Macros()) do
     if m.name == want.name and (not want.scope or want.scope == m.scope) then
       named = named + 1
       only = m.index
-      if want.body and want.body == m.body and not exact then
+      if wantBody and wantBody == NormalizeMacroBody(m.body) and not exact then
         exact = m.index
       end
     end
@@ -442,6 +448,13 @@ local function KeepLower(entry, maxRanks)
   return false
 end
 
+local function WantSpellName(want)
+  if type(want) ~= "table" or want.kind ~= "spell" then return nil end
+  if T.Text(want.name) then return want.name end
+  local info = T.Spell and T.Spell(want.id)
+  return info and T.Text(info.name) and info.name or nil
+end
+
 -- Whether `have` already is what `want` asks for.
 local function Matches(want, have, wantMaxRanks)
   if want == nil or have == nil then
@@ -461,14 +474,26 @@ local function Matches(want, have, wantMaxRanks)
     if KeepLower(want, wantMaxRanks) then
       return false
     end
+    local wantName = WantSpellName(want)
+    local haveName = WantSpellName(have)
     -- A higher rank of the same spell, as rank upgrades leave it, while they are on.
-    return T.UpgradesOn() and want.name ~= nil and have.name == want.name and (have.rank or 0) >= (want.rank or 0)
+    if T.UpgradesOn() and wantName ~= nil and haveName == wantName and (have.rank or 0) >= (want.rank or 0) then
+      return true
+    end
+    -- An unranked spell whose saved ID was replaced by a newer tier/ID (e.g. Cooking Apprentice -> Expert),
+    -- even when rank upgrades are off.
+    if want.rank == nil and have.rank == nil and wantName ~= nil and haveName == wantName
+        and not T.Known(want.id) and T.Known(have.id) then
+      return true
+    end
+    return false
   elseif want.kind == "macro" then
     if have.name ~= want.name or (want.scope and have.scope and have.scope ~= want.scope) then
       return false
     end
     -- (an edited macro is still the same button; with two macros of that name only the saved text tells)
-    return (want.body ~= nil and have.body == want.body) or resolveMacro({ name = want.name, scope = want.scope }) ~= nil
+    local wantBody = NormalizeMacroBody(want.body)
+    return (wantBody ~= nil and NormalizeMacroBody(have.body) == wantBody) or resolveMacro({ name = want.name, scope = want.scope }) ~= nil
   elseif want.kind == "item" then
     return have.id == want.id
   elseif want.kind == "other" then
@@ -487,10 +512,32 @@ local function Unreadable(entry)
   return entry ~= nil and entry.kind == "unknown"
 end
 
+-- The spell ID a load puts on the bars for `want`: with rank upgrades on, the highest rank you know of it (a
+-- profile saved before you trained a rank put the old rank back, and nothing upgraded it until the next login);
+-- otherwise the saved rank, or an active override / the highest you know when that one is gone. nil when you know none.
+local function LoadSpellID(want, maxRanks)
+  local name = WantSpellName(want)
+  if T.UpgradesOn() and name and not KeepLower(want, maxRanks) then
+    local best = T.HighestKnown(name)
+    if best then
+      return best.id
+    end
+  end
+  if T.Known(want.id) then
+    return want.id
+  end
+  local overrideID = T.KnownOverride and T.KnownOverride(want.id)
+  if overrideID then
+    return overrideID
+  end
+  local best = name and T.HighestKnown(name)
+  return best and best.id or nil
+end
+
 -- Whether a load could put `want` on a bar now (as PickUp checks, without picking anything up).
 local function CanLoad(want)
   if want.kind == "spell" then
-    return T.Known(want.id) or (want.name ~= nil and T.HighestKnown(want.name) ~= nil)
+    return LoadSpellID(want) ~= nil
   elseif want.kind == "macro" then
     return resolveMacro(want) ~= nil
   elseif want.kind == "item" then
@@ -520,28 +567,18 @@ end
 -- Changing slots ------------------------------------------------------------------------------------------
 
 -- Puts `want` on the (empty) cursor. Returns what is now on it, or nil and why not.
--- The spell ID a load puts on the bars for `want`: with rank upgrades on, the highest rank you know of it (a
--- profile saved before you trained a rank put the old rank back, and nothing upgraded it until the next login);
--- otherwise the saved rank, or the highest you know when that one is gone. nil when you know none.
-local function LoadSpellID(want, maxRanks)
-  if T.UpgradesOn() and want.name and not KeepLower(want, maxRanks) then
-    local best = T.HighestKnown(want.name)
-    if best then
-      return best.id
-    end
-  end
-  if T.Known(want.id) then
-    return want.id
-  end
-  local best = want.name and T.HighestKnown(want.name)
-  return best and best.id or nil
-end
-
 local function PickUp(want, maxRanks)
   if want.kind == "spell" then
     local id = LoadSpellID(want, maxRanks)
     if not id then
       return nil, "not learned"
+    end
+    if type(T.PickupSpell) == "function" then
+      local picked, kind, cursorID = T.PickupSpell(id)
+      if not picked or kind ~= "spell" or cursorID ~= id then
+        return nil, "the game didn't pick it up"
+      end
+      return { kind = "spell", id = id }
     end
     local pickup = C_Spell and C_Spell.PickupSpell or PickupSpell
     local kind, cursorID
@@ -917,15 +954,31 @@ end
 -- Puts `layout` onto the active spec, which must be `spec`. Returns true when it ran to the end (or began a
 -- frame-paced batch load), and whether it touched any slot (a load stopped partway leaves a mix of two layouts).
 local function Apply(character, layout, spec, title, trackPending, onDone)
-  CancelActiveLoad()
-  local why = ChangeBlocker()
-  if why then
-    Say(("%s: nothing changed, %s."):format(title, why))
+  local preWhy
+  if T.Locked() then
+    preWhy = "bars can only be changed out of combat"
+  elseif not Settled() then
+    preWhy = "your bars are still loading after logging in or switching spec; try again in a few seconds"
+  elseif Casting() then
+    preWhy = "wait until your cast finishes"
+  elseif T.TemporaryBar() then
+    preWhy = "leave the vehicle or special bar first"
+  elseif CursorKind() ~= nil then
+    preWhy = "put down what is on your cursor first"
+  end
+  if preWhy then
+    Say(("%s: nothing changed, %s."):format(title, preWhy))
     return false
   end
   local _, class = UnitClass("player")
   if layout.class and class and layout.class ~= class then
     Say(title .. ": that layout is from another class; nothing changed.")
+    return false
+  end
+  CancelActiveLoad()
+  local why = ChangeBlocker()
+  if why then
+    Say(("%s: nothing changed, %s."):format(title, why))
     return false
   end
   local current = Snapshot(spec)
@@ -1375,8 +1428,10 @@ local function scheduleAutoUpdate()
     end
     local base = job.state.base
     if not SameRecord(base, job.key) then return end
+    local layoutMax = LayoutMaxRanks(layout.slots)
+    local recordMax = LayoutMaxRanks(base.slots)
     for slot in pairs(job.slots) do
-      if SlotDiffers(layout.slots[slot], base.slots[slot], Bars.ReadSlot(slot)) then
+      if SlotDiffers(layout.slots[slot], base.slots[slot], Bars.ReadSlot(slot), layoutMax, recordMax) then
         if Bars.ActiveChanged(job.spec) then Bars.UpdateActive(job.spec, job.name) end
         return
       end
@@ -1522,6 +1577,7 @@ function Bars.Undo(forSpec)
           end
         end
         SetBase(character, spec, base)
+        SetPending(character, spec, nil, nil)
       else
         AfterApply(character, spec, done, touched, nil, nil, afterSlots)
       end
@@ -1921,6 +1977,7 @@ function Bars.PendingSpells(forSpec)
 end
 
 function Bars.HasPendingSpell(spellID, spellName)
+  if not settings or not settings.enabled then return false end
   local spec = Bars.ActiveSpec()
   local waiting = Bars.PendingSpells(spec)
   for _, item in ipairs(waiting) do
@@ -2223,8 +2280,10 @@ function Bars.AutoUpdate(value)
   if state.autoUpdate then
     if Settled() and not ReadBlocker() and CursorKind() == nil then
       SyncAutoUpdate()
+    elseif not Settled() then
+      Unsettle(true)
     elseif C_Timer and type(C_Timer.After) == "function" then
-      settleToken = settleToken + 1
+      CancelSettleTimer()
       local token = settleToken
       C_Timer.After(SETTLE_SECONDS + 0.2, function()
         if token == settleToken then SyncAutoUpdate() end
@@ -2271,14 +2330,14 @@ function Bars.List()
   local own, other = Bars.Profiles(spec)
   Say(("Bar profiles (you are in %s):"):format(spec and SpecName(spec) or "an unknown spec"))
   if #own + #other == 0 then
-    print("  none yet. Save one with /rtw bars save Name, or in Settings > Bar profiles.")
+    Say("  none yet. Save one with /rtw bars save Name, or in Settings > Bar profiles.")
     return
   end
   for _, entry in ipairs(own) do
-    print(("  %s%s, saved %s"):format(entry.name, entry.active and " (loaded)" or "", When(entry.at)))
+    Say(("  %s%s, saved %s"):format(entry.name, entry.active and " (loaded)" or "", When(entry.at)))
   end
   for _, entry in ipairs(other) do
-    print(("  %s%s, saved %s in %s"):format(entry.name, entry.active and " (loaded)" or "", When(entry.at),
+    Say(("  %s%s, saved %s in %s"):format(entry.name, entry.active and " (loaded)" or "", When(entry.at),
       SpecName(entry.spec)))
   end
 end
@@ -2293,7 +2352,7 @@ local function Command(rest, typed)
   if word == "on" or word == "off" then
     Helper.Toggle(settings, word, "Bar profiles")
     Changed()
-  elseif not settings.enabled and word ~= "list" and word ~= "" then
+  elseif not settings.enabled and word ~= "list" and word ~= "" and word ~= "chat" and word ~= "button" then
     Say("Bar profiles are off: /rtw bars on, or the ReadyToWork menu.")
   elseif word == "save" then
     if argument == "" and UI then
@@ -2355,8 +2414,8 @@ local function Command(rest, typed)
     Say(settings.reportChat and "Bar profile chat reports are on." or "Bar profile chat reports are off.")
   else
     Bars.List()
-    print("  /rtw bars save Name | load Name | update | copy Old = New | rename Old = New | delete Name | undo")
-    print("  /rtw bars button on|off|reset | chat on|off | on|off")
+    Say("  /rtw bars save Name | load Name | update | copy Old = New | rename Old = New | delete Name | undo")
+    Say("  /rtw bars button on | off | reset | chat on | off | on | off")
   end
 end
 
@@ -2373,7 +2432,15 @@ Helper.Feature(function()
     local sp = TalentPoints(initSpec)
     if sp ~= nil then lastSpent[initSpec] = sp end
   end
-  Helper.On("PLAYER_LEAVING_WORLD", function() Unsettle(false) end)
+  Helper.On("PLAYER_LEAVING_WORLD", function()
+    CancelActiveLoad()
+    CancelAutoWork()
+    if pendingTimer then
+      pendingTimer:Cancel()
+      pendingTimer = nil
+    end
+    Unsettle(false)
+  end)
   Helper.On("PLAYER_ENTERING_WORLD", function(isInitialLogin, isReloadingUi)
     local wantSync = (isInitialLogin == true) or (isReloadingUi == true)
       or pendingUpdate ~= nil or HasPendingWork()
@@ -2423,7 +2490,8 @@ Helper.Feature(function()
     end
   end)
   Helper.On("TALENTS_INVOLUNTARILY_RESET", function(isPetTalents)
-    if isPetTalents == true then return end
+    if T.Secret(isPetTalents) or isPetTalents == true or isPetTalents == 1 then return end
+    CancelActiveLoad()
     local s = Bars.ActiveSpec()
     if s then HandleRespec(s, "reset") end
   end)
@@ -2431,6 +2499,7 @@ Helper.Feature(function()
   Helper.On("TRAIT_CONFIG_UPDATED", OnTalentChange)
   Helper.On("CHARACTER_POINTS_CHANGED", OnTalentChange)
   Helper.On("SPELLS_CHANGED", function() SchedulePendingSync() end)
+  Helper.On("SKILL_LINES_CHANGED", function() SchedulePendingSync() end)
   Helper.On("LEARNED_SPELL_IN_SKILL_LINE", function(spellID, _, guildPerk)
     if not T.Secret(guildPerk) and guildPerk ~= true and guildPerk ~= 1 then
       local spec = Bars.ActiveSpec()
@@ -2475,5 +2544,5 @@ Helper.Feature(function()
     end)
   end
   Helper.commands.bars = Command
-  Helper.help[#Helper.help + 1] = "/rtw bars [save|load|update|rename|delete|undo|list] Name - named action bar profiles"
+  Helper.help[#Helper.help + 1] = "/rtw bars [save | load | update | rename | delete | undo | list] Name - named action bar profiles"
 end)

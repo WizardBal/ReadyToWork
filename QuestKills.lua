@@ -150,10 +150,12 @@ end
 local function IndexObjectives()
   local previousByID, previousTitles, previousCandidates = questByID, idByTitle, secretCandidates
   questByID, idByTitle, secretCandidates = {}, {}, {}
-  local active=LibQuestieDB and LibQuestieDB.ActiveQuests and LibQuestieDB.ActiveQuests(activeRowsReady)
+  local qdb = rawget(_G, "LibQuestieDB")
+  local activeFn = type(qdb) == "table" and rawget(qdb, "ActiveQuests") or nil
+  local active = type(activeFn) == "function" and activeFn(activeRowsReady) or nil
   for index = 1, active and #active or Read(C_QuestLog.GetNumQuestLogEntries) or 0 do
     local info = active and active[index] or Read(C_QuestLog.GetInfo, index)
-    if type(info) == "table" and Public(info.isHeader) == false then
+    if type(info) == "table" and Public(info.isHeader) ~= true then
       local id, title = Public(info.questID), Normalize(info.title)
       local rawTitle = Public(info.title)
       if type(rawTitle) ~= "string" or rawTitle == "" then
@@ -397,7 +399,7 @@ local function MatchSecretTooltip(lines)
       elseif lineType == lineTypes.QuestTitle then
         titleMarkers = nil
         local rawId, rawTitle = line.id, line.leftText
-        if IsSecret(rawId) or type(rawId) == "number" then
+        if IsSecret(rawId) or (type(rawId) == "number" and rawId > 0) then
           local idText = string.format("%d", rawId)
           titleMarkers = {}
           for ci, cand in ipairs(secretCandidates) do
@@ -887,6 +889,12 @@ local function UpdateBadgeSecret(frame, hasCountAlpha, countText, iconSize, show
   if frame.countBorder and Helper.Widgets then
     Helper.Widgets.SetColor(frame.countBorder, r, g, b, 0.85)
   end
+  if not IsSecret(hasCountAlpha) and hasCountAlpha == nil then
+    hasCountAlpha = 0
+  end
+  if not IsSecret(countText) and countText == nil then
+    countText = ""
+  end
   frame.countColor = { r, g, b }
   frame.count = nil
   frame.countText:SetText(countText)
@@ -925,6 +933,7 @@ local function SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
   local size = settings.size
   if kind == "secret" then
     local payload = remaining
+    if IsSecret(payload) or type(payload) ~= "table" then return end
     local dual = payload.hasKillSlot and payload.hasLootSlot
     local firstIsLoot = not payload.hasKillSlot and payload.hasLootSlot
     local firstArt = iconsByKey[firstIsLoot and settings.lootIcon or settings.killIcon]
@@ -1051,7 +1060,7 @@ local function HideMarker(unit)
     marker:Hide()
     marker:ClearAllPoints()
     marker:SetParent(UIParent)
-    marker.anchor, marker.count, marker.extraCount = nil, nil, nil
+    marker.anchor, marker.count, marker.extraCount, marker.secretPayload = nil, nil, nil, nil
     if marker.first then
       marker.first:SetAlpha(1)
     end
@@ -1090,10 +1099,15 @@ local function PlateBar(plate)
 end
 
 local function HealthBar(plate)
+  if not plate or Read(plate.IsForbidden, plate) == true then return end
   local bar=PlateBar(plate)
   local frame=plate and Public(plate.UnitFrame)
   if frame and Read(frame.IsShowOnlyName,frame)==true then return end
   if bar and not Read(bar.IsForbidden,bar) and Read(bar.IsVisible,bar)==true and Read(bar.GetEffectiveAlpha,bar)~=0 then return bar end
+  if (frame == nil or (type(frame.IsShown) == "function" and Read(frame.IsShown, frame) == false))
+      and Read(plate.IsVisible, plate) == true and Read(plate.GetEffectiveAlpha, plate) ~= 0 then
+    return plate
+  end
 end
 
 local function NeedsPlateMarker(unit, plate)
@@ -1177,6 +1191,7 @@ local function ShowMarker(unit, plate, kind, remaining, extraRemaining)
   local r, g, b = DifficultyColor(unit)
   PaintMarker(marker, bar or plate, kind, not bar and "above" or nil, remaining, extraRemaining, r, g, b)
   marker.kind, marker.guid, marker.revision, marker.extraCount = kind, Read(UnitGUID, unit), questRevision, extraRemaining
+  marker.secretPayload = wantSecret and remaining or nil
   marker:Show()
 end
 
@@ -1222,12 +1237,13 @@ local function UpdateCursor(plate,data)
   local kind, _, _, remaining, extra = NeededObjective("mouseover", data)
   local guid=Read(UnitGUID,"mouseover")
   if not kind then
-    local active = cursorMarker and (
-      (cursorMarker.kind == "secret" and (settings.kills or settings.loot))
-      or (cursorMarker.kind == "both" and settings.kills and settings.loot)
-      or (cursorMarker.kind ~= "both" and cursorMarker.kind ~= "secret" and settings[cursorMarker.kind == "item" and "loot" or "kills"])
+    local shownMarker = (secretCursorMarker and secretCursorMarker:IsShown() and secretCursorMarker) or cursorMarker
+    local active = shownMarker and (
+      (shownMarker.kind == "secret" and (settings.kills or settings.loot))
+      or (shownMarker.kind == "both" and settings.kills and settings.loot)
+      or (shownMarker.kind ~= "both" and shownMarker.kind ~= "secret" and settings[shownMarker.kind == "item" and "loot" or "kills"])
     )
-    if kind~=nil or not guid or not active or cursorMarker.guid~=guid or cursorMarker.revision~=questRevision then
+    if kind~=nil or not guid or not active or shownMarker.guid~=guid or shownMarker.revision~=questRevision then
       HideCursorMarker()
     end
     return kind
@@ -1300,7 +1316,15 @@ local function UpdateUnit(unit,plate,data)
   local marker=markers[unit]
   if needed==nil and marker and marker:GetParent()==plate and marker.revision==questRevision
       and marker.guid and marker.guid==Read(UnitGUID,unit) then
-    ShowMarker(unit, plate, marker.kind, marker.count, marker.extraCount)
+    if marker.kind == "secret" then
+      if type(marker.secretPayload) == "table" then
+        ShowMarker(unit, plate, marker.kind, marker.secretPayload, marker.extraCount)
+      else
+        HideMarker(unit)
+      end
+    else
+      ShowMarker(unit, plate, marker.kind, marker.count, marker.extraCount)
+    end
   else HideMarker(unit) end
   return needed
 end
@@ -1399,7 +1423,8 @@ end
 
 local function MouseoverChanged()
   local guid=Read(UnitGUID,"mouseover")
-  if not guid or (cursorMarker and cursorMarker.guid~=guid) then HideCursorMarker() end
+  local shownMarker = (secretCursorMarker and secretCursorMarker:IsShown() and secretCursorMarker) or cursorMarker
+  if not guid or (shownMarker and shownMarker.guid~=guid) then HideCursorMarker() end
   local request={}
   hoverRequest=request
   local function check(attempt)
@@ -1426,6 +1451,11 @@ end
 local lookAgain = false
 ScheduleRefresh = function(rebuild)
   if not settings.enabled then
+    if refreshTimer then
+      refreshTimer:Cancel()
+      refreshTimer = nil
+    end
+    ClearMarkers()
     return
   end
   reindex = reindex or rebuild
@@ -1565,8 +1595,10 @@ Helper.Feature(function()
   if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum.TooltipDataType then
     TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit,function(tip,data)
       if tip~=GameTooltip or not settings.enabled or not Read(UnitExists,"mouseover") then return end
+      if tip.IsForbidden and tip:IsForbidden() then return end
+      if not IsPublicTable(data) then return end
       local _,unit=Read(tip.GetUnit,tip)
-      local guid=data and Public(data.guid)
+      local guid=Public(data.guid)
       local current=guid and Read(UnitGUID,"mouseover")
       if guid and current then
         if guid~=current then return end

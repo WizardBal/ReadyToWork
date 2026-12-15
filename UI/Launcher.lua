@@ -327,21 +327,28 @@ apply = function(entry)
     local button = entry.button
     if changing or not entry.active or combat() or not safe(button) or not safe(entry.slot) or not safe(menu) then return end
     changing = true
-    -- LibDBIcon fixes both layers on the minimap. Let them follow the fan when it is raised.
-    if button:HasFixedFrameLevel() then button:SetFixedFrameLevel(false) end
-    if button:HasFixedFrameStrata() then button:SetFixedFrameStrata(false) end
-    if button:GetParent() ~= entry.slot then button:SetParent(entry.slot) end
-    button:ClearAllPoints()
-    button:SetPoint("CENTER", entry.slot, "CENTER")
-    button:SetFrameStrata("DIALOG")
-    button:SetFrameLevel(entry.slot:GetFrameLevel() + 2)
-    button:SetScale(32 / math.max(button:GetWidth(), button:GetHeight(), 32))
-    button:SetScript("OnDragStart", nil)
-    button:SetScript("OnDragStop", nil)
-    if button.showOnMouseover then entry.mouseover = button.showOnMouseover end
-    button.showOnMouseover = false
-    if button.fadeOut then button.fadeOut:Stop() end
-    button:SetAlpha(1)
+    pcall(function()
+        -- LibDBIcon fixes both layers on the minimap. Let them follow the fan when it is raised.
+        if button:HasFixedFrameLevel() then button:SetFixedFrameLevel(false) end
+        if button:HasFixedFrameStrata() then button:SetFixedFrameStrata(false) end
+        if button:GetParent() ~= entry.slot then button:SetParent(entry.slot) end
+        button:ClearAllPoints()
+        button:SetPoint("CENTER", entry.slot, "CENTER")
+        button:SetFrameStrata("DIALOG")
+        button:SetFrameLevel(entry.slot:GetFrameLevel() + 2)
+        local bw = tonumber(button:GetWidth()) or 32
+        local bh = tonumber(button:GetHeight()) or 32
+        button:SetScale(32 / math.max(bw, bh, 32))
+        button:SetScript("OnDragStart", nil)
+        button:SetScript("OnDragStop", nil)
+        if button.showOnMouseover then entry.mouseover = button.showOnMouseover end
+        button.showOnMouseover = false
+        local fade = button.fadeOut
+        if (type(fade) == "table" or type(fade) == "userdata") and type(fade.Stop) == "function" then
+            fade:Stop()
+        end
+        button:SetAlpha(1)
+    end)
     changing = false
 end
 
@@ -352,18 +359,20 @@ local function restore(entry)
         or restriction(entry.button, "IsProtected") == nil then return end
     entry.active = false
     local button = entry.button
-    button:SetParent(entry.parent)
-    button:ClearAllPoints()
-    for _, point in ipairs(entry.points) do button:SetPoint(unpack(point)) end
-    button:SetScale(entry.scale)
-    button:SetFrameStrata(entry.strata)
-    button:SetFrameLevel(entry.level)
-    button:SetFixedFrameStrata(entry.fixedStrata)
-    button:SetFixedFrameLevel(entry.fixedLevel)
-    button:SetScript("OnDragStart", entry.dragStart)
-    button:SetScript("OnDragStop", entry.dragStop)
+    pcall(button.SetParent, button, entry.parent)
+    pcall(button.ClearAllPoints, button)
+    for _, point in ipairs(entry.points or {}) do
+        pcall(button.SetPoint, button, unpack(point, 1, 5))
+    end
+    if entry.scale then pcall(button.SetScale, button, entry.scale) end
+    if entry.strata then pcall(button.SetFrameStrata, button, entry.strata) end
+    if entry.level then pcall(button.SetFrameLevel, button, entry.level) end
+    if entry.fixedStrata ~= nil then pcall(button.SetFixedFrameStrata, button, entry.fixedStrata) end
+    if entry.fixedLevel ~= nil then pcall(button.SetFixedFrameLevel, button, entry.fixedLevel) end
+    pcall(button.SetScript, button, "OnDragStart", entry.dragStart)
+    pcall(button.SetScript, button, "OnDragStop", entry.dragStop)
     button.showOnMouseover = entry.mouseover
-    button:SetAlpha(entry.alpha)
+    if entry.alpha then pcall(button.SetAlpha, button, entry.alpha) end
     entry.slot:Hide()
 end
 
@@ -385,15 +394,37 @@ local function isHome(frame)
     return false
 end
 
--- The game marks a global as secure when its own code created it, and names
--- the addon otherwise. That separates Blizzard's minimap buttons from addons'.
+local function isBlizzardFrame(button)
+    if not button then return false end
+    if button == _G.AddonCompartmentFrame or button == _G.GameTimeFrame
+        or button == _G.TimeManagerClockButton or button == _G.QueueStatusButton
+        or button == _G.ExpansionLandingPageMinimapButton then
+        return true
+    end
+    local cluster = _G.MinimapCluster
+    if cluster then
+        if button == cluster.Tracking or button == cluster.ZoneTextButton or button == cluster.IndicatorFrame then
+            return true
+        end
+        if cluster.Tracking and button == cluster.Tracking.Button then
+            return true
+        end
+    end
+    return false
+end
+
+-- Check known Blizzard prefixes before issecurevariable so another addon tainting a Blizzard
+-- minimap button (GameTimeFrame, AddonCompartmentFrame, QueueStatusButton, etc.) cannot trick
+-- the fan into hijacking it.
 local function creator(name)
+    if type(name) == "string" then
+        for _, prefix in ipairs(BLIZZARD_PREFIXES) do
+            if name:find("^" .. prefix) then return true end
+        end
+    end
     if issecurevariable then
         local ok, secure, addon = pcall(issecurevariable, name)
         if ok then return secure, addon end
-    end
-    for _, prefix in ipairs(BLIZZARD_PREFIXES) do
-        if name:find("^" .. prefix) then return true end
     end
     return false
 end
@@ -420,9 +451,9 @@ end
 -- Map pins are smaller, unnamed or numbered, so they are left alone.
 local function looksLikeLauncher(button)
     if not safe(button) or not button.IsObjectType or not button:IsObjectType("Button") then return false end
-    if button == launcher then return false end
+    if button == launcher or button == settingsBtn or isBlizzardFrame(button) then return false end
     local name = button:GetName()
-    if type(name) ~= "string" or name == "" or db.ignored[name] then return false end
+    if type(name) ~= "string" or name == "" or (db and db.ignored and db.ignored[name]) then return false end
     local entry = byButton[button]
     if entry and entry.active then return false end
     if name:find("%d$") and not name:find("^LibDBIcon10_") then return false end
@@ -450,9 +481,10 @@ end
 
 local function attach(button, label)
     if not safe(button) or not button.IsObjectType or not button:IsObjectType("Button") then return end
-    if button == launcher or button:GetWidth() > 80 or button:GetHeight() > 80 then return end
+    if button == launcher or button == settingsBtn or isBlizzardFrame(button) or button:GetWidth() > 80 or button:GetHeight() > 80 then return end
     local name = button:GetName()
-    if name and db.ignored[name] then return end
+    local ignoreKey = name or label
+    if ignoreKey and db and db.ignored and db.ignored[ignoreKey] then return end
     local entry = byButton[button]
     if entry and entry.active then return end
     -- A different launcher may already own this icon. Leave its container alone.
@@ -553,7 +585,8 @@ end
 local function collect()
     if combat() then return end
     for _, entry in ipairs(entries) do
-        if entry.active and (not Active() or db.ignored[entry.name] or not safe(entry.button)) then restore(entry) end
+        local key = entry.name or entry.label
+        if entry.active and (not Active() or (key and db and db.ignored and db.ignored[key]) or not safe(entry.button)) then restore(entry) end
     end
     if Active() and safeFan() then
         scan()
@@ -573,7 +606,8 @@ local function present()
     local previous = visible
     visible = {}
     for _, entry in ipairs(entries) do
-        if entry.active and not db.ignored[entry.name] and entry.button:IsShown() then
+        local key = entry.name or entry.label
+        if entry.active and not (key and db and db.ignored and db.ignored[key]) and entry.button:IsShown() then
             visible[#visible + 1] = entry
         end
     end
@@ -988,11 +1022,15 @@ local function fanCommand(message)
         db.enabled = false; refresh(); updateBadge()
         say(combat() and "The fan is off. Original buttons will be restored after combat."
             or "The fan is off. /minifan on to collect buttons again.")
-    elseif command == "on" or command == "scan" then
-        db.enabled = true; refresh()
-        if command == "scan" then
-            say(combat() and "Buttons will refresh after combat." or (#visible .. " buttons collected."))
+    elseif command == "on" then
+        db.enabled = true; refresh(); updateBadge()
+    elseif command == "scan" then
+        if not db.enabled then
+            say("The fan is off. Turn it on before scanning minimap buttons.")
+            return
         end
+        refresh(); updateBadge()
+        say(combat() and "Buttons will refresh after combat." or (#visible .. " buttons collected."))
     elseif command == "ignore" then
         local wanted, found = argument:lower(), nil
         for _, entry in ipairs(entries) do
@@ -1040,14 +1078,15 @@ end
 -- Every button the fan has found, and those left on the minimap by choice: { key, label, ignored, active }.
 function Helper.FanEntries()
     local list, seen = {}, {}
+    local ignored = (db and db.ignored) or {}
     for _, entry in ipairs(entries) do
         local key = entry.name or entry.label
         if key and not seen[key] then
             seen[key] = true
-            list[#list + 1] = { key = key, label = entry.label, ignored = db.ignored[key] == true, active = entry.active }
+            list[#list + 1] = { key = key, label = entry.label, ignored = ignored[key] == true, active = entry.active }
         end
     end
-    for name in pairs(db and db.ignored or {}) do
+    for name in pairs(ignored) do
         if not seen[name] then list[#list + 1] = { key = name, label = name, ignored = true, active = false } end
     end
     table.sort(list, function(a, b)
@@ -1062,6 +1101,38 @@ function Helper.SetFanIgnored(key, ignored)
     if not db then return end
     db.ignored[key] = ignored and true or nil
     if ready then close(true); later() end
+end
+
+function Helper.StaleIgnoredFanButtons()
+    local live, stale = {}, {}
+    for _, entry in ipairs(entries) do
+        local key = entry.name or entry.label
+        if key then live[key] = true end
+    end
+    for name in pairs(db and db.ignored or {}) do
+        if not live[name] then stale[#stale + 1] = name end
+    end
+    table.sort(stale, function(a, b) return a:lower() < b:lower() end)
+    return stale
+end
+
+function Helper.PruneIgnoredFanButtons()
+    if not (db and type(db.ignored) == "table") then return 0 end
+    local stale = Helper.StaleIgnoredFanButtons()
+    if #stale == 0 then return 0 end
+    local function doPrune()
+        for _, name in ipairs(stale) do
+            db.ignored[name] = nil
+        end
+        if ready then later() end
+    end
+    if Helper.Store and Helper.Store.Edit then
+        Helper.Store.Edit("minimapFan", "Prune stale ignored buttons", doPrune)
+    else
+        doPrune()
+    end
+    if Helper.RefreshSettings then Helper.RefreshSettings("Minimap buttons") end
+    return #stale
 end
 
 function Helper.SetFanPage(requested)
@@ -1135,7 +1206,15 @@ Helper.Feature(function()
         say(STANDS_DOWN)
     else
         SLASH_MINIMAPFAN1, SLASH_MINIMAPFAN2 = "/minifan", "/mmfan"
-        SlashCmdList.MINIMAPFAN = fanCommand
+        SlashCmdList.MINIMAPFAN = function(msg)
+            local text = (msg or ""):match("^%s*(.-)%s*$")
+            if Helper.Store and Helper.Store.Edit then
+                local label = "/minifan" .. (text ~= "" and (" " .. text) or "")
+                Helper.Store.Edit("minimapFan", label, function() fanCommand(msg) end)
+            else
+                fanCommand(msg)
+            end
+        end
     end
     if type(db.angle) ~= "number" or db.angle ~= db.angle or math.abs(db.angle) == math.huge then db.angle = 180 end
     db.angle = db.angle % 360

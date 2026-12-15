@@ -33,6 +33,10 @@ local category
 
 -- Opens the game's key bindings (ReadyToWork's are under ReadyToWork).
 function Helper.OpenKeyBindings()
+  if InCombatLockdown and InCombatLockdown() then
+    Helper.Print("Leave combat first to open Blizzard Keybindings (Game Menu > Options > Keybindings > ReadyToWork).")
+    return
+  end
   local id = Settings and Settings.KEYBINDINGS_CATEGORY_ID
   if id and Settings.OpenToCategory then
     local ok = pcall(Settings.OpenToCategory, id)
@@ -87,6 +91,10 @@ end)
 
 -- Opens ReadyToWork's entry in the game's options, if it has one.
 function Helper.OpenBlizzardEntry()
+  if InCombatLockdown and InCombatLockdown() then
+    Helper.Print("Leave combat first to open Blizzard Options.")
+    return
+  end
   if category and category.GetID and Settings.OpenToCategory then
     pcall(Settings.OpenToCategory, category:GetID())
   end

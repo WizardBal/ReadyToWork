@@ -42,6 +42,7 @@ local pending   -- picked on the flight map, not in the air yet
 local flight    -- in the air
 local joinedMidway   -- a flight already under way at login or /reload: its take-off time is unknown
 local taxiMap, gossipState, gossipPending
+local lastTickKey
 
 -- A value addons may read; some values are hidden from them in places.
 local function Plain(value)
@@ -406,16 +407,16 @@ end
 -- (true) or an estimate (false). nil when nothing is known.
 function Flight.Expected(from, to, length, continent, route)
   local baseline = route and route.key and settings.baseTimes[route.key]
-  if type(baseline) == "number" and baseline > 0 and route.speed then
-    return baseline * route.speed, true
+  if type(baseline) == "number" and baseline > 0 then
+    return baseline * (route.speed or 1), true
+  end
+  if route and route.key then
+    local saved = settings.times[route.key]
+    if type(saved) == "number" and saved > 0 then
+      return saved, true
+    end
   end
   if not from or not to then
-    if route and route.key then
-      local saved = settings.times[route.key]
-      if type(saved) == "number" and saved > 0 then
-        return saved, true
-      end
-    end
     return ImportedTime(route), false
   end
   local key = from .. ">" .. to
@@ -447,11 +448,10 @@ function Flight.Record(from, to, seconds, length, continent, route)
   end
   if from and to then
     settings.times[from .. ">" .. to] = math.floor(seconds + 0.5)
-  elseif hasRouteKey then
-    settings.times[route.key] = math.floor(seconds + 0.5)
   end
-  if hasRouteKey and route.speed then
-    settings.baseTimes[route.key] = seconds / route.speed
+  if hasRouteKey then
+    settings.times[route.key] = math.floor(seconds + 0.5)
+    settings.baseTimes[route.key] = seconds / (route.speed or 1)
   end
   if length then
     local key = tostring(continent or 0)
@@ -465,6 +465,139 @@ function Flight.Record(from, to, seconds, length, continent, route)
     pace.length = pace.length + length
   end
   return true
+end
+
+function Flight.SpeedInfo()
+  local factor = FlightSpeedFactor() or 1
+  return factor, factor < 0.99
+end
+
+function Flight.DeleteRoute(key)
+  if not settings or type(key) ~= "string" or key == "" then return false end
+  local deleted = false
+  if settings.times and settings.times[key] ~= nil then
+    settings.times[key] = nil
+    deleted = true
+  end
+  if settings.baseTimes and settings.baseTimes[key] ~= nil then
+    settings.baseTimes[key] = nil
+    deleted = true
+  end
+  local flat = key:match("^[^:]+:(.+>.+)$")
+  if flat and settings.times and settings.times[flat] ~= nil then
+    settings.times[flat] = nil
+    deleted = true
+  end
+  if deleted and Helper.RefreshSettings then Helper.RefreshSettings("Flight timer") end
+  return deleted
+end
+
+function Flight.Routes()
+  local factor, hasLegacy = Flight.SpeedInfo()
+  local speedTag = hasLegacy and "+20% Legacy" or "Base"
+  local learned, bundled = {}, {}
+  local seenLearned = {}
+
+  for key, baseSec in pairs(settings and settings.baseTimes or {}) do
+    if type(baseSec) == "number" and baseSec > 0 then
+      seenLearned[key] = true
+      local faction, body = key:match("^([^:]+):(.+)$")
+      local label = (body or key):gsub(">", " -> ")
+      learned[#learned + 1] = {
+        key = key,
+        label = label,
+        faction = faction or "Shared",
+        seconds = math.floor(baseSec * factor + 0.5),
+        baseSeconds = math.floor(baseSec + 0.5),
+        speedTag = speedTag,
+        source = "learned",
+      }
+    end
+  end
+  for key, sec in pairs(settings and settings.times or {}) do
+    if not seenLearned[key] and type(sec) == "number" and sec > 0 then
+      local faction, body = key:match("^([^:]+):(.+)$")
+      local flatMatch = false
+      if not faction then
+        for lk in pairs(seenLearned) do
+          if lk:sub(-(#key + 1)) == ":" .. key then flatMatch = true; break end
+        end
+      end
+      if not flatMatch then
+        local label = (body or key):gsub(">", " -> ")
+        learned[#learned + 1] = {
+          key = key,
+          label = label,
+          faction = faction or "Shared",
+          seconds = math.floor(sec + 0.5),
+          baseSeconds = math.floor(sec + 0.5),
+          speedTag = speedTag,
+          source = "learned",
+        }
+      end
+    end
+  end
+
+  local ft = Helper.FlightTimes
+  if type(ft) == "table" then
+    local seenBundled = {}
+    for _, src in ipairs({ { ft.forever, "Forever" }, { ft.classic, "Classic" } }) do
+      local tbl, tag = src[1], src[2]
+      if type(tbl) == "table" then
+        for faction, origins in pairs(tbl) do
+          if type(origins) == "table" then
+            for fromID, dests in pairs(origins) do
+              if type(dests) == "table" then
+                for toID, baseSec in pairs(dests) do
+                  local bkey = ("%s:%s>%s"):format(tostring(faction), tostring(fromID), tostring(toID))
+                  if not seenBundled[bkey] and type(baseSec) == "number" and baseSec > 0 then
+                    seenBundled[bkey] = true
+                    bundled[#bundled + 1] = {
+                      key = bkey,
+                      label = ("Node %s -> Node %s"):format(tostring(fromID), tostring(toID)),
+                      faction = faction,
+                      seconds = math.floor(baseSec * factor + 0.5),
+                      baseSeconds = math.floor(baseSec + 0.5),
+                      speedTag = tag .. " · " .. speedTag,
+                      source = "bundled",
+                    }
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    if type(ft.gossip) == "table" then
+      for faction, routes in pairs(ft.gossip) do
+        if type(routes) == "table" then
+          for routeKey, baseSec in pairs(routes) do
+            if type(baseSec) == "number" and baseSec > 0 then
+              bundled[#bundled + 1] = {
+                key = faction .. ":gossip:" .. routeKey,
+                label = routeKey:gsub(">", " -> "),
+                faction = faction,
+                seconds = math.floor(baseSec * factor + 0.5),
+                baseSeconds = math.floor(baseSec + 0.5),
+                speedTag = "Gossip · " .. speedTag,
+                source = "bundled",
+              }
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local function sortRoutes(a, b)
+    if a.faction ~= b.faction then return a.faction < b.faction end
+    if a.label ~= b.label then return a.label < b.label end
+    return a.key < b.key
+  end
+  table.sort(learned, sortRoutes)
+  table.sort(bundled, sortRoutes)
+  return learned, bundled
 end
 
 -- The timer on screen -------------------------------------------------------
@@ -657,6 +790,7 @@ end
 
 -- Shows the party button (unless switched off), dimmed with its reason when there is nobody to tell.
 local function RefreshPartyButton()
+  lastTickKey = nil
   if display and display.Total then display.Total:SetShown(settings.showTotal~=false) end
   local button = display.Party
   local shown = settings.partyButton ~= false
@@ -723,23 +857,36 @@ end
 
 local function Refresh()
   local elapsed = GetTime() - flight.startedAt
+  local sec = math.floor(elapsed)
+  local tickKey = ("%d:%s:%s:%s:%s"):format(
+    sec,
+    tostring(flight.partial == true),
+    tostring(flight.stoppingEarly == true),
+    tostring(flight.expected or ""),
+    tostring(flight.to or "")
+  )
   local title, text, fill, note = Flight.Describe(flight, elapsed)
-  display.Title:SetText(note and (title .. "  (" .. note .. ")") or title)
-  display.Time:SetText(text)
-  display.Total:SetText("Time spent flying: " .. Flight.TotalClock((settings.totalSeconds or 0) + elapsed))
+  if tickKey ~= lastTickKey then
+    lastTickKey = tickKey
+    display.Title:SetText(note and (title .. "  (" .. note .. ")") or title)
+    display.Time:SetText(text)
+    display.Total:SetText("Time spent flying: " .. Flight.TotalClock((settings.totalSeconds or 0) + elapsed))
+    RefreshPartyButton()
+    lastTickKey = tickKey
+    if display.Party:IsShown() and GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(display.Party) then
+      display.Party:UpdateTooltip()   -- (also here, in step with the timer)
+    end
+  end
   display.Bar:SetShown(fill ~= nil)
   if fill then
     display.Bar:SetValue(fill)
-  end
-  RefreshPartyButton()
-  if display.Party:IsShown() and GameTooltip:IsOwned(display.Party) then
-    display.Party:UpdateTooltip()   -- (also here, in step with the timer)
   end
 end
 
 local function Land()
   local done = flight
   flight = nil
+  lastTickKey = nil
   display:Hide()
   ReadyToWorkTravel.current=nil
   if done then settings.totalSeconds=(settings.totalSeconds or 0)+math.max(0,math.floor(GetTime()-done.startedAt)) end
@@ -792,6 +939,7 @@ local function Watch(self, elapsed)
   elseif flying then
     flight = pending or { partial = true, midway = joinedMidway }
     pending = nil   -- (joinedMidway goes when the watcher stops, after this flight)
+    lastTickKey = nil
     CancelPreviewTimer()
     display.sample = nil   -- (a real flight replaces the `test` preview)
     local now=GetServerTime()
@@ -828,16 +976,23 @@ Helper.Feature(function()
   watcher:SetScript("OnUpdate", Watch)
 
   local hooked = setmetatable({},{__mode="k"})
+  local taxiNodeHooked = false
   local function hover(button)
     if not settings.enabled or settings.showRouteTime==false then return end
-    if not settings.enabled or not GameTooltip:IsShown() or not button then return end
+    if not GameTooltip or (GameTooltip.IsForbidden and GameTooltip:IsForbidden()) or not GameTooltip:IsShown() then return end
+    if not button or (button.IsForbidden and button:IsForbidden()) then return end
     local slot = button.taxiNodeData and Plain(button.taxiNodeData.slotIndex) or Call(button.GetID,button)
     if not slot then return end
     local node = taxiMap and taxiMap.slots[slot]
     local reachable = Enum and Enum.FlightPathState and node and node.state == Enum.FlightPathState.Reachable
     if not reachable and Call(TaxiNodeGetType,slot) ~= "REACHABLE" then return end
     local from,to,origin=RouteEndpoints(slot)
-    local seconds,exact=Flight.Expected(from,to,RouteLength(slot),Continent(),RouteDetails(from,to,origin,slot))
+    local routeLen = RouteLength(slot)
+    if node then
+      node.hops = tonumber(Call(GetNumRoutes, slot)) or node.hops
+      node.length = routeLen or node.length
+    end
+    local seconds,exact=Flight.Expected(from,to,routeLen,Continent(),RouteDetails(from,to,origin,slot))
     GameTooltip:AddLine(seconds and ((exact and "Flight time: " or "Estimated flight: ")..Flight.Duration(seconds)) or "Flight time not recorded yet (learns on first flight)",0.65,0.85,1)
     GameTooltip:Show()
   end
@@ -856,8 +1011,8 @@ Helper.Feature(function()
         if not hooked[pin] then pin:HookScript("OnEnter",hover); hooked[pin]=true end
       end
     end
-    if TaxiNodeOnButtonEnter and not hooked[TaxiNodeOnButtonEnter] then
-      hooksecurefunc("TaxiNodeOnButtonEnter",hover); hooked[TaxiNodeOnButtonEnter]=true
+    if TaxiNodeOnButtonEnter and not taxiNodeHooked then
+      hooksecurefunc("TaxiNodeOnButtonEnter",hover); taxiNodeHooked = true
     end
   end
   Helper.On("TAXIMAP_OPENED", function()
@@ -900,10 +1055,12 @@ Helper.Feature(function()
   if type(hooksecurefunc) == "function" and type(TakeTaxiNode) == "function" then
     hooksecurefunc("TakeTaxiNode", function(slot)
       gossipPending = nil
+      local cachedNode = taxiMap and taxiMap.slots[slot]
       local from, to, originSlot = RouteEndpoints(slot)
-      local hops = tonumber(Call(GetNumRoutes, slot))
+      local hops = tonumber(Call(GetNumRoutes, slot)) or (cachedNode and cachedNode.hops)
+      local routeLen = RouteLength(slot) or (cachedNode and cachedNode.length)
       pending = {
-        from = from, to = to, at = GetTime(), length = RouteLength(slot), continent = Continent(),
+        from = from, to = to, at = GetTime(), length = routeLen, continent = Continent(),
         direct = hops == 1,
         route = RouteDetails(from, to, originSlot, slot),
       }
@@ -920,6 +1077,7 @@ Helper.Feature(function()
     if earlyStop then
       current.stoppingEarly = true
     end
+    lastTickKey = nil
   end
   if type(hooksecurefunc) == "function" and type(TaxiRequestEarlyLanding) == "function" then
     hooksecurefunc("TaxiRequestEarlyLanding", function() MarkPartial(true) end)

@@ -181,15 +181,21 @@ local function ItemIDFromLink(link)
   return tonumber(link:match("item:(%d+)"))
 end
 
-local function ReadItemMaxStack(linkOrID)
-  if not linkOrID then return nil end
+local function ReadItemStackAndReagent(linkOrID)
+  if not linkOrID then return nil, false end
   local getInfo = (C_Item and type(C_Item.GetItemInfo) == "function" and C_Item.GetItemInfo)
     or (type(GetItemInfo) == "function" and GetItemInfo)
-  if not getInfo then return nil end
-  local ok, _, _, _, _, _, _, _, maxStack = pcall(getInfo, linkOrID)
-  if not ok then return nil end
+  if not getInfo then return nil, false end
+  local ok, _, _, _, _, _, _, _, maxStack, _, _, _, _, _, _, _, _, isCraftingReagent = pcall(getInfo, linkOrID)
+  if not ok then return nil, false end
   maxStack = tonumber(Plain(maxStack))
-  return (maxStack and maxStack > 0) and maxStack or nil
+  local isReagent = Plain(isCraftingReagent) == true
+  return (maxStack and maxStack > 0) and maxStack or nil, isReagent
+end
+
+local function ReadItemMaxStack(linkOrID)
+  local maxStack = ReadItemStackAndReagent(linkOrID)
+  return maxStack
 end
 
 local function ReadItemFamily(linkOrID)
@@ -304,20 +310,21 @@ local function PlanLootSlots(count)
 
   local reagentBag = Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag or 5
   local generalFree = 0
+  local reagentFree = 0
   local specialBags = {}
   local bagList = BagIndices()
   for _, bag in ipairs(bagList) do
-    if bag ~= reagentBag then
-      local ok, freeCount, family = pcall(C_Container.GetContainerNumFreeSlots, bag)
-      if ok then
-        freeCount = tonumber(Plain(freeCount)) or 0
-        family = tonumber(Plain(family)) or 0
-        if freeCount > 0 then
-          if family == 0 then
-            generalFree = generalFree + freeCount
-          else
-            specialBags[#specialBags + 1] = { family = family, free = freeCount }
-          end
+    local ok, freeCount, family = pcall(C_Container.GetContainerNumFreeSlots, bag)
+    if ok then
+      freeCount = tonumber(Plain(freeCount)) or 0
+      family = tonumber(Plain(family)) or 0
+      if freeCount > 0 then
+        if bag == reagentBag then
+          reagentFree = reagentFree + freeCount
+        elseif family == 0 then
+          generalFree = generalFree + freeCount
+        else
+          specialBags[#specialBags + 1] = { family = family, free = freeCount }
         end
       end
     end
@@ -332,18 +339,16 @@ local function PlanLootSlots(count)
       return partialStacks
     end
     for _, bag in ipairs(bagList) do
-      if bag ~= reagentBag then
-        local numSlots = tonumber(Read(C_Container.GetContainerNumSlots, bag)) or 0
-        for s = 1, numSlots do
-          local info = Read(C_Container.GetContainerItemInfo, bag, s)
-          if type(info) == "table" and not Plain(info.isLocked) then
-            local id = tonumber(Plain(info.itemID))
-            local stack = tonumber(Plain(info.stackCount)) or 1
-            if id then
-              local maxStack = ReadItemMaxStack(Plain(info.hyperlink) or id)
-              if maxStack and maxStack > stack then
-                partialStacks[id] = (partialStacks[id] or 0) + (maxStack - stack)
-              end
+      local numSlots = tonumber(Read(C_Container.GetContainerNumSlots, bag)) or 0
+      for s = 1, numSlots do
+        local info = Read(C_Container.GetContainerItemInfo, bag, s)
+        if type(info) == "table" and not Plain(info.isLocked) then
+          local id = tonumber(Plain(info.itemID))
+          local stack = tonumber(Plain(info.stackCount)) or 1
+          if id then
+            local maxStack = ReadItemMaxStack(Plain(info.hyperlink) or id)
+            if maxStack and maxStack > stack then
+              partialStacks[id] = (partialStacks[id] or 0) + (maxStack - stack)
             end
           end
         end
@@ -355,7 +360,7 @@ local function PlanLootSlots(count)
   for _, detail in ipairs(itemOrder) do
     local link = detail.link
     local itemID = ItemIDFromLink(link)
-    local maxStack = ReadItemMaxStack(link or itemID)
+    local maxStack, isCraftingReagent = ReadItemStackAndReagent(link or itemID)
     local itemFamily = ReadItemFamily(link or itemID)
     local qty = detail.quantity
     local rem = qty
@@ -394,8 +399,9 @@ local function PlanLootSlots(count)
           end
         end
       end
+      local availReagent = isCraftingReagent and reagentFree or 0
 
-      if availSpecial + generalFree >= slotsNeeded then
+      if availSpecial + availReagent + generalFree >= slotsNeeded then
         if usedPartial > 0 then
           partialStacks[itemID] = partialStacks[itemID] - usedPartial
         end
@@ -409,6 +415,11 @@ local function PlanLootSlots(count)
               leftToAlloc = leftToAlloc - take
             end
           end
+        end
+        if leftToAlloc > 0 and isCraftingReagent and reagentFree > 0 then
+          local take = math.min(reagentFree, leftToAlloc)
+          reagentFree = reagentFree - take
+          leftToAlloc = leftToAlloc - take
         end
         if leftToAlloc > 0 then
           generalFree = generalFree - leftToAlloc
@@ -430,6 +441,8 @@ local function PlanLootSlots(count)
   return plan, anyBlocked
 end
 
+local sessionAutoLoot = false
+
 local function Sweep(eventAutoLoot)
   if not settings or not settings.enabled then
     ReleaseLootWindow()
@@ -448,6 +461,7 @@ local function Sweep(eventAutoLoot)
     ReleaseLootWindow()
     return
   end
+  sessionAutoLoot = true
   local count = Read(GetNumLootItems) or 0
   if count <= 0 then return end
   if not sessionActive then
@@ -515,7 +529,7 @@ Helper.Feature(function()
     local idx = tonumber(Plain(slot))
     if idx then attempted[idx] = nil end
     if sessionActive and not blocked and settings and settings.enabled then
-      Sweep(nil)
+      Sweep(sessionAutoLoot or nil)
     end
   end)
 
@@ -534,13 +548,17 @@ Helper.Feature(function()
     end
   end)
 
-  Helper.On("LOOT_CLOSED", function()
+  local function ResetSession()
     sessionActive = false
+    sessionAutoLoot = false
     blocked = false
     for k in pairs(attempted) do attempted[k] = nil end
     sessionToken = sessionToken + 1
     ReleaseLootWindow()
-  end)
+  end
+
+  Helper.On("LOOT_CLOSED", ResetSession)
+  Helper.On("PLAYER_ENTERING_WORLD", ResetSession)
 
   local function command(rest)
     local first, second = (rest or ""):match("^(%S*)%s*(.-)$")

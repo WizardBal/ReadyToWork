@@ -20,11 +20,12 @@ local MAP_CLEARANCE = 6
 local DIRECTION_STEP = math.rad(10)
 
 function Fan.PageRange(total, size, page)
+  total = math.max(0, math.floor(tonumber(total) or 0))
   size = math.max(1, math.min(24, math.floor(tonumber(size) or Fan.PAGE_SIZE)))
   local pages = math.max(1, math.ceil(total / size))
-  page = math.max(1, math.min(page, pages))
+  page = math.max(1, math.min(math.floor(tonumber(page) or 1), pages))
   local first = (page - 1) * size + 1
-  return page, pages, first, math.min(size, total - first + 1)
+  return page, pages, first, math.max(0, math.min(size, total - first + 1))
 end
 
 function Fan.Atan2(y, x)

@@ -52,7 +52,7 @@ end
 local pending, scheduled, running, bookDirty = false, false, false, true
 local bookRevision = 0
 local ownedCursorID, reportRequested
-local families, spells, uniqueByName, spellCache, requested, rankDataWaiting = {}, {}, {}, {}, {}, {}
+local families, spells, uniqueByName, bookSlots, profBookSlots, spellCache, requested, rankDataWaiting = {}, {}, {}, {}, {}, {}, {}, {}
 local learnQueue, learnedByID = {}, {}
 local failedUpgrades = {}                        -- ["slot:spellID"]: an upgrade the game wouldn't take this session
 -- Learning a spell (a new rank from a trainer, say) asks for a rank pass, and so does the spellbook change that
@@ -75,7 +75,12 @@ local seen
 local Request, Process
 
 local function Secret(value)
-    return issecretvalue and issecretvalue(value) or false
+    if issecretvalue and issecretvalue(value) then return true end
+    if type(value) == "table" then
+        if issecrettable and issecrettable(value) then return true end
+        if canaccesstable and canaccesstable(value) == false then return true end
+    end
+    return false
 end
 
 local function Number(value)
@@ -122,10 +127,10 @@ local function Rank(subtext)
     if Number(rank) and rank > 0 then return rank end
 end
 
-local function RequestData(id)
+local function RequestData(id, forRank)
     if Number(id) and not requested[id] and C_Spell and type(C_Spell.RequestLoadSpellData) == "function" then
         requested[id] = true
-        if rankWanted then rankDataWaiting[id] = true end
+        if rankWanted or forRank then rankDataWaiting[id] = true end
         pcall(C_Spell.RequestLoadSpellData, id)
     end
 end
@@ -161,86 +166,163 @@ local function Spell(id, fallback)
 end
 
 local function Known(id)
+    if not Number(id) or id <= 0 then return false end
     local fn = C_SpellBook and C_SpellBook.IsSpellKnown
     if type(fn) == "function" then
         local ok, known = pcall(fn, id, PlayerBank())
-        return ok and True(known)
+        if ok and True(known) then return true end
     end
-    if type(IsPlayerSpell) == "function" then
+    local orInBook = C_SpellBook and C_SpellBook.IsSpellKnownOrInSpellBook
+    if type(orInBook) == "function" then
+        local ok, known = pcall(orInBook, id, PlayerBank(), false)
+        if ok and True(known) then return true end
+    end
+    if type(fn) ~= "function" and type(IsPlayerSpell) == "function" then
         local ok, known = pcall(IsPlayerSpell, id)
         return ok and True(known)
     end
     return false
 end
 
+local function ProfessionIndices()
+    if type(GetProfessions) ~= "function" or type(GetProfessionInfo) ~= "function" then return nil end
+    local function collect(ok, ...)
+        if not ok then return nil end
+        local list, count = {}, select("#", ...)
+        for i = 1, count do
+            local idx = select(i, ...)
+            if Number(idx) and idx > 0 then
+                list[#list + 1] = idx
+            end
+        end
+        return list
+    end
+    return collect(pcall(GetProfessions))
+end
+
 local function BuildBook()
     local revision = bookRevision
     local countOK, lineCount = pcall(C_SpellBook.GetNumSpellBookSkillLines)
     if not countOK or not Number(lineCount) or lineCount < 1 or lineCount > 1000 then return false end
-    local nextFamilies, nextSpells, nextByName = {}, {}, {}
+    local nextFamilies, nextSpells, nextByName, nextBookSlots, nextProfBookSlots, seenSlot = {}, {}, {}, {}, {}, {}
     local spellKind = Enum and Enum.SpellBookItemType and Enum.SpellBookItemType.Spell or 1
     local ranked, ambiguous = 0, 0
+    local function IndexItem(slotIndex, item, isProfession)
+        if not Secret(item.itemType) and item.itemType == spellKind and
+            not Secret(item.isPassive) and not item.isPassive and
+            not Secret(item.isOffSpec) and not item.isOffSpec then
+            local id = item.spellID
+            if not Number(id) or id <= 0 then id = item.actionID end
+            if Number(id) and id > 0 and (isProfession or Known(id)) then
+                nextBookSlots[id] = slotIndex
+                if isProfession then nextProfBookSlots[id] = slotIndex end
+                local entry = Spell(id, item)
+                if entry then
+                    nextSpells[id] = entry
+                    if not entry.rank and Text(entry.name) then
+                        local prev = nextByName[entry.name]
+                        if prev == nil then
+                            nextByName[entry.name] = entry
+                        elseif prev ~= false and prev.id ~= id then
+                            nextByName[entry.name] = false
+                        end
+                    end
+                end
+                if entry and entry.rank then
+                    local family = nextFamilies[entry.name]
+                    if not family then
+                        family = { highest = entry, ranks = {} }
+                        nextFamilies[entry.name] = family
+                        ranked = ranked + 1
+                    end
+                    local sameRank = family.ranks[entry.rank]
+                    if sameRank and sameRank ~= id and not family.ambiguous then
+                        family.ambiguous = true
+                        ambiguous = ambiguous + 1
+                    end
+                    family.ranks[entry.rank] = id
+                    if entry.rank > family.highest.rank then family.highest = entry end
+                end
+            end
+        end
+    end
     for line = 1, lineCount do
         local lineOK, info = pcall(C_SpellBook.GetSpellBookSkillLineInfo, line)
         if not lineOK or Secret(info) or type(info) ~= "table" then return false end
-        if lineOK and not Secret(info) and type(info) == "table" and
-            not Secret(info.offSpecID) and not True(info.isGuild) and not info.offSpecID then
+        if not Secret(info.offSpecID) and not True(info.isGuild) and (not info.offSpecID or info.offSpecID == 0) then
             local offset, count = info.itemIndexOffset, info.numSpellBookItems
             if not Number(offset) or not Number(count) or offset < 0 or count < 0 or offset + count > 10000 then
                 return false
             end
-            if Number(offset) and Number(count) and offset >= 0 and count >= 0 and offset + count <= 10000 then
-                -- Hidden UI categories/ranks are still real book entries.
-                for index = offset + 1, offset + count do
-                    local itemOK, item = pcall(C_SpellBook.GetSpellBookItemInfo, index, PlayerBank())
-                    if not itemOK or Secret(item) or type(item) ~= "table" then return false end
-                    if itemOK and not Secret(item) and type(item) == "table" and
-                        not Secret(item.itemType) and item.itemType == spellKind and
-                        not Secret(item.isPassive) and not item.isPassive and
-                        not Secret(item.isOffSpec) and not item.isOffSpec then
-                        local id = item.spellID
-                        if not Number(id) or id <= 0 then id = item.actionID end
-                        if Number(id) and id > 0 and Known(id) then
-                            local entry = Spell(id, item)
-                            if entry then
-                                nextSpells[id] = entry
-                                if not entry.rank and Text(entry.name) then
-                                    local prev = nextByName[entry.name]
-                                    if prev == nil then
-                                        nextByName[entry.name] = entry
-                                    elseif prev ~= false and prev.id ~= id then
-                                        nextByName[entry.name] = false
-                                    end
-                                end
-                            end
-                            if entry and entry.rank then
-                                local family = nextFamilies[entry.name]
-                                if not family then
-                                    family = { highest = entry, ranks = {} }
-                                    nextFamilies[entry.name] = family
-                                    ranked = ranked + 1
-                                end
-                                local sameRank = family.ranks[entry.rank]
-                                if sameRank and sameRank ~= id and not family.ambiguous then
-                                    family.ambiguous = true
-                                    ambiguous = ambiguous + 1
-                                end
-                                family.ranks[entry.rank] = id
-                                if entry.rank > family.highest.rank then family.highest = entry end
-                            end
+            -- Hidden UI categories/ranks are still real book entries.
+            for index = offset + 1, offset + count do
+                local itemOK, item = pcall(C_SpellBook.GetSpellBookItemInfo, index, PlayerBank())
+                if not itemOK or Secret(item) or type(item) ~= "table" then return false end
+                seenSlot[index] = true
+                IndexItem(index, item, false)
+            end
+        end
+    end
+    -- Forever 1.60.1 (Camelot): profession spells live outside GetNumSpellBookSkillLines(), in
+    -- GetProfessions() -> GetProfessionInfo(idx) at spellOffset + 1 .. spellOffset + numSpells.
+    local profIndices = ProfessionIndices()
+    if profIndices then
+        for _, profIndex in ipairs(profIndices) do
+            local infoOK, _, _, _, _, numSpells, spellOffset = pcall(GetProfessionInfo, profIndex)
+            if infoOK and Number(numSpells) and Number(spellOffset)
+                and numSpells > 0 and spellOffset >= 0 and spellOffset + numSpells <= 10000 then
+                for offsetIndex = 1, numSpells do
+                    local slotIndex = spellOffset + offsetIndex
+                    if not seenSlot[slotIndex] then
+                        seenSlot[slotIndex] = true
+                        local itemOK, item = pcall(C_SpellBook.GetSpellBookItemInfo, slotIndex, PlayerBank())
+                        if itemOK and not Secret(item) and type(item) == "table" then
+                            IndexItem(slotIndex, item, true)
                         end
                     end
                 end
             end
         end
     end
-    families, spells, uniqueByName = nextFamilies, nextSpells, nextByName
+    families, spells, uniqueByName, bookSlots, profBookSlots = nextFamilies, nextSpells, nextByName, nextBookSlots, nextProfBookSlots
     stats.families, stats.ambiguous = ranked, ambiguous
     if seen then
         for id, entry in pairs(nextSpells) do seen[id], seen[entry.name] = true, true end
     end
     bookDirty = bookRevision ~= revision
     return true
+end
+
+local function InProfessionBook(id)
+    if not Number(id) or id <= 0 then return false end
+    if bookDirty then BuildBook() end
+    if not profBookSlots[id] then return false end
+    local indices = ProfessionIndices()
+    if not indices then return false end
+    local spellKind = Enum and Enum.SpellBookItemType and Enum.SpellBookItemType.Spell or 1
+    for _, profIndex in ipairs(indices) do
+        local infoOK, _, _, _, _, numSpells, spellOffset = pcall(GetProfessionInfo, profIndex)
+        if infoOK and Number(numSpells) and Number(spellOffset)
+            and numSpells > 0 and spellOffset >= 0 and spellOffset + numSpells <= 10000 then
+            for offsetIndex = 1, numSpells do
+                local slotIndex = spellOffset + offsetIndex
+                local itemOK, item = pcall(C_SpellBook.GetSpellBookItemInfo, slotIndex, PlayerBank())
+                if itemOK and not Secret(item) and type(item) == "table"
+                    and not Secret(item.itemType) and item.itemType == spellKind
+                    and not Secret(item.isPassive) and not item.isPassive
+                    and not Secret(item.isOffSpec) and not item.isOffSpec then
+                    local itemID = item.spellID
+                    if not Number(itemID) or itemID <= 0 then itemID = item.actionID end
+                    if itemID == id then return true end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function KnownOrProfession(id)
+    return Known(id) or InProfessionBook(id)
 end
 
 local function Action(slot)
@@ -303,6 +385,17 @@ local function VisibleSlot(bar, index)
     if Number(slot) and slot >= 1 and slot <= SLOT_LIMIT and slot % 1 == 0 then return slot end
 end
 
+local function AnyBlizzardBarShown()
+    for _, barName in ipairs(placementBars) do
+        local bar = _G[barName]
+        if not Secret(bar) and bar and type(bar.IsShown) == "function" then
+            local ok, shown = pcall(bar.IsShown, bar)
+            if ok and True(shown) then return true end
+        end
+    end
+    return false
+end
+
 local function FirstEmptySlot()
     for _, barName in ipairs(placementBars) do
         local bar = _G[barName]
@@ -311,6 +404,11 @@ local function FirstEmptySlot()
         for index = 1, 12 do
             local slot = VisibleSlot(bar, index)
             if slot and SlotMatches(slot) then return slot, bar, index end
+        end
+    end
+    if not AnyBlizzardBarShown() then
+        for slot = 1, 12 do
+            if not IsTotemSlot(slot) and SlotMatches(slot) then return slot, nil, nil end
         end
     end
 end
@@ -455,7 +553,7 @@ local function Cursor()
     if Number(id) and id > 0 then return kind, id end
     if Number(a) and not Secret(bank) then
         if bank == nil then return kind, a end
-        local spellBank = bank == "spell" and PlayerBank() or bank
+        local spellBank = (bank == "spell" or bank == "professions") and PlayerBank() or bank
         if spellBank == PlayerBank() then
             local itemOK, item = pcall(C_SpellBook.GetSpellBookItemInfo, a, spellBank)
             if itemOK and not Secret(item) and type(item) == "table" then
@@ -466,6 +564,65 @@ local function Cursor()
         end
     end
     return kind
+end
+
+local function BookSlotFor(id)
+    if not Number(id) or id <= 0 then return nil end
+    if bookDirty then BuildBook() end
+    local function matchesSlot(slot)
+        if not Number(slot) or slot <= 0 then return false end
+        local ok, item = pcall(C_SpellBook.GetSpellBookItemInfo, slot, PlayerBank())
+        if not ok or Secret(item) or type(item) ~= "table" then return false end
+        local spellKind = Enum and Enum.SpellBookItemType and Enum.SpellBookItemType.Spell or 1
+        return not Secret(item.itemType) and item.itemType == spellKind
+            and not Secret(item.isPassive) and not item.isPassive
+            and not Secret(item.isOffSpec) and not item.isOffSpec
+            and ((Number(item.spellID) and item.spellID == id) or (Number(item.actionID) and item.actionID == id))
+    end
+    local slot = bookSlots[id]
+    if matchesSlot(slot) then return slot end
+    if slot ~= nil and BuildBook() then
+        slot = bookSlots[id]
+        if matchesSlot(slot) then return slot end
+    end
+    local findSlot = C_SpellBook and C_SpellBook.FindSpellBookSlotForSpell
+    if type(findSlot) == "function" then
+        local ok, foundSlot, foundBank = pcall(findSlot, id, true, false, false, false)
+        if ok and Number(foundSlot) and foundSlot > 0 and not Secret(foundBank)
+            and (foundBank == nil or foundBank == PlayerBank() or foundBank == "spell")
+            and matchesSlot(foundSlot) then
+            bookSlots[id] = foundSlot
+            return foundSlot
+        end
+    end
+    return nil
+end
+
+local function PickupSpellByID(id)
+    local pickup = (C_Spell and C_Spell.PickupSpell) or PickupSpell
+    local wasEmpty = Cursor() == nil
+    local kind, cursorID
+    if type(pickup) == "function" and pcall(pickup, id) then
+        kind, cursorID = Cursor()
+        if kind == "spell" and cursorID == id then
+            return true, kind, cursorID
+        end
+        if wasEmpty and kind ~= nil and not Locked() then
+            pcall(ClearCursor)
+            kind, cursorID = Cursor()
+        end
+    end
+    -- Only fall back to PickupSpellBookItem when the cursor is still empty (never clobber unrelated payloads).
+    if kind == nil and C_SpellBook and type(C_SpellBook.PickupSpellBookItem) == "function" then
+        local bookSlot = BookSlotFor(id)
+        if bookSlot and pcall(C_SpellBook.PickupSpellBookItem, bookSlot, PlayerBank()) then
+            kind, cursorID = Cursor()
+            if kind == "spell" and cursorID == id then
+                return true, kind, cursorID
+            end
+        end
+    end
+    return false, kind, cursorID
 end
 
 local function ReleaseOwnedCursor()
@@ -480,9 +637,7 @@ local function SetSpellNow(slot, old, highest, bar, index, targetPage, barLabel)
     if Locked() then return false, true, "waiting for combat to end" end
     if Cursor() ~= nil then return false, true, "waiting for an empty cursor" end
     if not SlotMatches(slot, old) then return false, true, "action changed during scan" end
-    local pickup = C_Spell.PickupSpell or PickupSpell
-    local pickupOK = pcall(pickup, highest.id)
-    local cursorKind, cursorID = Cursor()
+    local pickupOK, cursorKind, cursorID = PickupSpellByID(highest.id)
     if not pickupOK or cursorKind ~= "spell" or cursorID ~= highest.id then
         if cursorKind == "spell" and cursorID == highest.id then
             ownedCursorID = cursorID
@@ -510,6 +665,8 @@ local function SetSpellNow(slot, old, highest, bar, index, targetPage, barLabel)
             end
         elseif bar ~= nil and barLabel == "secondary" then
             if VisibleSlot(bar, index) ~= slot or AlreadyOnSharedBar(highest) then invalidNew = true end
+        elseif bar == nil then
+            if AlreadyOnBar(highest) then invalidNew = true end
         elseif VisibleSlot(bar, index) ~= slot or AlreadyOnBar(highest) then
             invalidNew = true
         end
@@ -666,7 +823,7 @@ local function QueueLearned(id)
     local queued = { id = id, fresh = fresh, at = Now() }
     learnedByID[id] = queued
     learnQueue[#learnQueue + 1] = queued
-    RequestData(id)
+    RequestData(id, true)
     C_Timer.After(LEARN_TIMEOUT, function()
         if learnedByID[id] ~= queued then return end
         for index, queuedEntry in ipairs(learnQueue) do
@@ -1090,7 +1247,13 @@ function MaxSpells.Apply(changed)
     if not ready or not db then return end
     syncCastEvent()
     if not db.autoPlace then learnQueue, learnedByID = {}, {} end
-    if changed and db.enabled and (changed.keepRanks or (changed.keepLowerMulti and db.keepLowerMulti == false)) then
+    if changed and changed.enabled then
+        if db.enabled then
+            Request(true, nil, true)
+        else
+            rankWanted, reportRequested = false, false
+        end
+    elseif changed and db.enabled and (changed.keepRanks or (changed.keepLowerMulti and db.keepLowerMulti == false)) then
         Request(true, nil, true)
     end
 end
@@ -1101,31 +1264,21 @@ local function APIsAvailable()
         type(C_SpellBook.GetSpellBookItemInfo) == "function" and
         (type(C_SpellBook.IsSpellKnown) == "function" or type(IsPlayerSpell) == "function") and
         C_Spell and type(C_Spell.GetSpellInfo) == "function" and type(C_Spell.GetSpellSubtext) == "function" and
-        (type(C_Spell.PickupSpell) == "function" or type(PickupSpell) == "function") and
+        (type(C_Spell.PickupSpell) == "function" or type(C_SpellBook.PickupSpellBookItem) == "function" or type(PickupSpell) == "function") and
         type(GetActionInfo) == "function" and type(GetCursorInfo) == "function" and
         type(PlaceAction) == "function" and type(ClearCursor) == "function" and
         type(InCombatLockdown) == "function" and C_Timer and type(C_Timer.After) == "function"
 end
 
-Process = function()
-    scheduled = false
-    if not ready or not HasWork() then pending, reportRequested = false, false; return end
-    if Locked() then stats.status = "waiting for combat to end"; return end
-    if ours > 0 then pending = true; stats.status = "waiting for bar profile load"; Request(false); return end
-    if not APIsAvailable() then
-        stats.status = "required API unavailable"
-        Warn("apis", "Required spellbook/action APIs are unavailable. This build targets Forever 1.60.1.")
-        return
-    end
-    running = true
+local function ProcessBody()
     ReleaseOwnedCursor()
     if Cursor() ~= nil then
-        running = false; stats.status = "waiting for an empty cursor"; return
+        stats.status = "waiting for an empty cursor"; return false
     end
     -- While a spec switch settles its bars and spellbook are still arriving: defer BuildBook() and bar
     -- changes until switchUntil passes, then run one single pass.
     if Switching() then
-        running, pending = false, true
+        pending = true
         stats.status = "waiting for the bars after a spec switch"
         if not retryAfterSwitch then
             retryAfterSwitch = true
@@ -1134,10 +1287,10 @@ Process = function()
                 Request(false)
             end)
         end
-        return
+        return false
     end
     if bookDirty and not BuildBook() then
-        running = false; stats.status = "waiting for spellbook data"; return
+        stats.status = "waiting for spellbook data"; return false
     end
     pending = bookDirty
     stats.changed, stats.spellButtons, stats.macros, stats.unresolved, stats.placed, stats.kept = 0, 0, 0, 0, 0, 0
@@ -1192,7 +1345,23 @@ Process = function()
         end
     end
     if db.autoPlace and #learnQueue > 0 then ProcessLearned() end
+    return true
+end
+
+Process = function()
+    scheduled = false
+    if not ready or not HasWork() then pending, reportRequested = false, false; return end
+    if Locked() then stats.status = "waiting for combat to end"; return end
+    if ours > 0 then pending = true; stats.status = "waiting for bar profile load"; Request(false); return end
+    if not APIsAvailable() then
+        stats.status = "required API unavailable"
+        Warn("apis", "Required spellbook/action APIs are unavailable. This build targets Forever 1.60.1.")
+        return
+    end
+    running = true
+    local ok, completed = pcall(ProcessBody)
     running = false
+    if not ok or not completed then return end
     if not pending then rankWanted = false end
     if reportRequested and not pending then
         local keptNote = (stats.kept or 0) > 0 and ("; " .. stats.kept .. " lower-rank spell(s) kept") or ""
@@ -1340,19 +1509,14 @@ local function Command(message)
         Say("Spell ranks settings are in ReadyToWork's settings window: /rtw settings spells.")
         if Helper.OpenSettings and command ~= "minimap" then Helper.OpenSettings("maxSpells") end
     else
-        Say("/rtw spells scan | on | off | multi [on|off] | keep [id|clear] | place [on|off] | formbars [on|off] | casts [on|off] | status  (/bms and /mrb still work)")
+        Say("/rtw spells scan | on | off | multi [on | off] | keep [id | clear] | place [on | off] | formbars [on | off] | casts [on | off] | status  (/bms and /mrb still work)")
         Say("Rank upgrades are on by default. Lower ranks stay untouched when a higher rank is on your bars or pinned under Settings > Spell ranks.")
     end
 end
 
-SLASH_BALMAXSPELLS1 = "/bms"
-SLASH_BALMAXSPELLS2 = "/balmaxspells"
-SLASH_BALMAXSPELLS3 = "/mrb"
-SLASH_BALMAXSPELLS4 = "/maxrankbars"
-SlashCmdList.BALMAXSPELLS = Command
 Helper.commands.spells = Command
 Helper.commands.maxspells = Command
-Helper.help[#Helper.help + 1] = "/rtw spells [scan|on|off|multi|keep|place|formbars|status] - keep your bars on max ranks while protecting chosen downranks"
+Helper.help[#Helper.help + 1] = "/rtw spells [scan | on | off | multi | keep | place | formbars | status] - keep your bars on max ranks while protecting chosen downranks"
 
 -- Shared with BarLayouts.lua, so saving and restoring bars reads spells, the cursor and combat exactly as
 -- the rank upgrades do.
@@ -1368,30 +1532,81 @@ local function Ours()
     return ours > 0 or (oursUntil ~= nil and Now() <= oursUntil)
 end
 
+local function FindBookEntryByName(name)
+    local findSlot = C_SpellBook and C_SpellBook.FindSpellBookSlotForSpell
+    if not Text(name) or type(findSlot) ~= "function" then return nil end
+    local ok, foundSlot, foundBank = pcall(findSlot, name, true, false, false, false)
+    if not ok or not Number(foundSlot) or foundSlot <= 0 or Secret(foundBank) then return nil end
+    if foundBank ~= nil and foundBank ~= PlayerBank() and foundBank ~= "spell" then return nil end
+    local itemOK, item = pcall(C_SpellBook.GetSpellBookItemInfo, foundSlot, PlayerBank())
+    local spellKind = Enum and Enum.SpellBookItemType and Enum.SpellBookItemType.Spell or 1
+    if not itemOK or Secret(item) or type(item) ~= "table"
+        or Secret(item.itemType) or item.itemType ~= spellKind
+        or Secret(item.isPassive) or item.isPassive
+        or Secret(item.isOffSpec) or item.isOffSpec then
+        return nil
+    end
+    local id = item.spellID
+    if not Number(id) or id <= 0 then id = item.actionID end
+    if not Number(id) or id <= 0 or not Known(id) then return nil end
+    local entry = Spell(id, item)
+    if entry and entry.name == name then
+        bookSlots[id] = foundSlot
+        return entry
+    end
+    return nil
+end
+
+local function KnownOverride(id)
+    if not Number(id) or id <= 0 then return nil end
+    local overrideID
+    local findOverride = C_SpellBook and C_SpellBook.FindSpellOverrideByID
+    if type(findOverride) == "function" then
+        local ok, ov = pcall(findOverride, id)
+        if ok and Number(ov) and ov > 0 and ov ~= id then overrideID = ov end
+    end
+    if not overrideID and C_Spell and type(C_Spell.GetOverrideSpell) == "function" then
+        local ok, ov = pcall(C_Spell.GetOverrideSpell, id, 0, true)
+        if ok and Number(ov) and ov > 0 and ov ~= id then overrideID = ov end
+    end
+    if not overrideID or not KnownOrProfession(overrideID) then return nil end
+    if C_Spell and type(C_Spell.IsSpellPassive) == "function" then
+        local ok, passive = pcall(C_Spell.IsSpellPassive, overrideID)
+        if ok and True(passive) then return nil end
+    end
+    return overrideID
+end
+
 Helper.BarTools = {
     BeginOurs = BeginOurs, EndOurs = EndOurs, Ours = Ours,
     SLOT_LIMIT = SLOT_LIMIT, Secret = Secret, Number = Number, Text = Text, IsTotemSlot = IsTotemSlot,
-    Locked = Locked, Cursor = Cursor, TemporaryBar = TemporaryBar, Spell = Spell, Known = Known,
+    Locked = Locked, Cursor = Cursor, TemporaryBar = TemporaryBar, Spell = Spell,
+    Known = KnownOrProfession, KnownOverride = KnownOverride, PickupSpell = PickupSpellByID,
     -- The highest rank you know of a spell, by name (nil when unknown, or two spells share a rank or unranked name).
     HighestKnown = function(name)
+        if not Text(name) then return nil end
         if bookDirty and not BuildBook() then return nil end
         local family = families[name]
         if family then
-            if not family.ambiguous and family.highest and Known(family.highest.id) then
+            if not family.ambiguous and family.highest and KnownOrProfession(family.highest.id) then
                 return family.highest
             end
             if family.ambiguous or not BuildBook() then return nil end
             family = families[name]
-            return family and not family.ambiguous and family.highest and Known(family.highest.id)
+            return family and not family.ambiguous and family.highest and KnownOrProfession(family.highest.id)
                 and family.highest or nil
         end
         local single = uniqueByName[name]
+        if single == false then return nil end
         if single then
-            if Known(single.id) then return single end
+            if KnownOrProfession(single.id) then return single end
             if not BuildBook() then return nil end
             single = uniqueByName[name]
-            return single and Known(single.id) and single or nil
+            if single == false then return nil end
+            if single and KnownOrProfession(single.id) then return single end
+            return nil
         end
+        return FindBookEntryByName(name)
     end,
     -- Whether rank upgrades are on: then a higher rank of a saved spell counts as the same button.
     UpgradesOn = function() return ready == true and db ~= nil and db.enabled == true end,
@@ -1402,6 +1617,7 @@ Helper.BarTools = {
 local bookEvents = {
     PLAYER_ENTERING_WORLD = true, SPELLS_CHANGED = true,
     LEARNED_SPELL_IN_SKILL_LINE = true, PLAYER_LEVEL_UP = true,
+    SKILL_LINES_CHANGED = true,
     SPELL_DATA_LOAD_RESULT = true, SPELL_TEXT_UPDATE = true,
 }
 local barEvents = {
@@ -1427,6 +1643,11 @@ Helper.Feature(function()
         Say(Helper.maxSpellsHeldBack)
         return
     end
+    SLASH_BALMAXSPELLS1 = "/bms"
+    SLASH_BALMAXSPELLS2 = "/balmaxspells"
+    SLASH_BALMAXSPELLS3 = "/mrb"
+    SLASH_BALMAXSPELLS4 = "/maxrankbars"
+    SlashCmdList.BALMAXSPELLS = Command
     db = Helper.db.maxSpells
     if Secret(db.enabled) or type(db.enabled) ~= "boolean" then db.enabled = true end
     -- Older versions prefilled true for every installation. Make casting opt-in once.

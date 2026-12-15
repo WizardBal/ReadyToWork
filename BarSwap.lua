@@ -136,6 +136,18 @@ local function BuildBox()
     end
     box.accept = nil
     box.Input:ClearFocus()
+    if self._openedOverSettings then
+      self._openedOverSettings = nil
+      local closedAt = type(GetTime) == "function" and GetTime() or 0
+      if C_Timer and C_Timer.After then
+        C_Timer.After(0, function()
+          local sw = _G.ReadyToWorkSettingsWindow
+          if sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
+            if Helper.OpenSettings then Helper.OpenSettings() end
+          end
+        end)
+      end
+    end
   end
   if box.HookScript then
     box:HookScript("OnHide", onBoxHide)
@@ -166,6 +178,8 @@ local function Ask(title, okText, default, accept)
   box.OK:SetText(okText)
   box.Error:SetText("")
   box.accept = accept
+  local sw = _G.ReadyToWorkSettingsWindow
+  box._openedOverSettings = (sw and sw:IsShown()) == true
   box:SetFrameStrata(DIALOG_STRATA)
   box:Show()
   box:Raise()
@@ -325,7 +339,7 @@ local function OpenTileMenu(profileName)
   if not (MenuUtil and MenuUtil.CreateContextMenu) then
     return
   end
-  tileMenu = MenuUtil.CreateContextMenu(UIParent, function(_, root)
+  tileMenu = MenuUtil.CreateContextMenu(fan or UIParent, function(_, root)
     if root.AddMenuReleasedCallback then
       root:AddMenuReleasedCallback(function(released)
         if released == tileMenu then tileMenu = nil end
@@ -431,6 +445,16 @@ end
 
 FillFan = function()
   fanSpec = Bars.ActiveSpec()
+  if not fanSpec then
+    for index = 1, #tiles do
+      if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(tiles[index]) then GameTooltip:Hide() end
+      tiles[index].entry = nil
+      tiles[index]:Hide()
+    end
+    shownTiles = 0
+    fanSettled = true
+    return
+  end
   local own, other = Bars.Profiles(fanSpec)
   local entries = {}
   for _, entry in ipairs(own) do entries[#entries + 1] = entry end
@@ -495,6 +519,7 @@ FillFan = function()
     tile:Show()
   end
   for index = #entries + 1, #tiles do
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(tiles[index]) then GameTooltip:Hide() end
     tiles[index].entry = nil
     tiles[index]:Hide()
   end
@@ -517,8 +542,9 @@ PlaceTiles = function(elapsed)
     tile:ClearAllPoints()
     local dir=settings.direction
     if dir=="left" or dir=="right" then
-      local dx=(button:GetWidth()/2+6+TILE_WIDTH/2+(index-1)*(TILE_WIDTH+TILE_GAP))*eased
-      tile:SetPoint("CENTER",button,"CENTER",dir=="left" and -dx or dx,0)
+      local dx=(button:GetWidth()/2+6+TILE_WIDTH/2)*eased
+      local dy=((index-1)*(TILE_HEIGHT+TILE_GAP))*eased*direction
+      tile:SetPoint("CENTER",button,"CENTER",dir=="left" and -dx or dx,dy)
     else
       tile:SetPoint("CENTER",button,"CENTER",0,(dir=="up" and 1 or dir=="down" and -1 or direction)*offset)
     end
@@ -532,7 +558,18 @@ function UI.CloseFan()
     return
   end
   fanOpen = false
-  tileMenu = nil
+  if tileMenu then
+    local openMenu = tileMenu
+    tileMenu = nil
+    if type(openMenu) == "table" and type(openMenu.Close) == "function" then
+      pcall(openMenu.Close, openMenu)
+    elseif Menu and Menu.GetManager then
+      local manager = Menu.GetManager()
+      if manager and type(manager.CloseMenu) == "function" then
+        pcall(manager.CloseMenu, manager, openMenu)
+      end
+    end
+  end
   fan:Hide()
   for _, tile in ipairs(tiles) do
     if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(tile) then
@@ -582,6 +619,8 @@ local function FanUpdate()
     local manager = Menu and Menu.GetManager and Menu.GetManager()
     if not manager or not manager.GetOpenMenu or manager:GetOpenMenu() == tileMenu then
       over = true
+    else
+      tileMenu = nil
     end
   end
   if over then
@@ -888,8 +927,42 @@ RefreshRespecCard = function()
 
   local rows = math.ceil(shown / 2)
   local newY = topY + (rows > 0 and (rows * 30 + 6) or 2)
+  local hidden = #choices - shown
+  local moreNote = rawget(card, "MoreNote")
+  if not moreNote then
+    local W = Helper.Widgets
+    moreNote = (W and W.Font) and W.Font(card, "dim") or card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    moreNote:SetWidth(280)
+    moreNote:SetJustifyH("LEFT")
+    card.MoreNote = moreNote
+  end
+  if hidden > 0 then
+    moreNote:ClearAllPoints()
+    moreNote:SetPoint("TOPLEFT", 14, -newY)
+    moreNote:SetText(("and %d more — click Manage all below"):format(hidden))
+    moreNote:Show()
+    newY = newY + 18
+  else
+    moreNote:Hide()
+  end
+  local manageBtn = rawget(card, "ManageBtn")
+  if not manageBtn then
+    manageBtn = MakeCardButton(card, 92, 26, "Manage all", nil)
+    manageBtn:SetScript("OnClick", function()
+      if Bars.OpenManager then
+        Bars.OpenManager()
+      elseif Helper.OpenSettings then
+        Helper.OpenSettings("barProfiles")
+      end
+    end)
+    card.ManageBtn = manageBtn
+  end
+  card.NewBtn:SetSize(176, 26)
   card.NewBtn:ClearAllPoints()
   card.NewBtn:SetPoint("TOPLEFT", 14, -newY)
+  manageBtn:ClearAllPoints()
+  manageBtn:SetPoint("TOPLEFT", 198, -newY)
+  manageBtn:Show()
   card:SetHeight(newY + 40)
   card:Show()
   card:Raise()

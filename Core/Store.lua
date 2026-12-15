@@ -16,6 +16,9 @@ Helper.Store = Store
 local LIMIT = 50
 local history = {}      -- oldest first: { feature, label, entries }
 local visitStart = 0    -- #history when the settings window last opened
+local visitActive = false
+local visitHasReset = false
+local visitBaseline = {} -- [owner] = { [field] = { value = beforeCopy } } for net-zero visit detection
 local active = {}       -- [feature] = true while an edit of it runs: nested edits join it
 local listeners = {}
 
@@ -42,6 +45,9 @@ local function Notify(feature, how)
   for _, listener in ipairs(listeners) do
     Helper.Safely(listener, feature, how)
   end
+  if Helper.Manager and Helper.Manager.RefreshAll then
+    Helper.Safely(Helper.Manager.RefreshAll)
+  end
 end
 
 -- Calls `listener(feature, how)` after an edit is recorded ("edit") or undone ("undo").
@@ -54,39 +60,168 @@ end
 function Store.Begin(feature, label, opts)
   local db, spec = Helper.db, Helper.features[feature]
   local entries = {}
-  local function watch(owner, field, tag, atomic)
+  local function watch(owner, field, tag, atomic, ownerFeature)
     if type(owner) == "table" then
-      entries[#entries + 1] = { owner = owner, field = field, tag = tag, atomic = atomic, before = copy(owner[field]) }
+      entries[#entries + 1] = {
+        owner = owner, field = field, tag = tag, atomic = atomic,
+        feature = ownerFeature, before = copy(owner[field]),
+      }
     end
   end
   if db and spec then
-    for _, field in ipairs(spec.prefs) do watch(db[feature], field, field, spec.atomic[field] == true) end
-    if spec.position then watch(db.positions, spec.position, "position", true) end
-    if opts and opts.profiles and Helper.BarLayouts and Helper.BarLayouts.CharacterKey then
+    for _, field in ipairs(spec.prefs) do watch(db[feature], field, field, spec.atomic[field] == true, feature) end
+    if spec.position then watch(db.positions, spec.position, "position", true, feature) end
+    if ((opts and opts.profiles) or spec.watchProfiles) and Helper.BarLayouts and Helper.BarLayouts.CharacterKey then
       local id = Helper.BarLayouts.CharacterKey()
-      if id then watch(db.bars, id, "profiles") end
+      if id then watch(db.bars, id, "profiles", false, feature) end
     end
   end
-  return { feature = feature, label = label, entries = entries }
+  return { feature = feature, label = label, entries = entries, coalesceKey = opts and opts.coalesceKey or nil }
+end
+
+local function isResetOrPosition(edit, changes)
+  if type(edit) ~= "table" then return false end
+  if edit.isReset == true then return true end
+  if type(edit.label) == "string" and (edit.label:find("^Reset ") ~= nil or edit.label:find("^Restore ") ~= nil) then
+    return true
+  end
+  for _, entry in ipairs(changes or edit.entries or {}) do
+    if entry.tag == "position" then return true end
+  end
+  return false
+end
+
+local function recordVisitBaseline(changes)
+  for _, entry in ipairs(changes) do
+    local map = visitBaseline[entry.owner]
+    if not map then
+      map = {}
+      visitBaseline[entry.owner] = map
+    end
+    if map[entry.field] == nil then
+      map[entry.field] = { value = copy(entry.before) }
+    end
+  end
+end
+
+local function collapseNetZeroVisit()
+  if not visitActive or visitHasReset or #history <= visitStart then
+    if #history <= visitStart then
+      visitBaseline = {}
+      visitHasReset = false
+    end
+    return false
+  end
+  if next(visitBaseline) == nil then return false end
+  for owner, fieldMap in pairs(visitBaseline) do
+    for field, box in pairs(fieldMap) do
+      if not equal(owner[field], box.value) then
+        return false
+      end
+    end
+  end
+  for i = #history, visitStart + 1, -1 do
+    history[i] = nil
+  end
+  visitBaseline = {}
+  return true
+end
+
+local function tryMergeWithTop(edit, changes)
+  local top = history[#history]
+  if not top or top.isBatch or edit.isBatch or top.feature ~= edit.feature or #top.entries ~= #changes then
+    return false
+  end
+  local sameGesture = (edit.coalesceKey ~= nil and top.coalesceKey == edit.coalesceKey)
+    and ((not visitActive) or (#history > visitStart))
+  if not sameGesture then
+    if not visitActive or #history <= visitStart then return false end
+    if isResetOrPosition(edit, changes) or isResetOrPosition(top, top.entries) then
+      return false
+    end
+  end
+  local matched = {}
+  for i, entry in ipairs(changes) do
+    local found
+    for _, te in ipairs(top.entries) do
+      if te.owner == entry.owner and te.field == entry.field and equal(te.after, entry.before) then
+        found = te
+        break
+      end
+    end
+    if not found then return false end
+    matched[i] = found
+  end
+  -- 0. Explicit gesture coalescing (e.g. mouse-wheel frame resize or preview slider drag):
+  --    folds all intermediate ticks into a single before -> after edit, or pops if back to start.
+  if sameGesture and #changes == 1 then
+    matched[1].after = copy(changes[1].after)
+    top.label = edit.label or top.label
+    if equal(matched[1].before, matched[1].after) then
+      table.remove(history, #history)
+      visitStart = math.min(visitStart, #history)
+      collapseNetZeroVisit()
+    end
+    return true
+  end
+  -- 1. Exact inverse cancellation (e.g. On -> Off -> On or Add -> Remove): pop top entry cleanly.
+  local allInverse = true
+  for i, entry in ipairs(changes) do
+    if not equal(matched[i].before, entry.after) then
+      allInverse = false
+      break
+    end
+  end
+  if allInverse then
+    table.remove(history, #history)
+    visitStart = math.min(visitStart, #history)
+    collapseNetZeroVisit()
+    return true
+  end
+  -- 2. Same-field scalar/atomic coalescing inside the active visit (e.g. radio choices or wheel-stepping a slider).
+  if #changes == 1 and top.label == edit.label then
+    local e = changes[1]
+    if e.atomic or (type(e.before) ~= "table" and type(e.after) ~= "table") then
+      matched[1].after = copy(e.after)
+      if equal(matched[1].before, matched[1].after) then
+        table.remove(history, #history)
+      end
+      collapseNetZeroVisit()
+      return true
+    end
+  end
+  return false
 end
 
 -- Ends an edit. Returns the tags that changed, or nil when nothing did (and nothing is recorded).
 function Store.Finish(edit)
-  local changes, tags = {}, {}
+  local changes, tags, features = {}, {}, {}
   for _, entry in ipairs(edit.entries) do
     local after = entry.owner[entry.field]
     if not equal(entry.before, after) then
       entry.after = copy(after)
       changes[#changes + 1] = entry
       tags[entry.tag] = true
+      if entry.feature then features[entry.feature] = true end
     end
   end
   if #changes == 0 then return nil end
   edit.entries = changes
-  history[#history + 1] = edit
-  while #history > LIMIT do
-    table.remove(history, 1)
-    visitStart = math.max(0, visitStart - 1)
+  if edit.isBatch then edit.features = features end
+  if visitActive then
+    if isResetOrPosition(edit, changes) and edit.coalesceKey == nil then
+      visitHasReset = true
+    else
+      recordVisitBaseline(changes)
+    end
+  end
+  if not tryMergeWithTop(edit, changes) then
+    history[#history + 1] = edit
+    while #history > LIMIT do
+      table.remove(history, 1)
+      visitStart = math.max(0, visitStart - 1)
+    end
+    collapseNetZeroVisit()
   end
   Notify(edit.feature, "edit")
   return tags
@@ -102,13 +237,36 @@ function Store.Edit(feature, label, fn, opts)
   active[feature] = true
   local results = pack(pcall(fn))
   active[feature] = nil
-  Store.Finish(edit)
   if not results[1] then error(results[2], 0) end
+  Store.Finish(edit)
+  return unpack(results, 2, results.n)
+end
+
+-- Runs `fn` spanning multiple features as one atomic Undo entry.
+function Store.EditBatch(featureList, label, fn)
+  if not Helper.db or type(featureList) ~= "table" or #featureList == 0 then
+    return fn()
+  end
+  local entries, marked = {}, {}
+  for _, f in ipairs(featureList) do
+    if Helper.features[f] and not active[f] then
+      local sub = Store.Begin(f, label)
+      for _, e in ipairs(sub.entries) do entries[#entries + 1] = e end
+      active[f] = true
+      marked[#marked + 1] = f
+    end
+  end
+  if #marked == 0 then return fn() end
+  local edit = { feature = marked[1], label = label, entries = entries, isBatch = true }
+  local results = pack(pcall(fn))
+  for _, f in ipairs(marked) do active[f] = nil end
+  if not results[1] then error(results[2], 0) end
+  Store.Finish(edit)
   return unpack(results, 2, results.n)
 end
 
 -- Sets one pref as an edit, then lets the feature apply it.
-function Store.Set(feature, key, value, label)
+function Store.Set(feature, key, value, label, opts)
   local db = Helper.db and Helper.db[feature]
   if type(db) ~= "table" then return end
   local tags
@@ -118,7 +276,7 @@ function Store.Set(feature, key, value, label)
     db[key] = copy(value)
     tags = { [key] = true }
   else
-    local edit = Store.Begin(feature, label or key)
+    local edit = Store.Begin(feature, label or key, opts)
     db[key] = copy(value)
     tags = Store.Finish(edit)
   end
@@ -163,36 +321,30 @@ function Store.Apply(feature, changed, captured)
   if not ok then error(problem, 0) end
 end
 
--- Undoes edits. With `feature`, the last edit of that feature, or with `all` every edit of it since the settings
--- window opened; without, the last edit of any feature. Returns the tags that changed (nil when nothing was
--- undone), the feature and the edit's label.
-function Store.Undo(feature, all)
-  local picked = {}
-  for index = #history, 1, -1 do
-    local edit = history[index]
-    if all and index <= visitStart then break end
-    if not feature or edit.feature == feature then
-      picked[#picked + 1] = index
-      if not all then break end
-    end
-  end
+local function undoPicked(picked)
   if #picked == 0 then return nil end
   local target = history[picked[1]].feature
   local label = history[picked[1]].label
   local captured, changed, order = {}, {}, {}
+  local anyRestored = false
   for _, index in ipairs(picked) do -- (newest first; removing from the end keeps the other indexes right)
     local edit = table.remove(history, index)
-    local entryFeature = edit.feature
-    if not changed[entryFeature] then
-      local spec = Helper.features[entryFeature]
-      captured[entryFeature] = spec and spec.capture and spec.capture(Helper.db[entryFeature])
-      changed[entryFeature], order[#order + 1] = {}, entryFeature
-    end
+    if index <= visitStart then visitStart = math.max(0, visitStart - 1) end
     for _, entry in ipairs(edit.entries) do
-      if restore(entry.owner, entry.field, entry.before, entry.after, entry.atomic) then changed[entryFeature][entry.tag] = true end
+      local entryFeature = entry.feature or edit.feature
+      if not changed[entryFeature] then
+        local spec = Helper.features[entryFeature]
+        captured[entryFeature] = spec and spec.capture and spec.capture(Helper.db[entryFeature])
+        changed[entryFeature], order[#order + 1] = {}, entryFeature
+      end
+      if restore(entry.owner, entry.field, entry.before, entry.after, entry.atomic) then
+        changed[entryFeature][entry.tag] = true
+        anyRestored = true
+      end
     end
   end
   visitStart = math.min(visitStart, #history)
+  collapseNetZeroVisit()
   local problem
   for _, changedFeature in ipairs(order) do
     if next(changed[changedFeature]) then
@@ -202,7 +354,49 @@ function Store.Undo(feature, all)
     Notify(changedFeature, "undo")
   end
   if problem then error(problem, 0) end
-  return changed[target], target, label, changed
+  if not anyRestored then return nil, target, label, changed end
+  local primary = (changed[target] and next(changed[target])) and changed[target] or changed[order[1]]
+  return primary, target, label, changed
+end
+
+-- Undoes edits. With `feature`, the last edit of that feature, or with `all` every edit of it since the settings
+-- window opened; without, the last edit of any feature. Returns the tags that changed (nil when nothing was
+-- undone), the feature and the edit's label.
+function Store.Undo(feature, all)
+  local picked = {}
+  for index = #history, 1, -1 do
+    local edit = history[index]
+    if all and index <= visitStart then break end
+    local matches = (not feature) or (edit.feature == feature) or (edit.features and edit.features[feature] == true)
+    if matches then
+      picked[#picked + 1] = index
+      if not all then break end
+    end
+  end
+  return undoPicked(picked)
+end
+
+-- Surgically undoes a single history entry by index without touching newer unrelated changes.
+function Store.UndoAt(targetIndex)
+  if type(targetIndex) ~= "number" or not history[targetIndex] then return nil end
+  return undoPicked({ targetIndex })
+end
+
+-- Returns up to `limit` newest history records (newest first) for the Right-click Undo menu.
+function Store.Recent(limit)
+  local max = tonumber(limit) or 8
+  local out = {}
+  for i = #history, 1, -1 do
+    if #out >= max then break end
+    local edit = history[i]
+    out[#out + 1] = {
+      index = i,
+      feature = edit.feature,
+      label = edit.label,
+      inVisit = i > visitStart,
+    }
+  end
+  return out
 end
 
 -- All recorded edits: how many, the newest one's label and feature, and how many came since the window opened.
@@ -215,7 +409,7 @@ end
 function Store.Info(feature)
   local total, label, since = 0, nil, 0
   for index, edit in ipairs(history) do
-    if edit.feature == feature then
+    if edit.feature == feature or (edit.features and edit.features[feature] == true) then
       total, label = total + 1, edit.label
       if index > visitStart then since = since + 1 end
     end
@@ -225,6 +419,13 @@ end
 
 function Store.StartVisit()
   visitStart = #history
+  visitActive = true
+  visitHasReset = false
+  visitBaseline = {}
+end
+
+function Store.EnsureVisit()
+  if not visitActive then Store.StartVisit() end
 end
 
 -- Puts `feature`'s settings back to their defaults, as one edit Undo can take back. Lists the player made
@@ -234,12 +435,18 @@ function Store.Reset(feature)
   local spec, db = Helper.features[feature], Helper.db and Helper.db[feature]
   if not spec or not db then return nil end
   local edit = Store.Begin(feature, "Restore defaults")
-  for _, field in ipairs(spec.prefs) do
-    local default = spec.defaults and spec.defaults[field]
-    if type(default) ~= "table" and type(db[field]) ~= "table" and not (spec.noReset and spec.noReset[field]) then
-      db[field] = default
+  edit.isReset = true
+  active[feature] = true
+  local ok, err = pcall(function()
+    for _, field in ipairs(spec.prefs) do
+      local default = spec.defaults and spec.defaults[field]
+      if type(default) ~= "table" and type(db[field]) ~= "table" and not (spec.noReset and spec.noReset[field]) then
+        db[field] = default
+      end
     end
-  end
+  end)
+  active[feature] = nil
+  if not ok then error(err, 0) end
   local tags = Store.Finish(edit)
   if tags then Store.Apply(feature, tags) end
   return tags

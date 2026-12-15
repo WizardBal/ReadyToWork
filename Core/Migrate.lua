@@ -70,17 +70,20 @@ end
 -- Brings `db` up to the current schema. `fresh`: a new, empty table. Returns false (and touches nothing) when
 -- the table was written by a newer ReadyToWork whose shape this one can't know.
 function Helper.Migrate(db, fresh)
+  Helper.savedTooNew = nil
   if fresh then
     db.schema = Helper.SCHEMA
     return true
   end
-  local from = tonumber(db.schema) or 1
+  local raw = tonumber(db.schema)
+  local from = (raw and raw == raw and raw ~= math.huge and raw ~= -math.huge) and raw or 1
   if from > Helper.SCHEMA then
     Helper.savedTooNew = from
     return false
   end
+  from = math.max(1, math.floor(from))
   for version = from + 1, Helper.SCHEMA do
-    STEPS[version](db)
+    if STEPS[version] then STEPS[version](db) end
     db.schema = version
   end
   return true

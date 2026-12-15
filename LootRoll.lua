@@ -84,10 +84,6 @@ local BUTTON_STYLES = {
   },
 }
 
-local DISABLED_BG = { 0.10, 0.11, 0.13, 0.72 }
-local DISABLED_BORDER = { 0.30, 0.32, 0.36, 0.55 }
-local DISABLED_TEXT = { 0.48, 0.50, 0.54, 0.85 }
-
 local CHILD_BUTTON_KEYS = {
   "NeedButton", "GreedButton", "PassButton", "DisenchantButton", "TransmogButton",
   "IconFrame", "LootButtonContainer",
@@ -177,13 +173,14 @@ local function IsMe(name)
   local lower = name:lower()
   local you = (type(_G.YOU) == "string" and _G.YOU or "You"):lower()
   if lower == me or lower == you then return true end
+  if me:sub(1, #lower + 1) == lower .. "-" then return true end
   return lower:sub(1, #me + 1) == me .. "-"
 end
 
 local function ItemIDOf(link)
   link = Plain(link)
   if type(link) ~= "string" then return nil end
-  return tonumber(link:match("Hitem:(%d+)"))
+  return tonumber(link:match("[Hh]?item:(%d+)"))
 end
 
 local function QualityColor(quality)
@@ -198,33 +195,6 @@ local function QualityColor(quality)
     if ok and r and g and b then return r, g, b end
   end
   return 0.96, 0.97, 0.98
-end
-
-local function DisabledReasonText(reason)
-  local r = tonumber(Plain(reason))
-  if r and r > 0 and _G then
-    local native = Plain(_G["LOOT_ROLL_INELIGIBLE_REASON" .. tostring(r)])
-    if type(native) == "string" and native ~= "" then
-      return native
-    end
-  end
-  local E = Enum and Enum.LootRollDisabledReason
-  if r == (E and E.NotAllowed or 1) then
-    return "Your class or spec cannot roll Need on this item."
-  elseif r == (E and E.UniqueRestriction or 2) then
-    return "You already have the maximum amount of this unique item."
-  elseif r == (E and E.NotDisenchantable or 3) then
-    return "This item cannot be disenchanted."
-  elseif r == (E and E.InsufficientEnchantSkill or 4) then
-    return "Your Enchanting skill is too low."
-  elseif r == (E and E.GreedOnly or 5) then
-    return "This item is Greed only."
-  elseif r == (E and E.HasBetterExactItem or 6) then
-    return "You already own a better version of this item."
-  elseif r == (E and E.MissingProfession or 7) then
-    return "You do not have the required profession for this item."
-  end
-  return "You cannot select this roll option."
 end
 
 local function FormatCountdown(sec)
@@ -255,19 +225,13 @@ end
 
 local function ReadRollItemInfo(rollID)
   if type(GetLootRollItemInfo) ~= "function" then return nil end
-  local ok, texture, name, count, quality, bop, canNeed, canGreed, arg8, arg9, arg10 =
+  local ok, texture, name, count, quality, bop, canNeed, canGreed =
     pcall(GetLootRollItemInfo, rollID)
   if not ok then return nil end
-  texture, name, count, quality, bop, canNeed, canGreed, arg8, arg9, arg10 =
+  texture, name, count, quality, bop, canNeed, canGreed =
     Plain(texture), Plain(name), Plain(count), Plain(quality), Plain(bop),
-    Plain(canNeed), Plain(canGreed), Plain(arg8), Plain(arg9), Plain(arg10)
+    Plain(canNeed), Plain(canGreed)
   if name == nil and texture == nil then return nil end
-  local reasonNeed, reasonGreed
-  if type(arg8) == "number" then
-    reasonNeed, reasonGreed = arg8, arg9
-  else
-    reasonNeed, reasonGreed = arg9, arg10
-  end
   return {
     texture = texture or FALLBACK_ICON,
     name = (type(name) == "string" and name ~= "") and name or "Unknown Item",
@@ -276,8 +240,6 @@ local function ReadRollItemInfo(rollID)
     bop = bop == true or bop == 1,
     canNeed = canNeed == true or canNeed == 1,
     canGreed = canGreed == true or canGreed == 1,
-    reasonNeed = tonumber(reasonNeed) or 0,
-    reasonGreed = tonumber(reasonGreed) or 0,
   }
 end
 
@@ -421,13 +383,15 @@ local function SyncBlizzardContainer()
     if GroupLootContainer.EnableMouse and not IsProtectedInCombat(GroupLootContainer) then
       pcall(GroupLootContainer.EnableMouse, GroupLootContainer, false)
     end
-    if not IsProtectedInCombat(GroupLootContainer) and GroupLootContainer.Hide then
+    if not (InCombatLockdown and InCombatLockdown()) and not IsProtectedInCombat(GroupLootContainer) and GroupLootContainer.Hide then
       pcall(GroupLootContainer.Hide, GroupLootContainer)
     end
   end
 end
 
 local function RemoveFromBlizzContainer(frame)
+  if InCombatLockdown and InCombatLockdown() then return end
+  if IsProtectedInCombat(GroupLootContainer) or IsProtectedInCombat(frame) then return end
   if type(GroupLootContainer_RemoveFrame) == "function" and GroupLootContainer then
     pcall(GroupLootContainer_RemoveFrame, GroupLootContainer, frame)
   end
@@ -587,6 +551,9 @@ local function EnsureHistoryTable()
       startedAt = h.startedAt or Now(),
       items = h.items,
     }
+  elseif h.runId and type(h.runs[1]) == "table" and h.runs[1].id == h.runId and h.runs[1].items ~= h.items then
+    -- SavedVariables serialization splits aliased tables on /reload: re-link active run so live updates appear.
+    h.runs[1].items = h.items
   end
   return h
 end
@@ -694,7 +661,7 @@ local function FindHistoryByRollID(rollID)
   end
 end
 
-local function FindHistoryForChat(link, preferUnresolved)
+local function FindHistoryForChat(link, preferUnresolved, lootHistoryID)
   local h = EnsureHistoryTable()
   if not h or #h.items == 0 then return nil end
   local key = Helper.ItemLinkKey and Helper.ItemLinkKey(link) or nil
@@ -706,10 +673,19 @@ local function FindHistoryForChat(link, preferUnresolved)
     end
     return id ~= nil and entry.itemID == id
   end
+  if lootHistoryID then
+    for i = #h.items, 1, -1 do
+      local entry = h.items[i]
+      if entry.lootHistoryID == lootHistoryID and matches(entry) then return entry end
+    end
+  end
   if preferUnresolved ~= false then
     for i = 1, #h.items do
       local entry = h.items[i]
-      if not entry.resolved and matches(entry) then return entry end
+      if not entry.resolved and matches(entry) and (not lootHistoryID or not entry.lootHistoryID) then
+        if lootHistoryID then entry.lootHistoryID = lootHistoryID end
+        return entry
+      end
     end
   end
   local now = Now()
@@ -811,6 +787,7 @@ local function MatchPattern(p, text)
   if #caps == 0 then
     local clean = stripped
       :gsub("|Hplayer:[^|]*|h%[?([^%]|]*)%]?|h", "%1")
+      :gsub("|cn[^:]+:([^|]*)|r", "%1")
       :gsub("|c%x%x%x%x%x%x%x%x([^|]*)|r", "%1")
     caps = { clean:match(p.pattern) }
   end
@@ -820,6 +797,7 @@ local function MatchPattern(p, text)
     local v = caps[k]
     if type(v) == "string" and not v:find("|Hitem:", 1, true) then
       v = v:gsub("|Hplayer:[^|]*|h%[?([^%]|]*)%]?|h", "%1")
+        :gsub("|cn[^:]+:", "")
         :gsub("|c%x%x%x%x%x%x%x%x", "")
         :gsub("|r", "")
     end
@@ -850,28 +828,32 @@ local function Patterns()
     needSelf = MakePattern(LootFormat(_G.LOOT_ROLL_NEED_SELF)),
     greedSelf = MakePattern(LootFormat(_G.LOOT_ROLL_GREED_SELF)),
     passSelf = MakePattern(LootFormat(_G.LOOT_ROLL_PASSED_SELF)),
+    passSelfAuto = MakePattern(LootFormat(_G.LOOT_ROLL_PASSED_SELF_AUTO)),
     passAuto = MakePattern(LootFormat(_G.LOOT_ROLL_PASSED_AUTO)),
     passAutoF = MakePattern(LootFormat(_G.LOOT_ROLL_PASSED_AUTO_FEMALE)),
+    deSelf = MakePattern(LootFormat(_G.LOOT_ROLL_DISENCHANT_SELF)),
+    deOther = MakePattern(LootFormat(_G.LOOT_ROLL_DISENCHANT)),
     needOther = MakePattern(LootFormat(_G.LOOT_ROLL_NEED)),
     greedOther = MakePattern(LootFormat(_G.LOOT_ROLL_GREED)),
     passOther = MakePattern(LootFormat(_G.LOOT_ROLL_PASSED)),
     rolledNeed = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_NEED)),
     rolledNeedBonus = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_NEED_ROLE_BONUS)),
     rolledGreed = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_GREED)),
+    rolledDE = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_DE)),
     youWon = MakePattern(LootFormat(_G.LOOT_ROLL_YOU_WON)),
     won = MakePattern(LootFormat(_G.LOOT_ROLL_WON)),
     allPassed = MakePattern(LootFormat(_G.LOOT_ROLL_ALL_PASSED)),
     reset = MakePattern(_G.INSTANCE_RESET_SUCCESS or "%s has been reset."),
     noSpam = {},
   }
-  for _, kind in ipairs({ "NEED", "GREED" }) do
+  for _, kind in ipairs({ "NEED", "GREED", "DE" }) do
     for _, who in ipairs({ "YOU_WON", "WON" }) do
       local pat = MakePattern(LootFormat(_G["LOOT_ROLL_" .. who .. "_NO_SPAM_" .. kind]))
       if pat then
         patterns.noSpam[#patterns.noSpam + 1] = {
           p = pat,
           me = (who == "YOU_WON"),
-          kind = kind:lower(),
+          kind = (kind == "DE") and "disenchant" or kind:lower(),
         }
       end
     end
@@ -886,13 +868,14 @@ local function OnLootChat(text)
   text = Plain(text)
   if type(text) ~= "string" or text == "" then return end
   local p = Patterns()
+  local lhID = tonumber(text:match("|HlootHistory:(%d+)|h"))
 
   for _, ns in ipairs(p.noSpam) do
     local a = MatchPattern(ns.p, text)
     if a then
       local link, num, name = ExtractRollArgs(a)
       if ns.me or not name then name = PlayerName() end
-      local entry = link and FindHistoryForChat(link, true)
+      local entry = link and FindHistoryForChat(link, true, lhID)
       if entry then
         UpsertPartyRoll(entry, name, ns.kind, num, ns.me)
         entry.winner = ns.me and PlayerName() or name
@@ -909,7 +892,7 @@ local function OnLootChat(text)
   local a = MatchPattern(p.youWon, text)
   if a then
     local link = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry then
       entry.winner = PlayerName()
       entry.winnerIsMe = true
@@ -924,7 +907,7 @@ local function OnLootChat(text)
   a = MatchPattern(p.won, text)
   if a then
     local link, _, name = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then
       entry.winner = IsMe(name) and PlayerName() or name
       entry.winnerIsMe = IsMe(name)
@@ -944,7 +927,7 @@ local function OnLootChat(text)
   a = MatchPattern(p.allPassed, text)
   if a then
     local link = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry then
       entry.allPassed = true
       entry.resolved = true
@@ -956,7 +939,7 @@ local function OnLootChat(text)
   a = MatchPattern(p.rolledNeed, text) or MatchPattern(p.rolledNeedBonus, text)
   if a then
     local link, num, name = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "need", num) end
     return
   end
@@ -964,15 +947,23 @@ local function OnLootChat(text)
   a = MatchPattern(p.rolledGreed, text)
   if a then
     local link, num, name = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "greed", num) end
+    return
+  end
+
+  a = MatchPattern(p.rolledDE, text)
+  if a then
+    local link, num, name = ExtractRollArgs(a)
+    local entry = link and FindHistoryForChat(link, true, lhID)
+    if entry and name then UpsertPartyRoll(entry, name, "disenchant", num) end
     return
   end
 
   a = MatchPattern(p.needSelf, text)
   if a then
     local link = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry then UpsertPartyRoll(entry, PlayerName(), "need", nil, true) end
     return
   end
@@ -980,7 +971,7 @@ local function OnLootChat(text)
   a = MatchPattern(p.greedSelf, text)
   if a then
     local link = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry then UpsertPartyRoll(entry, PlayerName(), "greed", nil, true) end
     return
   end
@@ -988,15 +979,31 @@ local function OnLootChat(text)
   a = MatchPattern(p.passSelf, text)
   if a then
     local link = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry then UpsertPartyRoll(entry, PlayerName(), "pass", nil, true) end
+    return
+  end
+
+  a = MatchPattern(p.passSelfAuto, text)
+  if a then
+    local link = ExtractRollArgs(a)
+    local entry = link and FindHistoryForChat(link, true, lhID)
+    if entry then UpsertPartyRoll(entry, PlayerName(), "autopass", nil, true) end
+    return
+  end
+
+  a = MatchPattern(p.deSelf, text)
+  if a then
+    local link = ExtractRollArgs(a)
+    local entry = link and FindHistoryForChat(link, true, lhID)
+    if entry then UpsertPartyRoll(entry, PlayerName(), "disenchant", nil, true) end
     return
   end
 
   a = MatchPattern(p.passAuto, text) or MatchPattern(p.passAutoF, text)
   if a then
     local link, _, name = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry then
       if not name or IsMe(name) then
         UpsertPartyRoll(entry, PlayerName(), "autopass", nil, true)
@@ -1010,7 +1017,7 @@ local function OnLootChat(text)
   a = MatchPattern(p.needOther, text)
   if a then
     local link, _, name = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "need") end
     return
   end
@@ -1018,15 +1025,23 @@ local function OnLootChat(text)
   a = MatchPattern(p.greedOther, text)
   if a then
     local link, _, name = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "greed") end
+    return
+  end
+
+  a = MatchPattern(p.deOther, text)
+  if a then
+    local link, _, name = ExtractRollArgs(a)
+    local entry = link and FindHistoryForChat(link, true, lhID)
+    if entry and name then UpsertPartyRoll(entry, name, "disenchant") end
     return
   end
 
   a = MatchPattern(p.passOther, text)
   if a then
     local link, _, name = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true)
+    local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "pass") end
   end
 end
@@ -1530,15 +1545,22 @@ function LootRoll.SetBind(kind, combo)
     local ok, act = pcall(GetBindingAction, combo)
     prevAction = ok and Plain(act) or nil
   end
+  local oldK1, oldK2
   if type(GetBindingKey) == "function" then
     local ok, k1, k2 = pcall(GetBindingKey, cmd)
     if ok then
-      if type(k1) == "string" and k1 ~= "" then pcall(SetBinding, k1) end
-      if type(k2) == "string" and k2 ~= "" then pcall(SetBinding, k2) end
+      oldK1 = (type(k1) == "string" and k1 ~= "") and k1 or nil
+      oldK2 = (type(k2) == "string" and k2 ~= "") and k2 or nil
+      if oldK1 then pcall(SetBinding, oldK1) end
+      if oldK2 then pcall(SetBinding, oldK2) end
     end
   end
-  local okSet = pcall(SetBinding, combo, cmd)
-  if not okSet then return false end
+  local okSet, bound = pcall(SetBinding, combo, cmd)
+  if not okSet or bound == false then
+    if oldK1 then pcall(SetBinding, oldK1, cmd) end
+    if oldK2 then pcall(SetBinding, oldK2, cmd) end
+    return false
+  end
   SaveCurrentBindings()
   if type(prevAction) == "string" and prevAction ~= "" and prevAction ~= cmd then
     Helper.Print(("Bound %s to Loot roll: %s (replaced %s).")
@@ -1612,9 +1634,7 @@ local function PaintActionButton(btn, hovered)
   local hc = IsHighContrast()
   local W = Helper.Widgets
   local bgColor, borderColor, textColor
-  if btn.disabled then
-    bgColor, borderColor, textColor = DISABLED_BG, DISABLED_BORDER, DISABLED_TEXT
-  elseif hc then
+  if hc then
     bgColor = hovered and style.bgHover or style.bg
     borderColor = style.border
     textColor = style.text
@@ -1642,9 +1662,7 @@ local function PaintActionButton(btn, hovered)
 end
 
 local function SyncButtonAlpha(btn, roll)
-  if btn.disabled then
-    btn:SetAlpha(0.35)
-  elseif IsInClickGrace(roll) then
+  if IsInClickGrace(roll) then
     btn:SetAlpha(0.55)
   else
     btn:SetAlpha(1)
@@ -1694,15 +1712,6 @@ local function BuildActionButton(card, kind)
   btn.keyText:Hide()
 
   btn:SetScript("OnEnter", function(self)
-    if self.disabled then
-      if GameTooltip and self.disabledReason then
-        GameTooltip:SetOwner(self, "ANCHOR_TOP")
-        GameTooltip:SetText(style.label .. " unavailable", 0.95, 0.44, 0.46)
-        GameTooltip:AddLine(self.disabledReason, 1, 1, 1, true)
-        GameTooltip:Show()
-      end
-      return
-    end
     PaintActionButton(self, true)
     if GameTooltip then
       GameTooltip:SetOwner(self, "ANCHOR_TOP")
@@ -1734,8 +1743,8 @@ local function BuildActionButton(card, kind)
       GameTooltip:Hide()
     end
   end)
-  btn:SetScript("OnClick", function(self)
-    if self.disabled or not card.roll then return end
+  btn:SetScript("OnClick", function()
+    if not card.roll then return end
     local roll = card.roll
     if IsInClickGrace(roll) then return end
     if roll.preview then
@@ -1756,11 +1765,12 @@ local function BuildActionButton(card, kind)
   return btn
 end
 
-local function SetButtonEnabled(btn, enabled, reasonCode, roll)
-  btn.disabled = not enabled
-  btn.disabledReason = not enabled and DisabledReasonText(reasonCode) or nil
-  if btn.SetEnabled then pcall(btn.SetEnabled, btn, true) end -- keep mouseover tooltip active when disabled
-  if btn.icon.SetDesaturated then pcall(btn.icon.SetDesaturated, btn.icon, not enabled) end
+-- ReadyToWork never disables or blocks manual Need/Greed/Pass rolls; WoW itself owns roll eligibility.
+local function ResetActionButton(btn, roll)
+  btn.disabled = false
+  btn.disabledReason = nil
+  if btn.SetEnabled then pcall(btn.SetEnabled, btn, true) end
+  if btn.icon.SetDesaturated then pcall(btn.icon.SetDesaturated, btn.icon, false) end
   PaintActionButton(btn, false)
   SyncButtonAlpha(btn, roll)
 end
@@ -1801,17 +1811,23 @@ local function EnsureAnchor()
   return anchor
 end
 
-local function ForwardDragStart()
+local function ForwardDragStart(card)
   if not anchor then return end
   if Helper.Frames and Helper.Frames.CanChange and not Helper.Frames.CanChange("lootRoll") then return end
+  if IsProtectedInCombat(anchor) then return end
   anchor.moving = true
+  anchor.dragCard = card
   anchor:StartMoving()
 end
 
-local function ForwardDragStop(savePos)
+local function ForwardDragStop(savePos, card)
   if not anchor or not anchor.moving then return end
+  if card ~= nil and anchor.dragCard ~= nil and anchor.dragCard ~= card then return end
   anchor.moving = nil
-  anchor:StopMovingOrSizing()
+  anchor.dragCard = nil
+  if not IsProtectedInCombat(anchor) then
+    anchor:StopMovingOrSizing()
+  end
   if savePos ~= false and Helper.Frames and Helper.Frames.Save and anchor.GetPoint then
     local point, _, relPoint, x, y = anchor:GetPoint(1)
     if point then Helper.Frames.Save("lootRoll", point, relPoint, x, y) end
@@ -1876,9 +1892,17 @@ local function GetCard(index)
   local card = CreateFrame("Frame", "ReadyToWorkLootRollCard" .. index, anchor)
   card:EnableMouse(true)
   card:RegisterForDrag("LeftButton")
-  card:SetScript("OnDragStart", ForwardDragStart)
-  card:SetScript("OnDragStop", function() ForwardDragStop(true) end)
-  card:SetScript("OnHide", function() ForwardDragStop(false) end)
+  card:SetScript("OnDragStart", function(self) ForwardDragStart(self) end)
+  card:SetScript("OnDragStop", function(self) ForwardDragStop(true, self) end)
+  card:SetScript("OnHide", function(self) ForwardDragStop(false, self) end)
+  if card.EnableMouseWheel then card:EnableMouseWheel(true) end
+  card:SetScript("OnMouseWheel", function(_, delta)
+    if type(IsAltKeyDown) == "function" and IsAltKeyDown() and Helper.Frames and Helper.Frames.SetScale then
+      if not Helper.Frames.CanChange or Helper.Frames.CanChange("lootRoll") then
+        Helper.Frames.SetScale("lootRoll", Helper.Frames.Scale("lootRoll") + delta * 0.05)
+      end
+    end
+  end)
 
   if W and W.Shadow then
     W.Shadow(card, 14, 0.55)
@@ -2475,9 +2499,9 @@ local function PopulateCard(card, roll, m, queueIndex, queueTotal)
   LayoutActionButtonInternals(card.greedBtn, m, showKeys, greedKey)
   LayoutActionButtonInternals(card.passBtn, m, showKeys, passKey)
 
-  SetButtonEnabled(card.needBtn, roll.canNeed == true, roll.reasonNeed, roll)
-  SetButtonEnabled(card.greedBtn, roll.canGreed == true, roll.reasonGreed, roll)
-  SetButtonEnabled(card.passBtn, true, 0, roll)
+  ResetActionButton(card.needBtn, roll)
+  ResetActionButton(card.greedBtn, roll)
+  ResetActionButton(card.passBtn, roll)
 
   local leftMs
   if roll.preview then
@@ -2501,9 +2525,11 @@ local function IsConfirmPopupVisible(rollID)
   local findVis = _G and _G.StaticPopup_FindVisible
   if type(findVis) == "function" then
     return Read(findVis, "CONFIRM_LOOT_ROLL", rollID) ~= nil
+      or Read(findVis, "CONFIRM_DISENCHANT_ROLL", rollID) ~= nil
   end
   if type(StaticPopup_Visible) == "function" then
     return Read(StaticPopup_Visible, "CONFIRM_LOOT_ROLL") ~= nil
+      or Read(StaticPopup_Visible, "CONFIRM_DISENCHANT_ROLL") ~= nil
   end
   return false
 end
@@ -2714,8 +2740,6 @@ local function IngestRoll(rollID, eventRollTime)
         bop = info.bop,
         canNeed = info.canNeed,
         canGreed = info.canGreed,
-        reasonNeed = info.reasonNeed,
-        reasonGreed = info.reasonGreed,
         link = link,
         itemID = itemID,
         subline = ItemSubline(link, info.bop),
@@ -2754,8 +2778,6 @@ local function IngestRoll(rollID, eventRollTime)
     existing.bop = info.bop
     existing.canNeed = info.canNeed
     existing.canGreed = info.canGreed
-    existing.reasonNeed = info.reasonNeed
-    existing.reasonGreed = info.reasonGreed
     existing.link = link or existing.link
     existing.subline = ItemSubline(existing.link, existing.bop)
   else
@@ -2772,8 +2794,6 @@ local function IngestRoll(rollID, eventRollTime)
       bop = info.bop,
       canNeed = info.canNeed,
       canGreed = info.canGreed,
-      reasonNeed = info.reasonNeed,
-      reasonGreed = info.reasonGreed,
       link = link,
       itemID = itemID,
       subline = subline,
@@ -2865,6 +2885,15 @@ local function ReleaseAllToBlizzard()
   containerSuppressed = false
   RestoreContainerMouse()
   RestoreFallbackFrames()
+  local maxFrames = tonumber(NUM_GROUP_LOOT_FRAMES) or 4
+  for i = 1, maxFrames do
+    local frame = _G["GroupLootFrame" .. i]
+    if frame and not (frame.IsForbidden and frame:IsForbidden()) and not IsProtectedInCombat(frame) then
+      if frame.SetAlpha then pcall(frame.SetAlpha, frame, 1) end
+      if frame.EnableMouse then pcall(frame.EnableMouse, frame, true) end
+      SetChildrenMouse(frame, true)
+    end
+  end
   LayoutCards()
   local reopenFn = (type(GroupLootContainer_AddRoll) == "function" and GroupLootContainer_AddRoll)
     or (type(GroupLootContainer_OpenNewFrame) == "function" and GroupLootContainer_OpenNewFrame)
@@ -2902,6 +2931,9 @@ function LootRoll.ActiveCount()
   return #activeRolls
 end
 
+local lastKeyRollAt = 0
+local lastKeyRollID = nil
+
 function LootRoll.RollNext(kind)
   local style = BUTTON_STYLES[kind]
   if not style then return false end
@@ -2910,30 +2942,19 @@ function LootRoll.RollNext(kind)
   local roll = queue[1]
   if not roll then return false end
 
-  if kind == "need" and roll.canNeed ~= true then
-    local msg = "Need unavailable: " .. DisabledReasonText(roll.reasonNeed)
-    if UIErrorsFrame and type(UIErrorsFrame.AddMessage) == "function" then
-      pcall(UIErrorsFrame.AddMessage, UIErrorsFrame, msg, 1, 0.25, 0.25)
-    end
-    if type(PlaySound) == "function" and SOUNDKIT and SOUNDKIT.IG_QUEST_LOG_ABANDON_QUEST then
-      pcall(PlaySound, SOUNDKIT.IG_QUEST_LOG_ABANDON_QUEST)
-    end
-    return false
-  end
-  if kind == "greed" and roll.canGreed ~= true then
-    local msg = "Greed unavailable: " .. DisabledReasonText(roll.reasonGreed)
-    if UIErrorsFrame and type(UIErrorsFrame.AddMessage) == "function" then
-      pcall(UIErrorsFrame.AddMessage, UIErrorsFrame, msg, 1, 0.25, 0.25)
-    end
-    if type(PlaySound) == "function" and SOUNDKIT and SOUNDKIT.IG_QUEST_LOG_ABANDON_QUEST then
-      pcall(PlaySound, SOUNDKIT.IG_QUEST_LOG_ABANDON_QUEST)
-    end
-    return false
-  end
   if isPreview then
     DismissPreview(roll.rollID)
     return true
   end
+
+  local now = Clock()
+  local dt = now - lastKeyRollAt
+  if ClickGraceOn() and lastKeyRollID ~= nil and roll.rollID ~= lastKeyRollID
+      and dt > 0 and dt < CLICK_GRACE_SEC then
+    return false
+  end
+  lastKeyRollAt = now
+  lastKeyRollID = roll.rollID
 
   if kind == "pass" then
     roll.confirming = nil
@@ -2983,7 +3004,6 @@ local function FillPreviewSamples()
       name = "Tunic of Westfall",
       count = 1, quality = 3, bop = true,
       canNeed = true, canGreed = true,
-      reasonNeed = 0, reasonGreed = 0,
       subline = "Leather  ·  Chest  ·  Bind on Pickup",
       durationMs = 60000, endClock = now + 60,
     },
@@ -2992,8 +3012,7 @@ local function FillPreviewSamples()
       texture = "Interface\\Icons\\INV_Sword_04",
       name = "Cruel Barb",
       count = 1, quality = 3, bop = true,
-      canNeed = false, canGreed = true,
-      reasonNeed = 1, reasonGreed = 0,
+      canNeed = true, canGreed = true,
       subline = "Sword  ·  One-Hand  ·  Bind on Pickup",
       durationMs = 60000, endClock = now + 52,
     },
@@ -3003,7 +3022,6 @@ local function FillPreviewSamples()
       name = "Lavishly Jeweled Ring",
       count = 1, quality = 3, bop = true,
       canNeed = true, canGreed = true,
-      reasonNeed = 0, reasonGreed = 0,
       subline = "Finger  ·  Bind on Pickup",
       durationMs = 60000, endClock = now + 44,
     },
@@ -3013,7 +3031,6 @@ local function FillPreviewSamples()
       name = "Pattern: Deviate Scale Belt",
       count = 1, quality = 2, bop = false,
       canNeed = true, canGreed = true,
-      reasonNeed = 0, reasonGreed = 0,
       subline = "Leatherworking",
       durationMs = 60000, endClock = now + 38,
     },
@@ -3023,7 +3040,8 @@ end
 SetPref = function(key, value, label)
   if not settings then return end
   if Helper.Store and type(Helper.Store.Set) == "function" then
-    Helper.Store.Set("lootRoll", key, value, label)
+    local opts = (key == "buttonSize" or key == "maxVisible") and { coalesceKey = "lootRoll:" .. key } or nil
+    Helper.Store.Set("lootRoll", key, value, label, opts)
   else
     settings[key] = value
   end
@@ -3048,7 +3066,7 @@ local function MakePreviewButton(parent, text, style, w, h)
   return b
 end
 
-local function MakePreviewSlider(parent, labelText, low, high, step, onChange)
+local function MakePreviewSlider(parent, labelText, low, high, step, onChange, defaultVal)
   local W = Helper.Widgets
   local holder = CreateFrame("Frame", nil, parent)
   holder:SetHeight(42)
@@ -3069,6 +3087,7 @@ local function MakePreviewSlider(parent, labelText, low, high, step, onChange)
   s:SetMinMaxValues(low, high)
   if s.SetValueStep then s:SetValueStep(step) end
   if s.SetObeyStepOnDrag then s:SetObeyStepOnDrag(true) end
+  if s.EnableMouseWheel then s:EnableMouseWheel(true) end
 
   local rail = s:CreateTexture(nil, "BACKGROUND")
   rail:SetPoint("LEFT", 6, 0); rail:SetPoint("RIGHT", -6, 0); rail:SetHeight(6)
@@ -3100,12 +3119,30 @@ local function MakePreviewSlider(parent, labelText, low, high, step, onChange)
   fill:SetPoint("RIGHT", thumb, "CENTER")
   fill:SetHeight(6)
 
+  local function applyPreviewVal(raw)
+    local v = tonumber(raw)
+    if not v then return end
+    local snapped = math.max(low, math.min(high, low + math.floor(((v - low) / step) + 0.5) * step))
+    s:SetValue(snapped)
+    onChange(snapped)
+  end
+
   s:SetScript("OnValueChanged", function(_, raw)
     if syncingBar then return end
     local v = tonumber(raw)
     if not v then return end
     local snapped = math.max(low, math.min(high, low + math.floor(((v - low) / step) + 0.5) * step))
     onChange(snapped)
+  end)
+  s:SetScript("OnMouseWheel", function(self, delta)
+    if type(delta) ~= "number" or delta == 0 then return end
+    local cur = tonumber(self:GetValue()) or low
+    applyPreviewVal(cur + (delta > 0 and step or -step))
+  end)
+  s:SetScript("OnMouseUp", function(_, key)
+    if key == "RightButton" and defaultVal ~= nil then
+      applyPreviewVal(defaultVal)
+    end
   end)
 
   holder.slider = s
@@ -3227,7 +3264,7 @@ local function EnsurePreviewBar()
       SetPref("buttonSize", val, "Roll button size")
     end
     if previewBar then previewBar.sizeSlider.valueText:SetText(("%dpx"):format(val)) end
-  end)
+  end, 48)
   sizeSlider:SetPoint("BOTTOMLEFT", 16, 12)
   sizeSlider:SetWidth(292)
   bar.sizeSlider = sizeSlider
@@ -3237,7 +3274,7 @@ local function EnsurePreviewBar()
       SetPref("maxVisible", val, "Visible roll cards")
     end
     if previewBar then previewBar.maxSlider.valueText:SetText(tostring(val)) end
-  end)
+  end, 3)
   maxSlider:SetPoint("BOTTOMRIGHT", -16, 12)
   maxSlider:SetWidth(292)
   bar.maxSlider = maxSlider
@@ -3508,6 +3545,18 @@ local function EnsureRulesManager()
   win:SetToplevel(true)
   win:SetFrameLevel(20)
   win:EnableMouse(true)
+  if win.EnableMouseWheel then win:EnableMouseWheel(true) end
+  win:SetScript("OnMouseWheel", function(_, delta)
+    if type(delta) ~= "number" or delta == 0 then return end
+    local step = (type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true) and 5 or 1
+    local totalPages = math.max(1, math.ceil(#rulesCurrentMatches / RULES_PAGE_SIZE))
+    local nextPage = delta < 0 and math.min(totalPages, rulesPage + step) or math.max(1, rulesPage - step)
+    if nextPage ~= rulesPage then
+      rulesPage = nextPage
+      rulesConfirmClear = false
+      RefreshRulesManagerUI()
+    end
+  end)
   win:SetMovable(true)
   win:SetClampedToScreen(true)
   win:RegisterForDrag("LeftButton")
@@ -3519,14 +3568,47 @@ local function EnsureRulesManager()
   win:SetScript("OnDragStop", function(self)
     if not self.moving then return end
     self.moving = nil
-    self:StopMovingOrSizing()
+    if not IsProtectedInCombat(self) then self:StopMovingOrSizing() end
   end)
   win:SetScript("OnHide", function(self)
     if self.moving then
       self.moving = nil
-      self:StopMovingOrSizing()
+      if not IsProtectedInCombat(self) then self:StopMovingOrSizing() end
     end
     rulesConfirmClear = false
+    local explicit = self._explicitClose
+    self._explicitClose = nil
+    local closedAt = Clock()
+    if not explicit and (rulesSearch or "") ~= "" then
+      local keepOver = self._openedOverSettings
+      rulesSearch = ""
+      rulesPage = 1
+      if win.searchBox and win.searchBox.SetText then win.searchBox:SetText("") end
+      if C_Timer and C_Timer.After then
+        C_Timer.After(0, function()
+          local sw = _G.ReadyToWorkSettingsWindow
+          if keepOver and sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
+            if Helper.OpenSettings then Helper.OpenSettings() end
+          end
+          self._openedOverSettings = keepOver
+          self:Show()
+          if self.Raise then self:Raise() end
+          RefreshRulesManagerUI()
+        end)
+      end
+      return
+    end
+    if self._openedOverSettings then
+      self._openedOverSettings = nil
+      if C_Timer and C_Timer.After then
+        C_Timer.After(0, function()
+          local sw = _G.ReadyToWorkSettingsWindow
+          if sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
+            if Helper.OpenSettings then Helper.OpenSettings() end
+          end
+        end)
+      end
+    end
   end)
 
   if W and W.Shadow then W.Shadow(win, 18, 0.58) end
@@ -3552,7 +3634,7 @@ local function EnsureRulesManager()
 
   local closeBtn = MakeMgrButton(win, "X", nil, 26, 26)
   closeBtn:SetPoint("TOPRIGHT", -14, -14)
-  closeBtn:SetScript("OnClick", function() win:Hide() end)
+  closeBtn:SetScript("OnClick", function() win._explicitClose = true; win:Hide() end)
   win.closeBtn = closeBtn
 
   win.title = (W and W.Font) and W.Font(win, "h1") or win:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
@@ -3577,6 +3659,21 @@ local function EnsureRulesManager()
   hdrLine:SetHeight(1)
 
   -- Row 1: Search box + All / Greed / Pass filter pills
+  local function cycleRulesPill(_, delta)
+    if type(delta) ~= "number" or delta == 0 then return end
+    local order = { "all", "greed", "pass" }
+    local idx = 1
+    for i = 1, #order do if order[i] == rulesFilter then idx = i; break end end
+    local nextIdx = math.max(1, math.min(#order, idx + (delta < 0 and 1 or -1)))
+    if nextIdx ~= idx or rulesPicker ~= nil then
+      rulesPicker = nil
+      rulesFilter = order[nextIdx]
+      rulesPage = 1
+      rulesConfirmClear = false
+      RefreshRulesManagerUI()
+    end
+  end
+
   win.passPill = MakeMgrButton(win, "Pass (0)", nil, 78, 28)
   win.passPill:SetPoint("TOPRIGHT", -16, -64)
   win.passPill:SetScript("OnClick", function()
@@ -3597,6 +3694,11 @@ local function EnsureRulesManager()
     rulesPicker = nil; rulesFilter = "all"; rulesPage = 1; rulesConfirmClear = false
     RefreshRulesManagerUI()
   end)
+
+  for _, pill in ipairs({ win.allPill, win.greedPill, win.passPill }) do
+    if pill.EnableMouseWheel then pill:EnableMouseWheel(true) end
+    pill:SetScript("OnMouseWheel", cycleRulesPill)
+  end
 
   local searchBox
   if W and W.Input then
@@ -3666,13 +3768,16 @@ local function EnsureRulesManager()
   drop.label:SetHeight(16)
   drop.label:SetJustifyH("LEFT")
   if drop.label.SetWordWrap then drop.label:SetWordWrap(false) end
-  drop.label:SetText("Drop a bag item here to add Auto-Greed")
-  drop:SetScript("OnReceiveDrag", function()
-    if LootRoll.DropBagItem("greed") then RefreshRulesManagerUI() end
+  drop.label:SetText("Drop a bag item here — or Alt-click items in bags")
+  drop:SetScript("OnReceiveDrag", function(self)
+    self._lastDropAt = Clock()
+    LootRoll.DropBagItem("greed")
   end)
-  drop:SetScript("OnClick", function()
-    if GetCursorInfo and GetCursorInfo() == "item" and LootRoll.DropBagItem("greed") then
-      RefreshRulesManagerUI()
+  drop:SetScript("OnClick", function(self)
+    if self._lastDropAt and (Clock() - self._lastDropAt) < 0.15 then return end
+    if GetCursorInfo and GetCursorInfo() == "item" then
+      self._lastDropAt = Clock()
+      LootRoll.DropBagItem("greed")
     end
   end)
   win.dropZone = drop
@@ -3680,12 +3785,37 @@ local function EnsureRulesManager()
   -- Main list: strictly 10 pre-allocated pooled rows (O(1) widgets for any number of rules!)
   win.rows = {}
   for i = 1, RULES_PAGE_SIZE do
-    local row = CreateFrame("Frame", nil, win)
+    local row = CreateFrame("Button", nil, win)
+    if row.RegisterForClicks then row:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
     local rowTop = -136 - (i - 1) * 36
     row:SetPoint("TOPLEFT", 16, rowTop)
     row:SetPoint("TOPRIGHT", -16, rowTop)
     row:SetHeight(36)
     row:EnableMouse(true)
+    row:SetScript("OnClick", function(self, mouseBtn)
+      local rec = self.record
+      if not rec then return end
+      local pureAlt = mouseBtn == "LeftButton"
+        and (type(IsAltKeyDown) == "function" and IsAltKeyDown() == true)
+        and not (type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true)
+        and not (type(IsControlKeyDown) == "function" and IsControlKeyDown() == true)
+      if mouseBtn == "LeftButton" and not pureAlt and Helper.Manager and Helper.Manager.HandleModifiedRowClick
+          and Helper.Manager.HandleModifiedRowClick(rec) then
+        return
+      end
+      if (mouseBtn == "RightButton" or pureAlt) and rec.itemID then
+        rulesConfirmClear = false
+        local nextAction = (rulesPicker ~= nil) and "greed" or (rec.action == "greed" and "pass" or "greed")
+        local label = (rulesPicker ~= nil) and "Always Greed item" or "Toggle auto-roll rule"
+        local run = function() LootRoll.SetAutoRule(rec.itemID, nextAction, rec.label or rec.name) end
+        if Helper.Store and type(Helper.Store.Edit) == "function" then
+          Helper.Store.Edit("lootRoll", label, run)
+        else
+          run()
+        end
+        RefreshRulesManagerUI()
+      end
+    end)
 
     local div = row:CreateTexture(nil, "BACKGROUND")
     SetSolid(div, 1, 1, 1, 0.065)
@@ -3848,13 +3978,36 @@ local function EnsureRulesManager()
     RefreshRulesManagerUI()
   end)
 
-  win.pageText = (W and W.Font) and W.Font(win, "small") or win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  win.pageText:SetPoint("RIGHT", win.nextBtn, "LEFT", -8, 0)
-  win.pageText:SetSize(88, 20)
+  win.pageBtn = CreateFrame("Button", nil, win)
+  win.pageBtn:SetPoint("RIGHT", win.nextBtn, "LEFT", -8, 0)
+  win.pageBtn:SetSize(88, 26)
+  if win.pageBtn.RegisterForClicks then win.pageBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
+  win.pageBtn:SetScript("OnClick", function(_, mouseBtn)
+    if mouseBtn == "RightButton" and rulesPage ~= 1 then
+      rulesConfirmClear = false
+      rulesPage = 1
+      RefreshRulesManagerUI()
+    end
+  end)
+  win.pageBtn:SetScript("OnEnter", function(self)
+    if not GameTooltip then return end
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetText("Page navigation", 1, 1, 1)
+    GameTooltip:AddLine("Mouse wheel: flip pages · Shift-wheel: jump 5 pages · Right-click: jump to Page 1.", .78, .84, .90, true)
+    GameTooltip:Show()
+  end)
+  win.pageBtn:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+  end)
+
+  win.pageText = (W and W.Font) and W.Font(win.pageBtn, "small") or win.pageBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.pageText:SetPoint("LEFT", 0, 0)
+  win.pageText:SetPoint("RIGHT", 0, 0)
+  win.pageText:SetHeight(20)
   win.pageText:SetJustifyH("CENTER")
 
   win.prevBtn = MakeMgrButton(win, "< Prev", nil, 68, 26)
-  win.prevBtn:SetPoint("RIGHT", win.pageText, "LEFT", -8, 0)
+  win.prevBtn:SetPoint("RIGHT", win.pageBtn, "LEFT", -8, 0)
   win.prevBtn:SetScript("OnClick", function()
     rulesConfirmClear = false
     rulesPage = math.max(1, rulesPage - 1)
@@ -3871,6 +4024,13 @@ end
 
 function LootRoll.OpenRulesManager()
   local win = EnsureRulesManager()
+  if not win then return nil end
+  if Helper.Store and Helper.Store.EnsureVisit then Helper.Store.EnsureVisit() end
+  if Helper.Manager and Helper.Manager.CloseAll then
+    Helper.Manager.CloseAll("ReadyToWorkLootRollRulesWindow")
+  end
+  local sw = _G.ReadyToWorkSettingsWindow
+  win._openedOverSettings = (sw and sw:IsShown()) == true
   rulesPicker = nil
   rulesConfirmClear = false
   win:SetFrameStrata(RULES_MANAGER_STRATA)
@@ -3880,8 +4040,32 @@ function LootRoll.OpenRulesManager()
   return win
 end
 
+function LootRoll.AltClickBagSlot(bag, slot)
+  if type(bag) ~= "number" or type(slot) ~= "number" then return false end
+  if not (C_Container and C_Container.GetContainerItemInfo) then return false end
+  local info = C_Container.GetContainerItemInfo(bag, slot)
+  if type(info) ~= "table" then return false end
+  local id = Plain(info.itemID)
+  if type(id) ~= "number" or id <= 0 then return false end
+  local link = Plain(info.hyperlink) or Plain(info.itemName) or ("Item #" .. tostring(id))
+  local cur = LootRoll.GetAutoRule and LootRoll.GetAutoRule(id) or nil
+  local nxt = (cur == nil and "greed") or (cur == "greed" and "pass") or nil
+  local lbl = (nxt == "greed" and "Always Greed item") or (nxt == "pass" and "Always Pass item") or "Remove auto-roll rule"
+  local run = function() LootRoll.SetAutoRule(id, nxt, link) end
+  if Helper.Store and type(Helper.Store.Edit) == "function" then
+    Helper.Store.Edit("lootRoll", lbl, run)
+  else
+    run()
+  end
+  RefreshRulesManagerUI()
+  return true
+end
+
 function LootRoll.CloseRulesManager()
-  if rulesWin and rulesWin:IsShown() then rulesWin:Hide() end
+  if rulesWin and rulesWin:IsShown() then
+    rulesWin._explicitClose = true
+    rulesWin:Hide()
+  end
 end
 
 function LootRoll.RefreshRulesManager()
@@ -3941,8 +4125,54 @@ Helper.Feature(function()
     end
   end
 
+  local function PruneExpiredRolls()
+    local expired = {}
+    for id, roll in pairs(activeByID) do
+      local left = ReadRollTimeLeftMs(id)
+      if left == 0 or (left == nil and roll.autoHidden and Clock() > (roll.endClock or 0) + 5) then
+        expired[#expired + 1] = id
+      end
+    end
+    for i = 1, #expired do FinishRoll(expired[i]) end
+    for id in pairs(hijacked) do
+      if not activeByID[id] and (ReadRollTimeLeftMs(id) or 0) <= 0 then
+        hijacked[id] = nil
+      end
+    end
+    SyncBlizzardContainer()
+  end
+
   Helper.On("PLAYER_ENTERING_WORLD", function()
+    PruneExpiredRolls()
     SyncInstanceState(true)
+  end)
+
+  local itemInfoPending = false
+  Helper.On("GET_ITEM_INFO_RECEIVED", function(_, success)
+    if success == false then return end
+    local needCards = #activeRolls > 0
+    local needMgr = rulesWin and rulesWin:IsShown()
+    if not needCards and not needMgr then return end
+    if itemInfoPending then return end
+    itemInfoPending = true
+    local function refresh()
+      itemInfoPending = false
+      if #activeRolls > 0 then
+        for i = 1, #activeRolls do
+          local r = activeRolls[i]
+          if r.link and (not r.subline or r.subline == "" or r.subline == "Bind on Pickup") then
+            r.subline = ItemSubline(r.link, r.bop)
+          end
+        end
+        LayoutCards()
+      end
+      if rulesWin and rulesWin:IsShown() then RefreshRulesManagerUI() end
+    end
+    if C_Timer and type(C_Timer.After) == "function" then
+      C_Timer.After(0.15, refresh)
+    else
+      refresh()
+    end
   end)
 
   Helper.On("ZONE_CHANGED_NEW_AREA", function()
@@ -4074,8 +4304,9 @@ Helper.Feature(function()
     end
   end)
 
-  local function command(rest)
+  local function command(rest, typed)
     local first, second = (rest or ""):match("^(%S*)%s*(.-)$")
+    local _, typedSecond = (typed or rest or ""):match("^(%S*)%s*(.-)$")
     first = first:lower()
     if first == "test" or first == "preview" then
       if LootRoll.IsPreviewing() then
@@ -4114,7 +4345,8 @@ Helper.Feature(function()
       return
     end
     if first == "greed" or first == "pass" or first == "clearrule" then
-      local id = ItemIDOf(second) or tonumber(second)
+      local rawArg = (typedSecond and typedSecond ~= "") and typedSecond or second
+      local id = ItemIDOf(rawArg) or tonumber(second)
       if not id then
         Helper.Print(("Use /rtw rolls %s <itemID or item link>."):format(first))
         return
@@ -4123,7 +4355,12 @@ Helper.Feature(function()
         LootRoll.SetAutoRule(id, nil)
         Helper.Print(("Removed auto-roll rule for %s."):format(LootRoll.RuleLabel(id)))
       else
-        LootRoll.SetAutoRule(id, first, second)
+        local infoName
+        if C_Item and type(C_Item.GetItemInfo) == "function" then
+          local ok, n = pcall(C_Item.GetItemInfo, id)
+          if ok then infoName = Plain(n) end
+        end
+        LootRoll.SetAutoRule(id, first, infoName or rawArg)
         Helper.Print(("Always %s saved for %s."):format(first == "greed" and "Greed" or "Pass", LootRoll.RuleLabel(id)))
       end
       return

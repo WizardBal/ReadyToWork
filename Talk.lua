@@ -28,6 +28,7 @@ Helper.Talk = Talk
 local CHAT_ICON = 132053
 local MAX_STEPS = 15
 local END_DELAY = 1.5   -- a conversation has ended when no dialogue or quest window comes back within this
+local REPLACE_UNIT_DELAY = 0.05 -- lets ShowUIPanel eviction OnHide finish before acting on a newly clicked NPC
 local ITEM_START_DELAY = 0.25
 local ITEM_RESUME_DELAY = 0.15
 local ITEM_USE_TIMEOUT = 2.0
@@ -49,6 +50,7 @@ for _, switch in ipairs(SWITCHES) do BY_WORD[switch.word] = switch end
 local settings
 local steps, paused, seen, tried = 0, false, {}, {}
 local seenTrivial, pendingDetail, detailToken, autoDetail = {}, nil, 0, nil
+local activeNPC, questActed, replaceToken = nil, false, 0
 local last          -- the last conversation event, to act on at once when a switch is turned on mid-talk
 local strip
 local endToken = 0
@@ -58,6 +60,7 @@ local pendingItem, itemTimerToken = nil, 0
 local itemBlocked, itemBlockedSaid, lastAcceptItems = false, false, nil
 local rewardBadges = {}
 local pendingRewardItems = {}
+local failedRewardItems = {}
 local displayHooked, showRewardsHooked = false, false
 
 local function Plain(value)
@@ -74,6 +77,30 @@ local function Call(func, ...)
   if type(func) ~= "function" then return nil end
   local ok, a, b, c, d, e, f, g, h = pcall(func, ...)
   if ok then return a, b, c, d, e, f, g, h end
+end
+
+local function IsPanelShown(frame)
+  return Accessible(frame) and not (frame.IsForbidden and Call(frame.IsForbidden, frame))
+    and Call(frame.IsShown, frame) == true
+end
+
+local function UnitDisplayName(unit)
+  if Helper.UnitDisplayName then
+    local full = Plain(Helper.UnitDisplayName(unit))
+    if type(full) == "string" and full ~= "" then return full end
+  end
+  local name = Plain(Call(_G.UnitName, unit))
+  return type(name) == "string" and name ~= "" and name or nil
+end
+
+local function CloseFinishedPanel(frame, closeFn)
+  if type(closeFn) == "function" then Call(closeFn) end
+  if IsPanelShown(frame) and type(_G.HideUIPanel) == "function" then
+    Call(_G.HideUIPanel, frame)
+  end
+  if IsPanelShown(frame) and type(frame.Hide) == "function" then
+    Call(frame.Hide, frame)
+  end
 end
 
 local function Say(text)
@@ -93,6 +120,8 @@ end
 
 local function Ended()
   steps, paused, seen, tried, seenTrivial, pendingDetail, autoDetail, last = 0, false, {}, {}, {}, nil, nil, nil
+  activeNPC, questActed = nil, false
+  replaceToken = replaceToken + 1
 end
 
 -- A window closed: the conversation is over unless another window follows soon (handing in a quest from a
@@ -172,30 +201,63 @@ local function ListQuestTrivial(flag, questID, greetIndex, title)
   return false
 end
 
-local function CurrentQuestNPC()
-  return Plain(Call(_G.UnitGUID, "questnpc")) or Plain(Call(_G.UnitGUID, "npc"))
+local function CurrentNPC(preferredUnit)
+  local first = preferredUnit == "npc" and "npc" or "questnpc"
+  local second = first == "npc" and "questnpc" or "npc"
+  for _, unit in ipairs({ first, second }) do
+    local guid = Plain(Call(_G.UnitGUID, unit))
+    if type(guid) == "string" and guid ~= "" then
+      return "guid:" .. guid
+    end
+    if Plain(Call(_G.UnitExists, unit)) == true then
+      local name = UnitDisplayName(unit)
+      if type(name) == "string" and name ~= "" then
+        return "name:" .. name
+      end
+    end
+  end
+  return nil
 end
 
-local function MarkAutoDetail(source, questID, title)
+local function SyncConversationNPC(preferredUnit)
+  local cur = CurrentNPC(preferredUnit)
+  local switched = (activeNPC ~= nil and cur ~= nil and cur ~= activeNPC)
+  if switched then
+    steps, paused, seen, tried, pendingDetail, autoDetail, questActed = 0, false, {}, {}, nil, nil, false
+    activeNPC = cur
+  elseif activeNPC == nil and cur ~= nil then
+    activeNPC = cur
+  end
+  return switched, cur
+end
+
+local function MarkAutoDetail(source, questID, title, preferredUnit)
   autoDetail = {
     source = source,
     questID = type(questID) == "number" and questID > 0 and questID or nil,
     title = type(title) == "string" and title ~= "" and title or nil,
-    npcGUID = CurrentQuestNPC(),
+    npcKey = CurrentNPC(preferredUnit or "questnpc"),
     at = Call(GetTime) or 0,
   }
 end
 
-local function IsFreshAutoDetail(marker)
+local function IsFreshAutoDetail(marker, questID, title)
   if not marker then return false end
   local now = Call(GetTime) or 0
   local at = marker.at or 0
   if now < at or (now - at) > AUTO_DETAIL_WINDOW then return false end
-  local currentNPC = CurrentQuestNPC()
-  if marker.npcGUID and currentNPC and marker.npcGUID ~= currentNPC then
-    return false
+  local currentNPC = CurrentNPC("questnpc")
+  if marker.npcKey and currentNPC then
+    return marker.npcKey == currentNPC
   end
-  return true
+  -- Both GUID and unit name are unavailable/secret: only allow explicit quest/title match from a list click.
+  if marker.questID and type(questID) == "number" and questID > 0 and marker.questID == questID then
+    return true
+  end
+  if marker.title and type(title) == "string" and title ~= "" and marker.title == title then
+    return true
+  end
+  return false
 end
 
 local function DeclineAutoGrey(questID, title)
@@ -281,19 +343,41 @@ local function OnGossip()
   end
   if pickID then
     tried[pickID] = true
-    MarkAutoDetail("list", pickID, pickTitle)
+    MarkAutoDetail("list", pickID, pickTitle, "npc")
     Step()
     G.SelectAvailableQuest(pickID)
     return
   end
   if settings.skip then
     local option = Talk.SkipChoice()
-    if not option then return end
-    local page = tostring(Plain(Call(G.GetText)) or "") .. "\1" .. tostring(Plain(option.name))
-    if seen[page] then return end
-    seen[page] = true
-    Step()
-    G.SelectOptionByIndex(Plain(option.orderIndex) or 0)
+    if option then
+      local page = tostring(Plain(Call(G.GetText)) or "") .. "\1" .. tostring(Plain(option.name))
+      if not seen[page] then
+        seen[page] = true
+        Step()
+        G.SelectOptionByIndex(Plain(option.orderIndex) or 0)
+        return
+      end
+    end
+  end
+  if questActed then
+    for _, option in ipairs(Call(G.GetOptions) or {}) do
+      local status = Plain(option.status)
+      if status == nil or status == 0 then return end
+    end
+    for _, quest in ipairs(Call(G.GetActiveQuests) or {}) do
+      if Plain(quest.isComplete) == true and not Plain(quest.isIgnored) then return end
+    end
+    for _, quest in ipairs(Call(G.GetAvailableQuests) or {}) do
+      if not Plain(quest.isIgnored) then
+        if not settings.accept then return end
+        local id = Plain(quest.questID)
+        local title = Plain(quest.title)
+        local trivial = ListQuestTrivial(quest.isTrivial, id, nil, title)
+        if Wanted(trivial, quest.isIgnored) then return end
+      end
+    end
+    CloseFinishedPanel(_G.GossipFrame, G.CloseGossip)
   end
 end
 
@@ -335,10 +419,25 @@ local function OnGreeting()
   end
   if pickIndex then
     tried[pickID] = true
-    MarkAutoDetail("list", pickQID, pickTitle)
+    MarkAutoDetail("list", pickQID, pickTitle, "questnpc")
     Step()
     SelectAvailableQuest(pickIndex)
     return
+  end
+  if questActed then
+    for i = 1, Call(GetNumActiveQuests) or 0 do
+      local _, complete = Call(GetActiveTitle, i)
+      if Plain(complete) == true then return end
+    end
+    for i = 1, Call(GetNumAvailableQuests) or 0 do
+      if not settings.accept then return end
+      local trivial, _, _, _, questID = Call(GetAvailableQuestInfo, i)
+      local qid = Plain(questID)
+      local title = Plain(Call(_G.GetAvailableTitle, i))
+      local isTrivial = ListQuestTrivial(trivial, qid, i, title)
+      if Wanted(isTrivial) then return end
+    end
+    CloseFinishedPanel(_G.QuestFrame, _G.CloseQuest)
   end
 end
 
@@ -352,6 +451,7 @@ end
 local BLOCKING_FRAMES = {
   "QuestFrame", "GossipFrame", "MerchantFrame", "MailFrame",
   "TradeFrame", "AuctionHouseFrame", "LootFrame", "BankFrame",
+  "ClassTrainerFrame", "GuildBankFrame",
 }
 
 local ScheduleItemQueue, ProcessItemQueue
@@ -395,6 +495,16 @@ local function IsSoulboundSlot(bag, slot, info)
       if type(isWueFn) == "function" and Plain(Call(isWueFn, loc)) == true then
         return false
       end
+    end
+  end
+  if type(C_Item) == "table" then
+    local isBtaFn = rawget(C_Item, "IsItemBindToAccount")
+    if type(isBtaFn) == "function" and Plain(Call(isBtaFn, itemID)) == true then
+      return false
+    end
+    local isBtaueFn = rawget(C_Item, "IsItemBindToAccountUntilEquip")
+    if type(isBtaueFn) == "function" and Plain(Call(isBtaueFn, itemID)) == true then
+      return false
     end
   end
   local bindType = ItemBindType(itemID)
@@ -500,11 +610,6 @@ local function SyncAcceptItemsState()
   end
 end
 
-local function IsPanelShown(frame)
-  return Accessible(frame) and not (frame.IsForbidden and Call(frame.IsForbidden, frame))
-    and Call(frame.IsShown, frame) == true
-end
-
 local function ForgetClosedItemWindows()
   local manager = type(C_PlayerInteractionManager) == "table" and C_PlayerInteractionManager or nil
   for kind in pairs(itemBusy) do
@@ -521,21 +626,37 @@ local function ForgetClosedItemWindows()
   end
 end
 
-local function ItemPaused()
+local function IsCasting()
+  for _, fn in ipairs({ _G.UnitCastingInfo, _G.UnitChannelInfo }) do
+    if type(fn) == "function" then
+      local ok, val = pcall(fn, "player")
+      if ok then
+        if issecretvalue and issecretvalue(val) then return true end
+        if val ~= nil then return true end
+      end
+    end
+  end
+  return false
+end
+
+local function ItemPaused(allowQuestFrame)
   if not settings or not settings.enabled or not settings.acceptItems or itemBlocked then return true end
   if Call(IsShiftKeyDown) == true then return true end
   if Call(_G.InCombatLockdown) == true or Plain(Call(UnitAffectingCombat, "player")) == true then return true end
   if Plain(Call(UnitIsDeadOrGhost, "player")) == true then return true end
   if Call(GetCursorInfo) ~= nil then return true end
-  if Plain(Call(UnitCastingInfo, "player")) ~= nil or Plain(Call(UnitChannelInfo, "player")) ~= nil then
-    return true
-  end
+  if IsCasting() then return true end
+  if Helper.Opener and Helper.Opener.IsOpening and Helper.Opener.IsOpening() then return true end
   ForgetClosedItemWindows()
   if next(itemBusy) then return true end
   for _, name in ipairs(BLOCKING_FRAMES) do
-    if IsPanelShown(_G[name]) then return true end
+    if not (allowQuestFrame and name == "QuestFrame") and IsPanelShown(_G[name]) then return true end
   end
   return false
+end
+
+function Talk.IsBusy()
+  return pendingItem ~= nil
 end
 
 local function SlotMatchesEntry(bag, slot, entry)
@@ -691,15 +812,6 @@ local function IsPlayerUnit(unit)
   return type(guid) == "string" and guid:sub(1, 7) == "Player-"
 end
 
-local function UnitDisplayName(unit)
-  if Helper.UnitDisplayName then
-    local full = Plain(Helper.UnitDisplayName(unit))
-    if type(full) == "string" and full ~= "" then return full end
-  end
-  local name = Plain(Call(_G.UnitName, unit))
-  return type(name) == "string" and name ~= "" and name or nil
-end
-
 local function GroupMemberNamed(name)
   if type(name) ~= "string" or name == "" then return false end
   local inRaid = Plain(Call(_G.IsInRaid)) == true
@@ -711,7 +823,9 @@ local function GroupMemberNamed(name)
   local shortTarget = name:match("^([^%-]+)") or name
   for i = 1, count do
     local unit = prefix .. i
-    if Plain(Call(_G.UnitIsUnit, unit, "player")) ~= true then
+    local rawSame = Call(_G.UnitIsUnit, unit, "player")
+    local isSelf = (issecretvalue and issecretvalue(rawSame)) or rawSame == true
+    if not isSelf then
       local member = UnitDisplayName(unit)
       if type(member) == "string" and member ~= "" then
         local shortMember = member:match("^([^%-]+)") or member
@@ -728,6 +842,16 @@ local function SharedQuestGiver()
   local validName = UnitDisplayName("questnpc")
   if IsPlayerUnit("questnpc") then
     return true, validName
+  end
+  if Plain(Call(_G.UnitExists, "questnpc")) == true and Plain(Call(_G.UnitIsPlayer, "questnpc")) == false then
+    return false, nil
+  end
+  if issecretvalue and (Plain(Call(_G.IsInGroup)) == true or Plain(Call(_G.IsInRaid)) == true) then
+    local rawGuid = Call(_G.UnitGUID, "questnpc")
+    local rawName = Call(_G.UnitName, "questnpc")
+    if issecretvalue(rawGuid) or issecretvalue(rawName) then
+      return true, nil
+    end
   end
   if Plain(Call(_G.UnitExists, "questnpc")) == true then
     return false, nil
@@ -746,7 +870,8 @@ local function AcceptDetailQuest(fromLink, fromPopup, questID, sharedBy, fromNPC
   local title = Title()
   last = nil
   if fromNPC then
-    MarkAutoDetail("accept")
+    questActed = true
+    MarkAutoDetail("accept", nil, nil, "questnpc")
   end
   Step()
   if Call(QuestGetAutoAccept) then
@@ -768,6 +893,7 @@ local function AcceptDetailQuest(fromLink, fromPopup, questID, sharedBy, fromNPC
 end
 
 local function OnDetail(startItemID)
+  startItemID = Plain(startItemID)
   last = function() OnDetail(startItemID) end
   pendingDetail = nil
   local currentAuto = autoDetail
@@ -798,7 +924,7 @@ local function OnDetail(startItemID)
         pendingItem = offer
         C_Timer.After(0, function()
           if pendingItem == offer and settings.enabled and settings.acceptItems
-              and not (paused or Call(IsShiftKeyDown) == true) then
+              and not (paused or Call(IsShiftKeyDown) == true) and not ItemPaused(true) then
             Call(_G.ShowQuestOffer, questID)
           elseif pendingItem == offer then
             pendingItem = nil
@@ -850,7 +976,7 @@ local function OnDetail(startItemID)
   if not settings.accept or not Ready() then return end
   if Call(QuestGetAutoAccept) and Call(QuestIsFromAreaTrigger) then return end -- ditto
   local title = Plain(Call(GetTitleText))
-  local fromAuto = IsFreshAutoDetail(currentAuto)
+  local fromAuto = IsFreshAutoDetail(currentAuto, questID, title)
   if not settings.acceptGrey then
     local trivial = DetailQuestTrivial(questID, false, title)
     if trivial == true then
@@ -933,10 +1059,15 @@ local function OnAcceptConfirm(senderName, questTitle)
     return
   end
   if QuestLogFull() then return end
+  if IsPanelShown(_G.QuestFrame) and Call(QuestFlagsPVP) then
+    Say(("%s flags you for PvP: accept it yourself if you want it."):format(Plain(questTitle) or "That quest"))
+    return
+  end
   Step()
   MaybeEnded()
   Call(_G.ConfirmAcceptQuest)
   Call(_G.StaticPopup_Hide, "QUEST_ACCEPT")
+  C_Timer.After(0, function() Call(_G.StaticPopup_Hide, "QUEST_ACCEPT") end)
   local sender = Plain(senderName)
   local rawTitle = Plain(questTitle)
   local title = type(rawTitle) == "string" and rawTitle ~= "" and rawTitle or "a shared quest"
@@ -976,9 +1107,11 @@ local function OnComplete()
     return
   end
   local title = Title()
-  MarkAutoDetail("turnin")
+  questActed = true
+  MarkAutoDetail("turnin", nil, nil, "questnpc")
   Step()
   GetQuestReward(choices == 1 and 1 or 0)
+  last = nil
   Say("Turned in " .. title .. ".")
 end
 
@@ -1167,8 +1300,9 @@ local function RefreshRewardBadges(targetFrame, fromDisplay)
 
   local entries = {}
   for _, button in ipairs(buttons) do
+    local ot = Accessible(button) and Plain(button.objectType) or nil
     if Accessible(button) and Call(button.IsShown, button) == true
-        and Plain(button.type) == "choice" and Plain(button.objectType) ~= "currency" then
+        and Plain(button.type) == "choice" and (ot == nil or ot == "item") then
       local choiceIndex = Plain(Call(button.GetID, button))
       if type(choiceIndex) == "number" and choiceIndex > 0 then
         entries[#entries + 1] = { button = button, index = choiceIndex }
@@ -1186,7 +1320,7 @@ local function RefreshRewardBadges(targetFrame, fromDisplay)
     local unitPrice = ItemSellPrice(itemID or link)
     if unitPrice == nil then
       missing = true
-      if itemID then
+      if itemID and not failedRewardItems[itemID] then
         pendingRewardItems[itemID] = true
         if type(C_Item) == "table" and type(rawget(C_Item, "RequestLoadItemDataByID")) == "function" then
           Call(C_Item.RequestLoadItemDataByID, itemID)
@@ -1317,6 +1451,30 @@ local function Hosted(host)
   Place(host)
 end
 
+local function DispatchNPCEvent(host, preferredUnit, runFn)
+  local oppositeShown = (host == _G.QuestFrame and IsPanelShown(_G.GossipFrame))
+    or (host == _G.GossipFrame and IsPanelShown(_G.QuestFrame))
+  local switched = SyncConversationNPC(preferredUnit)
+  local replacing = (type(C_PlayerInteractionManager) == "table"
+    and type(C_PlayerInteractionManager.IsReplacingUnit) == "function"
+    and Plain(Call(C_PlayerInteractionManager.IsReplacingUnit)) == true)
+    or (switched and oppositeShown)
+  Hosted(host)
+  replaceToken = replaceToken + 1
+  if replacing and type(C_Timer) == "table" and type(C_Timer.After) == "function" then
+    local tok = replaceToken
+    C_Timer.After(REPLACE_UNIT_DELAY, function()
+      if tok ~= replaceToken then return end
+      if host and not IsPanelShown(host) then return end
+      SyncConversationNPC(preferredUnit)
+      Hosted(host)
+      runFn()
+    end)
+  else
+    runFn()
+  end
+end
+
 function Talk.Refresh()
   SyncAcceptItemsState()
   RefreshRewardBadges()
@@ -1370,28 +1528,54 @@ Helper.Feature(function()
   lastAcceptItems = settings.enabled == true and settings.acceptItems == true
   SnapshotBagQuests()
 
-  Helper.On("GOSSIP_SHOW", function() Hosted(GossipFrame); OnGossip() end)
+  Helper.On("GOSSIP_SHOW", function()
+    DispatchNPCEvent(GossipFrame, "npc", OnGossip)
+  end)
   Helper.On("GOSSIP_CLOSED", function(continuing)
-    if not continuing then MaybeEnded() end
+    if Plain(continuing) ~= true then MaybeEnded() end
     Talk.Refresh()
     ScheduleItemQueue(ITEM_RESUME_DELAY)
   end)
-  Helper.On("QUEST_GREETING", function() Hosted(QuestFrame); OnGreeting() end)
-  Helper.On("QUEST_DETAIL", function(startItemID) Hosted(QuestFrame); OnDetail(startItemID); RefreshRewardBadges() end)
-  Helper.On("QUEST_PROGRESS", function() Hosted(QuestFrame); OnProgress() end)
-  Helper.On("QUEST_COMPLETE", function() Hosted(QuestFrame); OnComplete(); RefreshRewardBadges() end)
+  Helper.On("QUEST_GREETING", function()
+    DispatchNPCEvent(QuestFrame, "questnpc", OnGreeting)
+  end)
+  Helper.On("QUEST_DETAIL", function(startItemID)
+    for k in pairs(failedRewardItems) do failedRewardItems[k] = nil end
+    local cleanStart = Plain(startItemID)
+    DispatchNPCEvent(QuestFrame, "questnpc", function()
+      OnDetail(cleanStart)
+      RefreshRewardBadges()
+    end)
+  end)
+  Helper.On("QUEST_PROGRESS", function()
+    SyncConversationNPC("questnpc")
+    Hosted(QuestFrame)
+    OnProgress()
+  end)
+  Helper.On("QUEST_COMPLETE", function()
+    for k in pairs(failedRewardItems) do failedRewardItems[k] = nil end
+    SyncConversationNPC("questnpc")
+    Hosted(QuestFrame)
+    OnComplete()
+    RefreshRewardBadges()
+  end)
   Helper.On("QUEST_ACCEPT_CONFIRM", function(senderName, questTitle) OnAcceptConfirm(senderName, questTitle) end)
   Helper.On("QUEST_DATA_LOAD_RESULT", function(questID, success) OnQuestDataLoadResult(questID, success) end)
   Helper.On("QUEST_FINISHED", function()
     pendingDetail = nil
+    for k in pairs(failedRewardItems) do failedRewardItems[k] = nil end
     HideRewardBadges()
     MaybeEnded()
     Talk.Refresh()
     ScheduleItemQueue(ITEM_RESUME_DELAY)
   end)
-  Helper.On("GET_ITEM_INFO_RECEIVED", function(itemID)
+  Helper.On("GET_ITEM_INFO_RECEIVED", function(itemID, success)
     if type(itemID) == "number" and pendingRewardItems[itemID] then
       pendingRewardItems[itemID] = nil
+      if Plain(success) == false then
+        failedRewardItems[itemID] = true
+        return
+      end
       RefreshRewardBadges()
     end
   end)

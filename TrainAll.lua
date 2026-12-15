@@ -26,11 +26,12 @@ local startMoney = 0
 local lastTick = 0
 local pending = nil
 local failedCounts = {}
+local startedAsTradeskill = false
 
 local driver = CreateFrame("Frame")
 local trainerBar
 local hookedTrainer = false
-local UpdateUI
+local UpdateUI, EnsureUI
 
 local function Plain(value)
   if issecretvalue and issecretvalue(value) then return nil end
@@ -77,6 +78,7 @@ function Train.IsOpen()
 end
 
 function Train.Scan()
+  local availFilter = type(GetTrainerServiceTypeFilter) == "function" and Read(GetTrainerServiceTypeFilter, "available") or nil
   local empty = {
     entries = {},
     affordable = 0,
@@ -86,7 +88,7 @@ function Train.Scan()
     skippedGold = 0,
     skippedProfession = 0,
     isPet = IsPetTrainer(),
-    availableFilterOff = type(GetTrainerServiceTypeFilter) == "function" and Read(GetTrainerServiceTypeFilter, "available") == false,
+    availableFilterOff = (availFilter == false or availFilter == 0),
   }
   if not open or empty.isPet then return empty end
 
@@ -128,15 +130,16 @@ function Train.Scan()
   return empty
 end
 
-local function IsServiceStillAvailable(key)
+local function CountServiceAvailable(key)
   local count = Read(GetNumTrainerServices) or 0
+  local n = 0
   for i = 1, count do
     local name, serviceType, _, _, subText = ReadMulti(GetTrainerServiceInfo, i)
     if serviceType == "available" and ServiceKey(name, subText) == key then
-      return true
+      n = n + 1
     end
   end
-  return false
+  return n
 end
 
 local function NextCandidate()
@@ -169,14 +172,17 @@ end
 function Train.Stop(cancelled)
   local wasRunning = running
   running = false
+  stepping = false
   driver:SetScript("OnUpdate", nil)
   pending = nil
   Wipe(failedCounts)
+  local wasTrade = startedAsTradeskill
+  startedAsTradeskill = false
   if wasRunning and trained > 0 and settings and settings.reportChat ~= false and not (Helper.ChatMuted and Helper.ChatMuted()) then
     local nowMoney = Read(GetMoney) or startMoney
     local spent = math.max(0, startMoney - nowMoney)
     if spent == 0 and trainedCost > 0 then spent = trainedCost end
-    local isTrade = Read(IsTradeskillTrainer) == true
+    local isTrade = wasTrade or (Read(IsTradeskillTrainer) == true)
     local noun = isTrade and (trained == 1 and "recipe" or "recipes") or (trained == 1 and "spell" or "spells")
     local costSuffix = spent > 0 and (" for " .. Helper.Money(spent)) or ""
     Helper.Print(("Trained %d %s%s."):format(trained, noun, costSuffix))
@@ -187,6 +193,47 @@ function Train.Stop(cancelled)
   end
   UpdateUI()
   if Helper.RefreshSettings then Helper.RefreshSettings("Train all") end
+end
+
+local function StepBody()
+  local now = GetTime()
+  if pending then
+    if CountServiceAvailable(pending.key) < (pending.countBefore or 1) then
+      trained = trained + 1
+      trainedCost = trainedCost + (pending.cost or 0)
+      pending = nil
+    elseif (now - pending.at) < COMMAND_TIMEOUT then
+      return
+    else
+      failedCounts[pending.key] = (failedCounts[pending.key] or 0) + 1
+      pending = nil
+    end
+  end
+
+  local cand = NextCandidate()
+  if not cand then
+    Train.Stop(false)
+    return
+  end
+
+  pending = {
+    key = cand.key,
+    label = cand.label,
+    cost = cand.cost,
+    countBefore = CountServiceAvailable(cand.key),
+    at = now,
+  }
+  if type(BuyTrainerService) == "function" then
+    local ok = pcall(BuyTrainerService, cand.index)
+    if not ok then
+      failedCounts[cand.key] = (failedCounts[cand.key] or 0) + 1
+      pending = nil
+    end
+  else
+    failedCounts[cand.key] = MAX_RETRIES
+    pending = nil
+  end
+  UpdateUI()
 end
 
 local function Step()
@@ -200,40 +247,7 @@ local function Step()
     return
   end
   stepping = true
-  local now = GetTime()
-  if pending then
-    if not IsServiceStillAvailable(pending.key) then
-      trained = trained + 1
-      trainedCost = trainedCost + (pending.cost or 0)
-      pending = nil
-    elseif (now - pending.at) < COMMAND_TIMEOUT then
-      stepping = false
-      return
-    else
-      failedCounts[pending.key] = (failedCounts[pending.key] or 0) + 1
-      pending = nil
-    end
-  end
-
-  local cand = NextCandidate()
-  if not cand then
-    stepping = false
-    Train.Stop(false)
-    return
-  end
-
-  pending = { key = cand.key, label = cand.label, cost = cand.cost, at = now }
-  if type(BuyTrainerService) == "function" then
-    local ok = pcall(BuyTrainerService, cand.index)
-    if not ok then
-      failedCounts[cand.key] = (failedCounts[cand.key] or 0) + 1
-      pending = nil
-    end
-  else
-    failedCounts[cand.key] = MAX_RETRIES
-    pending = nil
-  end
-  UpdateUI()
+  pcall(StepBody)
   stepping = false
 end
 
@@ -257,6 +271,7 @@ function Train.Start()
   trained = 0
   trainedCost = 0
   startMoney = Read(GetMoney) or 0
+  startedAsTradeskill = Read(IsTradeskillTrainer) == true
   pending = nil
   Wipe(failedCounts)
   lastTick = 0
@@ -293,6 +308,7 @@ local function MakeBarButton(parent, name, text, style)
 end
 
 UpdateUI = function()
+  if not trainerBar and open then EnsureUI() end
   if not trainerBar then return end
   local frameShown = not _G.ClassTrainerFrame or not _G.ClassTrainerFrame.IsShown or _G.ClassTrainerFrame:IsShown()
   local isPet = IsPetTrainer()
@@ -332,7 +348,7 @@ UpdateUI = function()
   if trainerBar.btn.SetAlpha then trainerBar.btn:SetAlpha(canTrain and 1 or .45) end
 end
 
-local function EnsureUI()
+EnsureUI = function()
   if not trainerBar and _G.ClassTrainerFrame then
     local host = _G.ClassTrainerFrame
     trainerBar = CreateFrame("Frame", "ReadyToWorkTrainerBar", host)
@@ -424,8 +440,22 @@ Helper.Feature(function()
 
   Helper.On("TRAINER_UPDATE", function()
     if open then
+      if not trainerBar then EnsureUI() end
       if running then Step() else UpdateUI() end
     end
+  end)
+
+  Helper.On("ADDON_LOADED", function(addonName)
+    if addonName == "Blizzard_TrainerUI" and open then
+      EnsureUI()
+      UpdateUI()
+    end
+  end)
+
+  Helper.On("PLAYER_ENTERING_WORLD", function()
+    if running then Train.Stop(true) end
+    open = false
+    UpdateUI()
   end)
 
   Helper.On("PLAYER_MONEY", function()

@@ -9,6 +9,22 @@ Helper.Frames = Frames
 
 local registered, order = {}, {}
 local deferred, listeners = {}, {}
+local scaleAnchors, storeHooked = {}, false
+
+local function CopyPos(t)
+  if type(t) ~= "table" then return nil end
+  return { t[1], t[2], t[3], t[4], t[5] }
+end
+
+local function EnsureStoreHook()
+  if storeHooked or not (Helper.Store and Helper.Store.OnChange) then return end
+  storeHooked = true
+  Helper.Store.OnChange(function(_, how)
+    if how == "undo" then
+      scaleAnchors = {}
+    end
+  end)
+end
 
 local MIN_SCALE, MAX_SCALE = 0.5, 2
 local OWN_HINTS = { destroy = true, barProfiles = true }
@@ -36,7 +52,7 @@ local function Place(key)
   if not entry then return end
   local target = entry.frame
   if InCombat() and Protected(target) then deferred[key] = true; return end
-  local saved = Helper.db and Helper.db.positions[key]
+  local saved = Helper.db and type(Helper.db.positions) == "table" and Helper.db.positions[key]
   local default = entry.default
   target:ClearAllPoints()
   if type(saved) == "table" and saved[1] then
@@ -44,8 +60,8 @@ local function Place(key)
   else
     target:SetPoint(default[1], UIParent, default[2], default[3], default[4])
   end
-  local scale = type(saved) == "table" and tonumber(saved[5]) or 1
-  if target.SetScale then target:SetScale(math.max(MIN_SCALE, math.min(MAX_SCALE, scale))) end
+  local scale = Frames.Scale(key)
+  if target.SetScale then target:SetScale(scale) end
   if listeners[key] then
     for _, fn in ipairs(listeners[key]) do
       pcall(fn)
@@ -84,6 +100,9 @@ end)
 
 -- Saves a frame's place (and size), as an undoable edit when a feature owns it.
 function Frames.Save(key, point, relativePoint, x, y, scale)
+  if not Helper.db then return end
+  if type(Helper.db.positions) ~= "table" then Helper.db.positions = {} end
+  scaleAnchors[key] = nil
   local function save()
     local old = Helper.db.positions[key]
     scale = scale or (type(old) == "table" and old[5]) or nil
@@ -99,6 +118,9 @@ end
 
 -- Puts a frame back in its first place and size.
 function Frames.Reset(key)
+  if not Helper.db then return end
+  if type(Helper.db.positions) ~= "table" then Helper.db.positions = {} end
+  scaleAnchors[key] = nil
   local function reset() Helper.db.positions[key] = nil end
   local owner, spec = Owner(key)
   if owner and Helper.Store then
@@ -110,32 +132,65 @@ function Frames.Reset(key)
 end
 
 -- Sets a frame's size, 0.5 to 2 times its normal size, keeping its visual center fixed.
+-- Consecutive wheel-scroll ticks on the same frame coalesce into a single before -> after Undo entry
+-- and compute coordinates from the pre-scroll anchor so returning to the starting scale has zero drift.
 function Frames.SetScale(key, scale)
   local entry = registered[key]
-  if not entry then return end
+  if not entry or not Helper.db then return end
+  if type(Helper.db.positions) ~= "table" then Helper.db.positions = {} end
+  EnsureStoreHook()
   local oldScale = Frames.Scale(key)
   scale = math.floor(math.max(MIN_SCALE, math.min(MAX_SCALE, scale)) * 20 + 0.5) / 20
   if scale == oldScale then return end
   local saved = Helper.db.positions[key]
-  local point, relativePoint, x, y
-  if type(saved) == "table" and saved[1] then
-    point, relativePoint, x, y = saved[1], saved[2], saved[3], saved[4]
-  else
-    point, relativePoint, x, y = entry.default[1], entry.default[2], entry.default[3], entry.default[4]
+  local anchor = scaleAnchors[key]
+  if not (anchor and anchor.lastSaved == saved) then
+    local point, relativePoint, x, y
+    if type(saved) == "table" and saved[1] then
+      point, relativePoint, x, y = saved[1], saved[2], saved[3], saved[4]
+    else
+      point, relativePoint, x, y = entry.default[1], entry.default[2], entry.default[3], entry.default[4]
+    end
+    anchor = {
+      saved = CopyPos(saved),
+      point = point,
+      relativePoint = relativePoint,
+      x = x,
+      y = y,
+      scale = oldScale,
+    }
+    scaleAnchors[key] = anchor
   end
-  local w = entry.frame.GetWidth and entry.frame:GetWidth() or 0
-  local h = entry.frame.GetHeight and entry.frame:GetHeight() or 0
-  local dx, dy = Frames.CenterOffset(point, w, h)
-  local ratio = oldScale / scale
-  x = (x + dx) * ratio - dx
-  y = (y + dy) * ratio - dy
-  Frames.Save(key, point, relativePoint, x, y, scale)
+  local nextSaved
+  if scale == anchor.scale then
+    nextSaved = CopyPos(anchor.saved)
+  else
+    local w = entry.frame.GetWidth and entry.frame:GetWidth() or 0
+    local h = entry.frame.GetHeight and entry.frame:GetHeight() or 0
+    local dx, dy = Frames.CenterOffset(anchor.point, w, h)
+    local ratio = anchor.scale / scale
+    local nx = (anchor.x + dx) * ratio - dx
+    local ny = (anchor.y + dy) * ratio - dy
+    nextSaved = { anchor.point, anchor.relativePoint, nx, ny, scale ~= 1 and scale or nil }
+  end
+  local function save()
+    Helper.db.positions[key] = nextSaved
+    anchor.lastSaved = nextSaved
+  end
+  local owner, spec = Owner(key)
+  if owner and Helper.Store then
+    Helper.Store.Edit(owner, "Resize " .. (spec.title or key), save, { coalesceKey = "resize:" .. key })
+  else
+    save()
+  end
   Place(key)
 end
 
 function Frames.Scale(key)
-  local saved = Helper.db and Helper.db.positions[key]
-  return type(saved) == "table" and tonumber(saved[5]) or 1
+  local saved = Helper.db and type(Helper.db.positions) == "table" and Helper.db.positions[key]
+  local raw = type(saved) == "table" and tonumber(saved[5]) or nil
+  if not raw or raw ~= raw or raw == math.huge or raw == -math.huge then return 1 end
+  return math.max(MIN_SCALE, math.min(MAX_SCALE, raw))
 end
 
 -- The frames unlock mode can move: [key] = entry ({ frame, title, default, needsAlt }).
@@ -165,7 +220,11 @@ end
 local function SyncWheel(entry)
   if not entry or not entry.title or not entry.frame or not entry.frame.EnableMouseWheel then return end
   if not Frames.CanChange(entry.key) then return end
-  local over = entry.hovered == true or (entry.frame.IsMouseOver and entry.frame:IsMouseOver() == true)
+  local over = entry.hovered == true
+  if not over and entry.frame.IsMouseOver then
+    local ok, hit = pcall(entry.frame.IsMouseOver, entry.frame)
+    over = ok and not (issecretvalue and issecretvalue(hit)) and hit == true
+  end
   local shown = not entry.frame.IsShown or entry.frame:IsShown() == true
   local alt = type(IsAltKeyDown) == "function" and IsAltKeyDown() == true
   entry.frame:EnableMouseWheel(over and shown and alt)
@@ -207,6 +266,8 @@ function Helper.MakeMovable(target, key, needsAlt, ...)
         self:StopMovingOrSizing()
         local point, _, relativePoint, x, y = self:GetPoint(1)
         if point then Frames.Save(key, point, relativePoint, x, y) end
+      else
+        deferred[key] = true
       end
     end
   end)
@@ -251,7 +312,6 @@ function Helper.ResetPositions()
   for _, key in ipairs(order) do
     if registered[key].title then Frames.Reset(key) end
   end
-  if Helper.BarUI and Helper.BarUI.ResetButton then Helper.BarUI.ResetButton() end
 end
 
 -- A one-line chat hint the first time a frame appears, saying how to move it.

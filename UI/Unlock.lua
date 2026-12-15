@@ -242,20 +242,36 @@ local function BuildBar()
   done:SetScript("OnClick", function() Unlock.Stop() end)
   local reset = W.Button(bar, "Reset all", "danger")
   reset:SetSize(74, 26); reset:SetPoint("RIGHT", done, "LEFT", -6, 0)
+  bar.resetBtn = reset
+  local function ClearResetConfirm()
+    reset.confirmUntil = nil
+    reset.confirmToken = (reset.confirmToken or 0) + 1
+    reset.label:SetText("Reset all")
+  end
+  bar.clearResetConfirm = ClearResetConfirm
   reset:SetScript("OnClick", function(self)
     if not (self.confirmUntil and GetTime() <= self.confirmUntil) then
       self.confirmUntil = GetTime() + 4
+      local token = (self.confirmToken or 0) + 1
+      self.confirmToken = token
       self.label:SetText("Sure?")
+      if C_Timer and C_Timer.After then
+        C_Timer.After(4, function()
+          if self.confirmToken == token then ClearResetConfirm() end
+        end)
+      end
       return
     end
-    self.confirmUntil = nil
-    self.label:SetText("Reset all")
+    ClearResetConfirm()
     for key in pairs(overlays) do
       if overlays[key]:IsShown() and Frames.CanChange(key) then Frames.Reset(key); Place(overlays[key]) end
     end
   end)
-  -- Escape ends unlock mode.
-  bar:SetScript("OnHide", function() if active then Unlock.Stop() end end)
+  -- Escape ends unlock mode (defer return-to-Settings so CloseSpecialWindows doesn't re-hide it in the same loop).
+  bar:SetScript("OnHide", function()
+    ClearResetConfirm()
+    if active then Unlock.Stop(true) end
+  end)
   if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, "ReadyToWorkUnlockBar") end
   bar:Hide()
 end
@@ -367,11 +383,12 @@ function Unlock.Start(key, onStop)
   stopCallback = type(onStop) == "function" and onStop or nil
   bar.text:SetText(key and ("Moving %s: drag to move · mouse wheel resizes · right-click resets"):format(Frames.Movable()[key].title:lower())
     or "Edit Mode: drag outlines to move · mouse wheel resizes · right-click resets")
+  if bar.clearResetConfirm then bar.clearResetConfirm() end
   bar:Show()
   return true
 end
 
-function Unlock.Stop()
+function Unlock.Stop(fromEscape)
   active = false
   previewing = false
   for _, overlay in pairs(overlays) do
@@ -380,10 +397,17 @@ function Unlock.Stop()
     overlay:Hide()
   end
   RestoreAllTargets()
+  if bar and bar.clearResetConfirm then bar.clearResetConfirm() end
   if bar and bar:IsShown() then bar:Hide() end
   local cb = stopCallback
   stopCallback = nil
-  if cb then pcall(cb) end
+  if cb then
+    if fromEscape and C_Timer and C_Timer.After then
+      C_Timer.After(0, function() pcall(cb) end)
+    else
+      pcall(cb)
+    end
+  end
 end
 
 function Unlock.Active()

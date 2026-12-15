@@ -225,8 +225,23 @@ local function VendorChips(db)
   return chips
 end
 
+local function VendorStrip(db)
+  local n = Count(db.included)
+  return {
+    chips = VendorChips(db),
+    action = {
+      label = n > 0 and ("Manage vendor items (%d)"):format(n) or "Manage vendor items",
+      style = "primary",
+      tip = "Opens the searchable, paginated Auto-vendor Items Manager to search, filter by White/Green/In bags, pick from bags, preview sales, or clear remembered items.",
+      run = function()
+        if Helper.Vendor and Helper.Vendor.OpenItemsManager then Helper.Vendor.OpenItemsManager() end
+      end,
+    },
+  }
+end
+
 Declare{
-  key = "vendor", title = "Auto-sell & auto-repair", oldTitle = "Vendors", aliases = { "Sell & repair", "Auto-sell greys", "Auto-sell grays" }, command = "vendor",
+  key = "vendor", title = "Auto-sell & auto-repair", oldTitle = "Vendors", aliases = { "Sell & repair", "Auto-sell greys", "Auto-sell grays", "vendor items", "auto-vendor" }, command = "vendor",
   icon = "INV_Misc_Coin_01", group = "Bags & Vendors", section = true, perChar = true,
   description = "Repairs and sells grays plus chosen white or green items when you open a vendor.",
   rowTip = "Repairs and sells your gray items when a vendor opens. Hold Shift while opening the vendor to skip both once.",
@@ -245,7 +260,7 @@ Declare{
     }
   end,
   statusChips = VendorChips,
-  strip = VendorChips,
+  strip = VendorStrip,
   columns = { left = { "behaviour" }, right = { "lists" }, split = 0.45 },
   cardTitles = { lists = "Remembered items" },
   openCards = { lists = true },
@@ -265,6 +280,11 @@ Declare{
     { type = "toggle", key = "reportChat", label = "Report in chat",
       requires = MUTE_REQ, enabled = NotMuted,
       tip = "Says in chat what was repaired and sold at each vendor visit." },
+    { type = "action", label = "Vendor log", card = "lists", header = true,
+      tip = "Opens the searchable, paginated Vendor activity log (sales, repairs, and buybacks).",
+      run = function()
+        if Helper.Vendor and Helper.Vendor.OpenItemsManager then Helper.Vendor.OpenItemsManager("log") end
+      end },
     { type = "custom", render = "vendorItems", card = "lists", label = "Remembered items",
       tip = "White or green items sold with your grays. Drop an item from your bags here, or choose from your bags." },
   },
@@ -278,6 +298,7 @@ Declare{
     if not vendor then return end
     if changed.included and vendor.HoldRestoredItems then vendor.HoldRestoredItems(previous or {}) end
     if vendor.UpdateButton then vendor.UpdateButton() end
+    if vendor.RefreshItemsManager then vendor.RefreshItemsManager() end
   end,
 }
 
@@ -313,6 +334,27 @@ Declare{
     chips[#chips + 1] = { label = "Never opened", value = tostring(Count(db.skip)) }
     return chips
   end,
+  strip = function(db)
+    local opener = Helper.Opener
+    local waiting = opener and opener.WaitingCount and opener.WaitingCount() or 0
+    local n = Count(db.skip)
+    return {
+      chips = {
+        { label = "Waiting", value = tostring(waiting), tone = waiting > 0 and "accent" or nil },
+        { label = "Free slots", value = tostring(Helper.FreeSlots and Helper.FreeSlots() or 0) },
+        { label = "Never opened", value = tostring(n) },
+      },
+      action = {
+        label = n > 0 and ("Manage containers (%d)"):format(n) or "Manage containers",
+        style = "primary",
+        tip = "Opens the searchable Auto-open Containers Manager to manage skipped containers, inspect bag containers, and retry failed opens.",
+        run = function()
+          if Helper.Opener and Helper.Opener.OpenManager then Helper.Opener.OpenManager()
+          elseif Helper.Managers and Helper.Managers.OpenAutoOpen then Helper.Managers.OpenAutoOpen() end
+        end,
+      },
+    }
+  end,
   alert = function()
     local opener = Helper.Opener
     if opener and opener.IsPausedForSpace and opener.IsPausedForSpace() then
@@ -345,26 +387,60 @@ Declare{
     { type = "toggle", key = "chat", label = "Report in chat", cmd = "chat",
       requires = MUTE_REQ, enabled = NotMuted,
       tip = "Says in chat what was opened." },
+    { type = "action", label = "Manage all...", card = "lists", header = true, noEdit = true,
+      tip = "Opens the searchable Auto-open Containers Manager.",
+      run = function()
+        if Helper.Opener and Helper.Opener.OpenManager then Helper.Opener.OpenManager()
+        elseif Helper.Managers and Helper.Managers.OpenAutoOpen then Helper.Managers.OpenAutoOpen() end
+      end },
     { type = "build", label = "Never open", card = "lists",
       tip = "Containers that are never opened by themselves. Tick one to leave it closed.",
       build = function(root, db, _, _, kit)
         local opener = Helper.Opener
         local never = kit.Submenu(root, "Never open")
-        local listed = {}
-        for itemID, link in pairs(opener.Openable()) do
-          listed[itemID] = true
-          kit.Check(never, link or ("item " .. itemID), function() return db.skip[itemID] ~= nil end, function()
-            opener.SetSkip(itemID, link, db.skip[itemID] == nil)
-          end)
+        local entries, seen = {}, {}
+        local function sortKey(text)
+          if type(text) ~= "string" then return "" end
+          local p = text:match("|h%[(.-)%]|h") or text
+          p = p:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
+          return p:lower()
         end
         for itemID, link in pairs(db.skip) do
-          if not listed[itemID] then
-            kit.Check(never, type(link) == "string" and link or ("item " .. itemID), function() return db.skip[itemID] ~= nil end,
-              function() opener.SetSkip(itemID, link, db.skip[itemID] == nil) end)
+          seen[itemID] = true
+          local label = type(link) == "string" and link or ("item " .. itemID)
+          entries[#entries + 1] = { id = itemID, link = link, label = label, skipped = true, sort = sortKey(label) }
+        end
+        for itemID, link in pairs(opener.Openable()) do
+          if not seen[itemID] then
+            seen[itemID] = true
+            local label = link or ("item " .. itemID)
+            entries[#entries + 1] = { id = itemID, link = link, label = label, skipped = false, sort = sortKey(label) }
           end
         end
-        if not next(listed) and not next(db.skip) then
+        table.sort(entries, function(a, b)
+          if a.skipped ~= b.skipped then return a.skipped end
+          if a.sort ~= b.sort then return a.sort < b.sort end
+          return a.id < b.id
+        end)
+        if #entries == 0 then
           never:CreateButton("No containers in your bags.")
+          return
+        end
+        local limit = root.settingsWindow and math.min(#entries, 5) or #entries
+        for i = 1, limit do
+          local e = entries[i]
+          kit.Check(never, e.label, function() return db.skip[e.id] ~= nil end, function()
+            opener.SetSkip(e.id, e.link, db.skip[e.id] == nil)
+          end)
+        end
+        if root.settingsWindow and #entries > 5 then
+          local more = never:CreateButton("")
+          more.total = #entries
+          more.noun = "containers"
+          more.openManager = function()
+            if Helper.Opener and Helper.Opener.OpenManager then Helper.Opener.OpenManager()
+            elseif Helper.Managers and Helper.Managers.OpenAutoOpen then Helper.Managers.OpenAutoOpen() end
+          end
         end
       end },
   },
@@ -559,6 +635,14 @@ Declare{
         end
       end },
     Word("Reset position", "reset", "Puts the loot roll window back where it started.", { name = "Reset loot roll position", card = "appearance" }),
+    { type = "action", label = "Browse history", card = "lists", header = true, noEdit = true,
+      tip = "Opens the searchable, paginated Loot roll history browser across all 10 saved dungeon & raid runs.",
+      run = function()
+        if Helper.LootRoll and Helper.LootRoll.OpenHistoryManager then Helper.LootRoll.OpenHistoryManager()
+        elseif Helper.Managers and Helper.Managers.OpenLootHistory then Helper.Managers.OpenLootHistory() end
+      end },
+    { type = "custom", render = "lootRollRules", card = "lists", label = "Auto-roll rules",
+      tip = "Per-character items set to Always Greed or Always Pass." },
     { type = "custom", render = "lootRollHistory", card = "lists", label = "Roll history",
       tip = "Rolls from your last 10 dungeons and raids, newest to oldest. Open-world rolls still use the roll window without cluttering history." },
   },
@@ -572,9 +656,10 @@ Declare{
   icon = "INV_Letter_15", group = "Bags & Vendors", section = true,
   description = "Collects gold & items safely, and adds an Alts & Recent picker to Send Mail.",
   rowTip = "Safe one-click Collect all / Gold only bar on your inbox plus an Alts & Recent dropdown on Send Mail. Never deletes letters or touches CoD/GM mail.",
-  defaults = { enabled = true, keepFree = 0, altPicker = true, reportChat = true, recent = {} },
-  prefs = { "enabled", "keepFree", "altPicker", "reportChat", "recent" },
-  noReset = { recent = true },
+  defaults = { enabled = true, keepFree = 0, altPicker = true, reportChat = true, recent = {}, favorites = {} },
+  prefs = { "enabled", "keepFree", "altPicker", "reportChat", "recent", "favorites" },
+  atomic = { recent = true, favorites = true },
+  noReset = { recent = true, favorites = true },
   status = function(db)
     local mail = Helper.Mailbox
     if mail and mail.IsOpen and mail.IsOpen() then
@@ -620,14 +705,26 @@ Declare{
   end,
   strip = function()
     local mail = Helper.Mailbox
-    if not (mail and mail.IsOpen and mail.IsOpen()) then return nil end
-    local sum = mail.Summary and mail.Summary() or { gold = 0, stacks = 0 }
-    return {
-      { label = "Inbox gold", value = sum.gold > 0 and Helper.Money(sum.gold) or "None",
-        tone = sum.gold > 0 and "accent" or "dim" },
-      { label = "Attachments",
+    local chips = {}
+    if mail and mail.IsOpen and mail.IsOpen() then
+      local sum = mail.Summary and mail.Summary() or { gold = 0, stacks = 0 }
+      chips[#chips + 1] = { label = "Inbox gold", value = sum.gold > 0 and Helper.Money(sum.gold) or "None",
+        tone = sum.gold > 0 and "accent" or "dim" }
+      chips[#chips + 1] = { label = "Attachments",
         value = sum.stacks > 0 and ("%d stack%s"):format(sum.stacks, sum.stacks == 1 and "" or "s") or "None",
-        tone = sum.stacks > 0 and "accent" or "dim" },
+        tone = sum.stacks > 0 and "accent" or "dim" }
+    end
+    return {
+      chips = chips,
+      action = {
+        label = "Manage recipients",
+        style = "primary",
+        tip = "Opens the searchable Mailbox Recipients Manager to add Favorites (with Forever two-word names), inspect same-faction alts, or clear recent recipients.",
+        run = function()
+          if Helper.Mailbox and Helper.Mailbox.OpenManager then Helper.Mailbox.OpenManager()
+          elseif Helper.Managers and Helper.Managers.OpenMailbox then Helper.Managers.OpenMailbox() end
+        end,
+      },
     }
   end,
   cardTitles = { lists = "Recipients" },
@@ -695,6 +792,26 @@ Declare{
         { label = "Free slots", value = tostring(Helper.FreeSlots and Helper.FreeSlots() or 0) },
       },
       note = "Alt-drag to move, Alt-scroll to resize, or right-click for settings.",
+    }
+  end,
+  strip = function(db)
+    local k, inc = Count(db.keep), Count(db.included)
+    local total = k + inc
+    return {
+      chips = {
+        { label = "Protected", value = tostring(k), tone = k > 0 and "accent" or nil },
+        { label = "Included", value = tostring(inc), tone = inc > 0 and "warn" or nil },
+        { label = "Free slots", value = tostring(Helper.FreeSlots and Helper.FreeSlots() or 0) },
+      },
+      action = {
+        label = total > 0 and ("Manage destroy lists (%d)"):format(total) or "Manage destroy lists",
+        style = "primary",
+        tip = "Opens the searchable, paginated Quick Destroy Manager to protect/include items, pick from bags, or inspect the destroy queue.",
+        run = function()
+          if Helper.Destroy and Helper.Destroy.OpenManager then Helper.Destroy.OpenManager()
+          elseif Helper.Managers and Helper.Managers.OpenQuickDestroy then Helper.Managers.OpenQuickDestroy() end
+        end,
+      },
     }
   end,
   cardTitles = { lists = "Protected & included" },
@@ -802,6 +919,7 @@ Declare{
   -- specs = { [spec] = { base, autoUpdate } } }. Undo of a load is kept for the session only.
   data = { bars = {} },
   prefs = { "enabled", "button", "direction", "reportChat" },
+  watchProfiles = true,
   -- (every entry is built for the spec active when the page opens, and does nothing after a spec switch)
   context = function()
     local bars = Bars()
@@ -826,7 +944,18 @@ Declare{
     return BarProfileChips(ctx, true)
   end,
   strip = function(_, ctx)
-    return BarProfileChips(ctx, false)
+    return {
+      chips = BarProfileChips(ctx, false),
+      action = {
+        label = "Manage bar profiles",
+        style = "primary",
+        tip = "Opens the searchable, paginated Bar Profiles Manager to save, load, copy, rename, delete profiles, or inspect pending talent spells.",
+        run = function()
+          if Helper.BarLayouts and Helper.BarLayouts.OpenManager then Helper.BarLayouts.OpenManager()
+          elseif Helper.Managers and Helper.Managers.OpenBarProfiles then Helper.Managers.OpenBarProfiles() end
+        end,
+      },
+    }
   end,
   cardTitles = { lists = "Saved profiles" },
   columns = { left = { "behaviour" }, right = { "lists", "appearance" }, split = 0.46 },
@@ -914,6 +1043,25 @@ Declare{
       { label = "Kept ranks", value = tostring(kept), tone = kept > 0 and "accent" or nil },
     }
   end,
+  strip = function(db)
+    local kept = Count(db.keepRanks)
+    return {
+      chips = {
+        { label = "Rank upgrades", value = db.enabled and "Active" or "Off", tone = db.enabled and "accent" or "dim" },
+        { label = "New spells", value = db.autoPlace and "Auto-place" or "Manual", tone = db.autoPlace and "accent" or "dim" },
+        { label = "Kept ranks", value = tostring(kept), tone = kept > 0 and "accent" or nil },
+      },
+      action = {
+        label = kept > 0 and ("Manage spell ranks (%d)"):format(kept) or "Manage spell ranks",
+        style = "primary",
+        tip = "Opens the searchable Spell Ranks Manager to browse lower-rank spells on your bars or spellbook and pin ranks.",
+        run = function()
+          if Helper.MaxSpells and Helper.MaxSpells.OpenManager then Helper.MaxSpells.OpenManager()
+          elseif Helper.Managers and Helper.Managers.OpenSpellRanks then Helper.Managers.OpenSpellRanks() end
+        end,
+      },
+    }
+  end,
   cardTitles = { lists = "Kept lower ranks" },
   columns = { left = { "behaviour" }, right = { "lists" }, split = 0.46 },
   openCards = { lists = true },
@@ -982,6 +1130,23 @@ Declare{
       { label = "Tracking", value = tracking, tone = (db.kills or db.loot) and "accent" or "dim" },
       { label = "Scope", value = db.targetOnly and "Target only" or "All nameplates" },
       { label = "Groups", value = db.partyGuesses and "Includes party guesses" or "Your quests only" },
+    }
+  end,
+  strip = function(db)
+    local tracking = (db.kills and db.loot) and "Kills & loot" or db.kills and "Kills only" or db.loot and "Loot only" or "Nothing"
+    return {
+      chips = {
+        { label = "Tracking", value = tracking, tone = (db.kills or db.loot) and "accent" or "dim" },
+        { label = "Scope", value = db.targetOnly and "Target only" or "All nameplates" },
+      },
+      action = {
+        label = "Inspect quest log",
+        style = "primary",
+        tip = "Opens the searchable Diagnostics & Reference window on the Quest marker log tab.",
+        run = function()
+          if Helper.Managers and Helper.Managers.OpenDiagnostics then Helper.Managers.OpenDiagnostics("quests") end
+        end,
+      },
     }
   end,
   openCards = { appearance = true },
@@ -1128,7 +1293,17 @@ Declare{
         chips[#chips + 1] = chip
       end
     end
-    return chips
+    return {
+      chips = chips,
+      action = {
+        label = "Browse gather data",
+        style = "primary",
+        tip = "Opens the searchable Forever Gather Reference table (herbs, veins, locked chests, fishing pools, and zone skill bands).",
+        run = function()
+          if Helper.Managers and Helper.Managers.OpenDiagnostics then Helper.Managers.OpenDiagnostics("gather") end
+        end,
+      },
+    }
   end,
   options = {
     { type = "choice", key = "mode", label = "Show tooltips for", cmd = "mode",
@@ -1187,6 +1362,21 @@ Declare{
       { label = "Time in air", value = FlightClock(seconds), tone = seconds > 0 and "accent" or nil },
     }
   end,
+  strip = function(db)
+    local n = Count(db.times)
+    return {
+      chips = {},
+      action = {
+        label = n > 0 and ("Browse routes (%d)"):format(n) or "Browse routes",
+        style = "primary",
+        tip = "Opens the searchable Flight Routes Manager showing learned and bundled routes, faction, and Base vs. +20% Legacy speed buckets.",
+        run = function()
+          if Helper.Flight and Helper.Flight.OpenManager then Helper.Flight.OpenManager()
+          elseif Helper.Managers and Helper.Managers.OpenFlightRoutes then Helper.Managers.OpenFlightRoutes() end
+        end,
+      },
+    }
+  end,
   openCards = { appearance = true },
   columns = { left = { "behaviour" }, right = { "appearance" }, split = 0.50 },
   cardSummary = { appearance = function() return "Preview & position" end },
@@ -1241,6 +1431,25 @@ Declare{
         { label = "On minimap", value = tostring(Count(db.ignored)) },
       },
       note = "Left-click: fan + Settings button · Right-click: settings",
+    }
+  end,
+  strip = function(db)
+    local count = Helper.FanButtons and #Helper.FanButtons(true) or 0
+    local ign = Count(db.ignored)
+    return {
+      chips = {
+        { label = "In fan", value = db.enabled and tostring(count) or "Off", tone = db.enabled and "accent" or "dim" },
+        { label = "On minimap", value = tostring(ign) },
+      },
+      action = {
+        label = "Manage buttons",
+        style = "primary",
+        tip = "Opens the searchable Minimap Buttons Manager to filter In fan / Ignored / Not loaded buttons and prune unloaded addons.",
+        run = function()
+          if Helper.OpenMinimapManager then Helper.OpenMinimapManager()
+          elseif Helper.Managers and Helper.Managers.OpenMinimapButtons then Helper.Managers.OpenMinimapButtons() end
+        end,
+      },
     }
   end,
   cardOrder = { "behaviour", "appearance", "lists" },
@@ -1307,6 +1516,21 @@ Declare{
     for _ in pairs(Helper.Frames and Helper.Frames.Movable() or {}) do count = count + 1 end
     return {
       { label = "Movable frames", value = tostring(count), tone = "accent" },
+    }
+  end,
+  strip = function()
+    local chars = Helper.Characters and Helper.Characters.List and #Helper.Characters.List() or 0
+    return {
+      chips = {},
+      action = {
+        label = chars > 0 and ("Manage characters (%d)"):format(chars) or "Manage characters",
+        style = "primary",
+        tip = "Opens the searchable Characters Copy & Cleanup Manager to selectively copy per-character helpers or delete old character data.",
+        run = function()
+          if Helper.Characters and Helper.Characters.OpenManager then Helper.Characters.OpenManager()
+          elseif Helper.Managers and Helper.Managers.OpenCharacters then Helper.Managers.OpenCharacters() end
+        end,
+      },
     }
   end,
   options = {

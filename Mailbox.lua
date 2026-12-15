@@ -123,7 +123,7 @@ local function PendingState(take, now)
   end
   local nowCount = Read(GetInboxNumItems) or 0
   if take.kind == "money" then
-    if nowCount ~= take.inboxCount then
+    if nowCount < take.inboxCount then
       return "done", take.copper or 0
     end
     if type(GetInboxHeaderInfo) == "function" then
@@ -144,7 +144,7 @@ local function PendingState(take, now)
     return "failed"
   end
   if take.kind == "item" then
-    if nowCount ~= take.inboxCount then
+    if nowCount < take.inboxCount then
       return "done", take.count or 1
     end
     local has, curID = HasAttachment(take.mailIndex, take.slot)
@@ -211,8 +211,10 @@ function Mail.Recipients()
       seen[(myName .. "-" .. myRealm:gsub("%s+", "")):lower()] = true
     end
   end
+  local myFaction = Read(UnitFactionGroup, "player")
   for _, info in ipairs(Helper.Characters and Helper.Characters.List() or {}) do
-    local target, crossRealm = FormatAltTarget(info, myRealm)
+    local sameFaction = (type(myFaction) ~= "string" or myFaction == "" or type(info.faction) ~= "string" or info.faction == "" or info.faction == myFaction)
+    local target, crossRealm = sameFaction and FormatAltTarget(info, myRealm) or nil, false
     if target then
       seen[target:lower()] = true
       if info.name then seen[info.name:lower()] = true end
@@ -292,6 +294,73 @@ function Mail.RemoveRecent(target)
   return removed
 end
 
+function Mail.Favorites()
+  local out = {}
+  for _, name in ipairs(type(settings and settings.favorites) == "table" and settings.favorites or {}) do
+    if type(name) == "string" and name ~= "" then out[#out + 1] = name end
+  end
+  table.sort(out, function(a, b) return a:lower() < b:lower() end)
+  return out
+end
+
+function Mail.IsFavorite(target)
+  if not (settings and type(settings.favorites) == "table" and type(target) == "string") then return false end
+  local lower = target:match("^%s*(.-)%s*$"):lower()
+  if lower == "" then return false end
+  for _, name in ipairs(settings.favorites) do
+    if type(name) == "string" and name:lower() == lower then return true end
+  end
+  return false
+end
+
+function Mail.AddFavorite(target)
+  if not settings or type(target) ~= "string" then return false end
+  local clean = target:match("^%s*(.-)%s*$") or ""
+  if clean == "" then return false end
+  local lower = clean:lower()
+  local function apply()
+    if type(settings.favorites) ~= "table" then settings.favorites = {} end
+    for _, existing in ipairs(settings.favorites) do
+      if type(existing) == "string" and existing:lower() == lower then return end
+    end
+    settings.favorites[#settings.favorites + 1] = clean
+  end
+  if Helper.Store and Helper.Store.Edit then
+    Helper.Store.Edit("mailbox", "Add favorite recipient", apply)
+  else
+    apply()
+  end
+  UpdateUI()
+  if Helper.RefreshSettings then Helper.RefreshSettings("Mailbox") end
+  return true
+end
+
+function Mail.RemoveFavorite(target)
+  if not (settings and type(settings.favorites) == "table" and type(target) == "string") then return false end
+  local lower = target:match("^%s*(.-)%s*$"):lower()
+  if lower == "" then return false end
+  local removed = false
+  local function apply()
+    for i = #settings.favorites, 1, -1 do
+      local entry = settings.favorites[i]
+      if type(entry) ~= "string" or entry:lower() == lower then
+        table.remove(settings.favorites, i)
+        removed = true
+      end
+    end
+  end
+  if Helper.Store and Helper.Store.Edit then
+    Helper.Store.Edit("mailbox", "Remove favorite recipient", apply)
+  else
+    apply()
+  end
+  if removed then
+    UpdateUI()
+    if Helper.RefreshSettings then Helper.RefreshSettings("Mailbox") end
+  end
+  return removed
+end
+
 local function MakeBarButton(parent, name, text, style)
   local W = Helper.Widgets
   if W and W.Surface and W.Highlight and W.Font and W.Style then
@@ -319,7 +388,6 @@ UpdateUI = function()
     local showBar = open and enabled and inboxShown
     mailBar:SetShown(showBar)
     if showBar then
-      local sum = Mail.Summary()
       if running then
         mailBar.status:SetText(running == "gold" and "Collecting gold..." or "Collecting mail...")
         mailBar.allBtn:SetText(running == "all" and "Stop" or "Collect all")
@@ -327,6 +395,7 @@ UpdateUI = function()
         if mailBar.allBtn.SetEnabled then mailBar.allBtn:SetEnabled(running == "all") end
         if mailBar.goldBtn.SetEnabled then mailBar.goldBtn:SetEnabled(running == "gold") end
       else
+        local sum = Mail.Summary()
         local statusParts = {}
         if sum.gold > 0 then statusParts[#statusParts + 1] = Helper.Money(sum.gold) end
         if sum.stacks > 0 then
@@ -369,11 +438,24 @@ local function OpenRecipientMenu(anchor)
   local alts, recent = Mail.Recipients()
   if _G.MenuUtil and _G.MenuUtil.CreateContextMenu then
     _G.MenuUtil.CreateContextMenu(anchor, function(_, root)
-      if #alts == 0 and #recent == 0 then
+      local favs = Mail.Favorites()
+      if #favs == 0 and #alts == 0 and #recent == 0 then
         root:CreateTitle("No alts or recent recipients yet")
+        if Mail.OpenManager then
+          if root.CreateDivider then root:CreateDivider() end
+          root:CreateButton("Manage recipients...", function() Mail.OpenManager() end)
+        end
         return
       end
+      if #favs > 0 then
+        root:CreateTitle("Favorites")
+        for _, name in ipairs(favs) do
+          local target = name
+          root:CreateButton(target, function() Mail.FillRecipient(target) end)
+        end
+      end
       if #alts > 0 then
+        if #favs > 0 and root.CreateDivider then root:CreateDivider() end
         root:CreateTitle("Characters")
         for _, entry in ipairs(alts) do
           local target = entry.target
@@ -381,7 +463,7 @@ local function OpenRecipientMenu(anchor)
         end
       end
       if #recent > 0 then
-        if #alts > 0 and root.CreateDivider then root:CreateDivider() end
+        if (#favs > 0 or #alts > 0) and root.CreateDivider then root:CreateDivider() end
         root:CreateTitle("Recent")
         for _, name in ipairs(recent) do
           local target = name
@@ -389,8 +471,21 @@ local function OpenRecipientMenu(anchor)
         end
         if root.CreateDivider then root:CreateDivider() end
         root:CreateButton("Clear recent", function()
-          if settings then settings.recent = {} end
+          local clear = function()
+            if settings then settings.recent = {} end
+          end
+          if Helper.Store and Helper.Store.Edit then
+            Helper.Store.Edit("mailbox", "Clear recent recipients", clear)
+          else
+            clear()
+          end
+          UpdateUI()
+          if Helper.RefreshSettings then Helper.RefreshSettings("Mailbox") end
         end)
+      end
+      if Mail.OpenManager then
+        if root.CreateDivider then root:CreateDivider() end
+        root:CreateButton("Manage recipients...", function() Mail.OpenManager() end)
       end
     end)
     return
@@ -518,9 +613,14 @@ function Mail.Stop(cancelled)
   end
   if disabledBlizzBtn then
     disabledBlizzBtn = false
-    local blizzBtn = BlizzardOpenAllButton()
-    if blizzBtn and type(blizzBtn.Enable) == "function" then
-      pcall(blizzBtn.Enable, blizzBtn)
+    if type(_G.InboxFrame_Update) == "function" then
+      pcall(_G.InboxFrame_Update)
+    else
+      local blizzBtn = BlizzardOpenAllButton()
+      if blizzBtn and type(blizzBtn.Enable) == "function" then
+        local rem = Mail.Summary()
+        if rem.gold > 0 or rem.stacks > 0 then pcall(blizzBtn.Enable, blizzBtn) end
+      end
     end
   end
   local curMoney = Read(GetMoney) or startMoney
@@ -567,11 +667,11 @@ local function Step()
     lastInboxCount = total
     mailIndex = 1
     attachIndex = MAX_ATTACHMENTS
-    Wipe(failedSlots)
   end
   while mailIndex <= total do
-    local ok, _, _, _, _, money, cod, _, itemCount, _, _, _, _, isGM = pcall(GetInboxHeaderInfo, mailIndex)
-    money, cod, itemCount, isGM = Plain(money), Plain(cod), Plain(itemCount), Plain(isGM)
+    local ok, _, _, sender, subject, money, cod, _, itemCount, _, _, _, _, isGM = pcall(GetInboxHeaderInfo, mailIndex)
+    sender, subject, money, cod, itemCount, isGM = Plain(sender), Plain(subject), Plain(money), Plain(cod), Plain(itemCount), Plain(isGM)
+    local mailSig = ("%s\0%s\0%s"):format(tostring(sender or ""), tostring(subject or ""), tostring(tonumber(money) or 0))
     if not ok or isGM == true or (tonumber(cod) or 0) > 0 then
       mailIndex = mailIndex + 1
       attachIndex = MAX_ATTACHMENTS
@@ -579,7 +679,7 @@ local function Step()
       local copper = tonumber(money) or 0
       local hasMoney = copper > 0
         or (C_Mail and type(C_Mail.HasInboxMoney) == "function" and Read(C_Mail.HasInboxMoney, mailIndex) == true)
-      local moneyKey = mailIndex .. ":money"
+      local moneyKey = mailSig .. ":money"
       if hasMoney and not failedSlots[moneyKey] and type(TakeInboxMoney) == "function" then
         settleMoneyUntil = nil
         tookMoney = true
@@ -599,7 +699,7 @@ local function Step()
         while attachIndex >= 1 do
           local slot = attachIndex
           attachIndex = attachIndex - 1
-          local slotKey = mailIndex .. ":" .. slot
+          local slotKey = mailSig .. ":" .. slot
           if not failedSlots[slotKey] then
             local has, itemID, qty, isCur = HasAttachment(mailIndex, slot)
             if has and not (not isCur and itemID and failedItems[itemID]) then
@@ -654,6 +754,13 @@ function Mail.Collect(mode)
   if not open or not (settings and settings.enabled) then
     return false
   end
+  if C_Mail and type(C_Mail.IsCommandPending) == "function" and Read(C_Mail.IsCommandPending) == true then
+    return false
+  end
+  local blizzBtn = BlizzardOpenAllButton()
+  if blizzBtn and type(blizzBtn.IsEnabled) == "function" and not blizzBtn:IsEnabled() and not disabledBlizzBtn then
+    return false
+  end
   local sum = Mail.Summary()
   if mode == "gold" and sum.gold <= 0 then return false end
   if mode == "all" and sum.gold <= 0 and sum.stacks <= 0 then return false end
@@ -664,7 +771,6 @@ function Mail.Collect(mode)
       or "Free at least one bag slot first.")
     return false
   end
-  local blizzBtn = BlizzardOpenAllButton()
   if blizzBtn and type(blizzBtn.IsEnabled) == "function" and blizzBtn:IsEnabled() and type(blizzBtn.Disable) == "function" then
     pcall(blizzBtn.Disable, blizzBtn)
     disabledBlizzBtn = true
@@ -756,12 +862,15 @@ Helper.Feature(function()
     end
   end)
 
-  Helper.On("MAIL_CLOSED", function()
+  local function CloseMailbox()
     lastAttemptedRecipient = nil
     Mail.Stop(true)
     open = false
     UpdateUI()
-  end)
+  end
+
+  Helper.On("MAIL_CLOSED", CloseMailbox)
+  Helper.On("PLAYER_ENTERING_WORLD", CloseMailbox)
 
   local function command(rest)
     local first, second = (rest or ""):match("^(%S*)%s*(.-)$")

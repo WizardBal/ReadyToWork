@@ -17,7 +17,7 @@ do
   local getMeta = C_AddOns and C_AddOns.GetAddOnMetadata
   local ok, version = false, nil
   if type(getMeta) == "function" then ok, version = pcall(getMeta, ADDON, "Version") end
-  Helper.version = ok and type(version) == "string" and version ~= "" and version or "2.3.0"
+  Helper.version = ok and type(version) == "string" and version ~= "" and version or "2.4.0"
 end
 
 local POOR = Enum and Enum.ItemQuality and Enum.ItemQuality.Poor or 0
@@ -30,8 +30,10 @@ Helper.UseItem = container.UseContainerItem or UseContainerItem
 Helper.PickupItem = container.PickupContainerItem or PickupContainerItem
 
 function Helper.Print(message)
-  if Helper.EditorOutput then Helper.EditorOutput(tostring(message)); return end
-  print("|cff79cfffReadyToWork:|r " .. tostring(message))
+  if issecretvalue and issecretvalue(message) then message = "<secret>" end
+  local text = tostring(message)
+  if Helper.EditorOutput then Helper.EditorOutput(text); return end
+  print("|cff79cfffReadyToWork:|r " .. text)
 end
 
 function Helper.ChatMuted()
@@ -110,7 +112,15 @@ function Helper.GroupChannel()
   local function InGroup(category)
     if type(IsInGroup) ~= "function" then return false end
     local ok, yes = pcall(IsInGroup, category)
-    return ok and yes == true
+    return ok and not (issecretvalue and issecretvalue(yes)) and yes == true
+  end
+  local function InRaid(category)
+    if type(IsInRaid) ~= "function" then return false end
+    local ok, yes = pcall(IsInRaid, category)
+    return ok and not (issecretvalue and issecretvalue(yes)) and yes == true
+  end
+  if InRaid(LE_PARTY_CATEGORY_HOME) then
+    return "RAID"
   end
   if InGroup(LE_PARTY_CATEGORY_HOME) then
     return "PARTY"
@@ -122,6 +132,8 @@ end
 
 -- Sends `text` to your group (see GroupChannel). Returns whether it was sent.
 function Helper.SendGroup(text)
+  if issecretvalue and issecretvalue(text) then return false end
+  if type(text) ~= "string" or text == "" then return false end
   local channel = Helper.GroupChannel()
   if not channel then return false end
   if C_ChatInfo and C_ChatInfo.InChatMessagingLockdown then
@@ -315,10 +327,16 @@ end
 local function IsRealmText(text, realm, normRealm)
   if not ReadableText(text) then return false end
   local low = text:lower()
-  if ReadableText(realm) and (low == realm:lower() or low == realm:gsub("%s+", ""):lower()) then
-    return true
+  local compact = low:gsub("[%s%-']", "")
+  if ReadableText(realm) then
+    local rLow = realm:lower()
+    if low == rLow or compact == rLow:gsub("[%s%-']", "") then return true end
   end
-  return ReadableText(normRealm) and low == normRealm:lower()
+  if ReadableText(normRealm) then
+    local nLow = normRealm:lower()
+    if low == nLow or compact == nLow:gsub("[%s%-']", "") then return true end
+  end
+  return false
 end
 
 local function CombineNameAndSurname(first, second, realm, normRealm)
@@ -331,7 +349,7 @@ local function CombineNameAndSurname(first, second, realm, normRealm)
 end
 
 local function ReadPlayerRealmInfo()
-  local realm, normRealm, regional = nil, nil, false
+  local realm, normRealm, regional = nil, nil, nil
   if type(GetRealmName) == "function" then
     local ok, r = pcall(GetRealmName)
     if ok and ReadableText(r) then realm = r end
@@ -343,7 +361,9 @@ local function ReadPlayerRealmInfo()
   local regFn = _G.RegionalUniqueNamesEnabled
   if type(regFn) == "function" then
     local ok, flag = pcall(regFn)
-    if ok and flag == true then regional = true end
+    if ok and not (issecretvalue and issecretvalue(flag)) and type(flag) == "boolean" then
+      regional = flag
+    end
   end
   return realm, normRealm, regional
 end
@@ -366,11 +386,12 @@ function Helper.UnitDisplayName(unit)
       if not ReadableText(second) and ReadableText(b) then second = b end
     end
   end
-  local combined = CombineNameAndSurname(first, second, realm, normRealm)
+  local allowSurname = (unit == "player") or (regional ~= false)
+  local combined = allowSurname and CombineNameAndSurname(first, second, realm, normRealm) or (ReadableText(first) and first or nil)
   if ReadableText(combined) and combined:find(" ", 1, true) then
     return combined
   end
-  if regional and type(GetUnitName) == "function" then
+  if regional == true and type(GetUnitName) == "function" then
     local ok, uName = pcall(GetUnitName, unit, true)
     if ok and ReadableText(uName) then
       local clean = uName:gsub("%s*%([^%)]+%)$", "")
@@ -452,6 +473,7 @@ function Helper.BindCharacter(saved)
       end
       if key == "lootRoll" and type(legacy.history) == "table" then
         targetChar[key].history = DeepCopy(legacy.history)
+        legacy.history = nil
       end
       if key == "maxSpells" and type(legacy.seen) == "table" and type(legacy.seen[charKey]) == "table" then
         targetChar[key].seen = { [charKey] = DeepCopy(legacy.seen[charKey]) }
@@ -525,12 +547,9 @@ function Helper.BindCharacter(saved)
         local okU, a, b = pcall(UnitNameFromGUID, otherKey)
         if okU and ReadableText(a) then fn, sn = a, b end
       end
-      if (not ReadableText(fn) or not ReadableText(sn)) and type(GetPlayerInfoByGUID) == "function" then
-        local okP, _, _, _, _, _, a, b = pcall(GetPlayerInfoByGUID, otherKey)
-        if okP and ReadableText(a) then
-          if not ReadableText(fn) then fn = a end
-          if not ReadableText(sn) then sn = b end
-        end
+      if not ReadableText(fn) and type(GetPlayerInfoByGUID) == "function" then
+        local okP, _, _, _, _, _, a = pcall(GetPlayerInfoByGUID, otherKey)
+        if okP and ReadableText(a) then fn = a end
       end
       local full = CombineNameAndSurname(fn, sn, info.realm or realm, normRealm)
       if ReadableText(full) and full:find(" ", 1, true) then
@@ -540,19 +559,16 @@ function Helper.BindCharacter(saved)
   end
 
   local view = {}
-  for _, key in ipairs(Helper.featureOrder) do
-    local spec = Helper.features[key]
-    if spec and spec.perChar then
-      view[key] = char[key]
-    end
-  end
   setmetatable(view, {
-    __index = saved,
+    __index = function(_, key)
+      local spec = Helper.features[key]
+      if spec and spec.perChar then return char[key] end
+      return saved[key]
+    end,
     __newindex = function(_, key, value)
       local spec = Helper.features[key]
       if spec and spec.perChar then
         char[key] = value
-        view[key] = value
       else
         saved[key] = value
       end
@@ -613,17 +629,23 @@ function Helper.Characters.CopyFeature(sourceKey, featureKey)
 
   local label = FormatCharLabel(srcChar)
   local captured = spec.capture and spec.capture(dst)
+  local before = {}
+  for _, field in ipairs(spec.prefs or {}) do before[field] = DeepCopy(dst[field]) end
   local changed, count = {}, 0
   local function applyCopy()
     for _, field in ipairs(spec.prefs or {}) do
       local nextVal = src[field]
       if not ValuesEqual(dst[field], nextVal) then
         dst[field] = DeepCopy(nextVal)
+      end
+    end
+    if spec.defaults then FillDefaults(dst, spec.defaults) end
+    for _, field in ipairs(spec.prefs or {}) do
+      if not ValuesEqual(before[field], dst[field]) then
         changed[field] = true
         count = count + 1
       end
     end
-    if spec.defaults then FillDefaults(dst, spec.defaults) end
   end
   if Helper.Store and Helper.Store.Edit then
     Helper.Store.Edit(featureKey, "Copy from " .. (srcChar.name or label), applyCopy)
@@ -632,6 +654,9 @@ function Helper.Characters.CopyFeature(sourceKey, featureKey)
     end
   else
     applyCopy()
+    if count > 0 and spec.apply then
+      pcall(spec.apply, changed, dst, spec.command and Helper.commands[spec.command], captured)
+    end
   end
   return true, count, label
 end
@@ -640,15 +665,63 @@ function Helper.Characters.CopyAll(sourceKey)
   local saved = Helper.saved
   local srcChar = saved and type(saved.chars) == "table" and saved.chars[sourceKey]
   if type(srcChar) ~= "table" or sourceKey == Helper.charKey then return false end
-  local copied = 0
+  local perCharKeys = {}
   for _, key in ipairs(Helper.featureOrder) do
     local spec = Helper.features[key]
-    if spec and spec.perChar then
+    if spec and spec.perChar then perCharKeys[#perCharKeys + 1] = key end
+  end
+  local label = FormatCharLabel(srcChar)
+  local copied = 0
+  local function runAll()
+    for _, key in ipairs(perCharKeys) do
       local ok, count = Helper.Characters.CopyFeature(sourceKey, key)
       if ok and count > 0 then copied = copied + 1 end
     end
   end
-  return true, copied, FormatCharLabel(srcChar)
+  if Helper.Store and Helper.Store.EditBatch then
+    Helper.Store.EditBatch(perCharKeys, "Copy all from " .. (srcChar.name or label), runAll)
+  else
+    runAll()
+  end
+  return true, copied, label
+end
+
+function Helper.Characters.CopySelected(sourceKey, featureKeys)
+  local saved = Helper.saved
+  local srcChar = saved and type(saved.chars) == "table" and saved.chars[sourceKey]
+  if type(srcChar) ~= "table" or sourceKey == Helper.charKey or type(featureKeys) ~= "table" then
+    return false, 0, nil
+  end
+  local wanted = {}
+  for _, key in ipairs(featureKeys) do
+    local spec = Helper.features[key]
+    if spec and spec.perChar then wanted[#wanted + 1] = key end
+  end
+  if #wanted == 0 then return false, 0, FormatCharLabel(srcChar) end
+  local label = FormatCharLabel(srcChar)
+  local copied = 0
+  local function runSelected()
+    for _, key in ipairs(wanted) do
+      local ok, count = Helper.Characters.CopyFeature(sourceKey, key)
+      if ok and count > 0 then copied = copied + 1 end
+    end
+  end
+  if Helper.Store and Helper.Store.EditBatch then
+    Helper.Store.EditBatch(wanted, "Copy selected from " .. (srcChar.name or label), runSelected)
+  else
+    runSelected()
+  end
+  return true, copied, label
+end
+
+function Helper.Characters.Delete(charKey)
+  local saved = Helper.saved
+  if not (saved and type(saved.chars) == "table" and charKey and charKey ~= Helper.charKey) then
+    return false
+  end
+  if saved.chars[charKey] == nil then return false end
+  saved.chars[charKey] = nil
+  return true
 end
 
 -- Prepares the saved table: migrations first (they read the old shapes), then any missing defaults.
@@ -765,7 +838,12 @@ Helper.commands.copy = function(_, typed)
   if featureArg ~= "" then
     local spec = Helper.FeatureByName and Helper.FeatureByName(featureArg)
     if not (spec and spec.perChar) then
-      Helper.Print("Per-character helpers you can copy: vendor, destroy, open, spells, talk.")
+      local cmds = {}
+      for _, k in ipairs(Helper.featureOrder) do
+        local s = Helper.features[k]
+        if s and s.perChar then cmds[#cmds + 1] = s.command or k end
+      end
+      Helper.Print("Per-character helpers you can copy: " .. table.concat(cmds, ", ") .. ".")
       return
     end
     local ok, changed, label = Helper.Characters.CopyFeature(entry.key, spec.key)
@@ -801,7 +879,9 @@ SlashCmdList.READYTOWORK = function(message)
     local feature = Helper.FeatureForCommand(word)
     if feature and Helper.Store then
       local label = ("/rtw %s%s"):format(word, rest ~= "" and (" " .. rest) or "")
-      Call(Helper.Store.Edit, feature, label, function() command(rest, typed) end)
+      local spec = Helper.features[feature]
+      Call(Helper.Store.Edit, feature, label, function() command(rest, typed) end,
+        { profiles = (feature == "barProfiles") or (spec and spec.watchProfiles == true) })
     else
       Call(command, rest, typed)
     end
