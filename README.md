@@ -1,6 +1,6 @@
 # ReadyToWork
 
-Quality-of-life helpers for **World of Warcraft: Forever** (`v2.4.0`).
+Quality-of-life helpers for **World of Warcraft: Forever** (`v2.4.1`).
 
 Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over automatically, and `/bh`, `/balhelper`, `/minifan`, and `/mmfan` still work alongside `/rtw` and `/readytowork`.
 
@@ -95,9 +95,9 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 - **Commands:** `/rtw train [on|off|all|chat]`.
 
 ### Gather tooltips (`/rtw gather`)
-- Adds required skill vs. your current skill (with gear/racial bonuses) to tooltips of herbs, ore veins, locked chests, fishing pools, and skinnable/gatherable corpses — **red-only by default** (only shown when your skill is too low, plus a compact sure-catch target on fishable pools below guaranteed catch), with a **Show all skill levels** toggle (`all on|off`) if you also want orange / yellow / green / gray skill-up bands.
+- Adds required skill vs. your current skill (with gear/racial/enchant bonuses) to tooltips of herbs, ore veins, locked chests, fishing pools, and skinnable/gatherable corpses (including level 61 -> 305, level 62 / The Beast -> 310, and level 63 / ?? Raid Boss -> 315) — **red-only by default** (only shown when your skill is too low, plus a compact sure-catch target on fishable pools below guaranteed catch), with a **Show all skill levels** toggle (`all on|off`) if you also want orange / yellow / green / gray skill-up bands.
 - **Auto (trained skills)** mode (default) shows tooltips only for your character's trained skills; switch to **Custom selection** to toggle **Herbs**, **Ore**, **Corpses**, **Locked chests**, and **Fishing pools** individually.
-- **Commands:** `/rtw gather [on|off|auto|custom|all [on|off]|red [on|off]|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off]`.
+- **Commands:** `/rtw gather [on|off|auto|custom|all [on|off]|red [on|off]|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off|probe]`.
 
 ### Flight timer (`/rtw flight`)
 - Displays a countdown bar while on a flight path, using your own timed flights first, then ForeverDungeonJournal / InFlight Classic Era estimates (`FlightTimes.lua`), then continent-pace distance estimates, adjusting for the Frequent Flier perk.

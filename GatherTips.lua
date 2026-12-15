@@ -28,6 +28,23 @@ local CORPSE_LINES = {
   { "UNIT_SKINNABLE_LEATHER", "skin" }, { "UNIT_SKINNABLE_HERB", "herb" },
   { "UNIT_SKINNABLE_ROCK", "mine" }, { "UNIT_SKINNABLE_BOLTS", "eng" },
 }
+-- Skinnable Classic/Forever worldboss (rank 3 -> "Level ?? ... (Boss)", UnitLevel == -1)
+-- creatures whose true server level is below 63 (verified against CMaNGOS + QuestieDB Forever
+-- 1.60.1 + ForeverDungeonJournal): The Beast in UBRS (NPC 10430) is level 62 (Skinning 310).
+local BOSS_LEVEL_BY_NAME = {
+  ["The Beast"] = 62,
+  ["Die Bestie"] = 62,
+  ["La Bête"] = 62,
+  ["La Bestia"] = 62,
+  ["A Fera"] = 62,
+}
+local SKINNABLE_BOSS_NAMES = {
+  ["the beast"] = true, ["die bestie"] = true, ["la bête"] = true, ["la bestia"] = true, ["a fera"] = true,
+  ["chillhowl"] = true, ["khalith the dreadspinner"] = true, ["elder tangleclaw"] = true,
+  ["old gloomlurker"] = true, ["bandalar"] = true, ["the wild king"] = true,
+  ["sylvestris dusksong"] = true, ["onyxia"] = true, ["magmadar"] = true,
+}
+local SKINNABLE_NAME_KEYWORDS = { "yeti", "wendigo", "worgen", "silithid", "nerubian" }
 
 local settings
 local skillCache = {}
@@ -47,6 +64,12 @@ local function Readable(value)
   return true
 end
 
+local function IsSecret(value)
+  if issecretvalue and issecretvalue(value) then return true end
+  if canaccessvalue and not canaccessvalue(value) then return true end
+  return false
+end
+
 local function Plain(value)
   if Readable(value) then return value end
 end
@@ -60,6 +83,277 @@ end
 local function Text(line)
   local text = Readable(line) and type(line) == "table" and Plain(line.leftText)
   return type(text) == "string" and text or nil
+end
+
+local function CleanText(text)
+  if type(text) ~= "string" then return nil end
+  local clean = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
+  return clean:match("^%s*(.-)%s*$")
+end
+
+local cachedCorpseFmt, cachedCorpsePat
+local function CorpseTitlePattern()
+  local fmt = _G and Plain(_G.CORPSE_TOOLTIP)
+  if fmt == cachedCorpseFmt and cachedCorpsePat then return cachedCorpsePat end
+  cachedCorpseFmt = fmt
+  if type(fmt) == "string" and fmt ~= "" then
+    local pat = fmt:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")
+    pat = pat:gsub("%%%%%d*%%?%$?s", "(.+)", 1)
+    if pat:find("(.+)", 1, true) then
+      cachedCorpsePat = "^" .. pat .. "$"
+      return cachedCorpsePat
+    end
+  end
+  cachedCorpsePat = "^[Cc]orpse of%s+(.+)$"
+  return cachedCorpsePat
+end
+
+local function CleanCorpseTitle(text)
+  local clean = CleanText(text)
+  if not clean or clean == "" then return nil end
+  local inner = clean:match(CorpseTitlePattern()) or clean:match("^[Cc]orpse of%s+(.+)$")
+  return inner and inner:match("^%s*(.-)%s*$") or clean
+end
+
+local function IsRedRGB(r, g, b)
+  return type(r) == "number" and type(g) == "number" and type(b) == "number"
+    and r >= 0.8 and g <= 0.35 and b <= 0.35
+end
+
+local function GatherBandFromRGB(r, g, b)
+  if type(r) ~= "number" or type(g) ~= "number" or type(b) ~= "number" then return nil end
+  if IsRedRGB(r, g, b) then return "red" end
+  if r >= 0.85 and g >= 0.40 and g <= 0.65 and b <= 0.35 then return "orange" end
+  if r >= 0.85 and g >= 0.92 and b <= 0.25 then return "yellow" end -- excludes gold (1, 0.82, 0)
+  if r <= 0.40 and g >= 0.60 and b <= 0.40 then return "green" end
+  return nil
+end
+
+local function LineRGB(line)
+  if not (Readable(line) and type(line) == "table") then return nil end
+  local col = Plain(line.leftColor)
+  if type(col) ~= "table" then return nil end
+  if type(col.GetRGB) == "function" then
+    local ok, cr, cg, cb = pcall(col.GetRGB, col)
+    if ok then
+      local r, g, b = Plain(cr), Plain(cg), Plain(cb)
+      if type(r) == "number" and type(g) == "number" and type(b) == "number" then return r, g, b end
+    end
+  else
+    local r, g, b = Plain(col.r), Plain(col.g), Plain(col.b)
+    if type(r) == "number" and type(g) == "number" and type(b) == "number" then return r, g, b end
+  end
+end
+
+local function IsRedLine(line, rawText)
+  local r, g, b = LineRGB(line)
+  if IsRedRGB(r, g, b) then return true end
+  if type(rawText) == "string" then
+    if rawText:find("^%s*|cnRED_FONT_COLOR:") then return true end
+    local rh, gh, bh = rawText:match("^%s*|c%x%x(%x%x)(%x%x)(%x%x)")
+    if rh and gh and bh then
+      local cr, cg, cb = tonumber(rh, 16), tonumber(gh, 16), tonumber(bh, 16)
+      if cr and cg and cb and IsRedRGB(cr / 255, cg / 255, cb / 255) then return true end
+    end
+  end
+  return false
+end
+
+local function HasSecretUnitName(lines)
+  if type(lines) ~= "table" then return false end
+  local first = lines[1]
+  return Readable(first) and type(first) == "table" and IsSecret(first.leftText)
+end
+
+local cachedLevelFmt, cachedLevelPat
+local function LevelPattern()
+  local fmt = _G and Plain(_G.TOOLTIP_UNIT_LEVEL)
+  if fmt == cachedLevelFmt and cachedLevelPat then return cachedLevelPat end
+  cachedLevelFmt = fmt
+  if type(fmt) == "string" and fmt ~= "" then
+    local pat = fmt:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")
+    local hasNum = pat:find("%%%%%d*%%?%$?d") ~= nil
+    if hasNum then
+      pat = pat:gsub("%%%%%d*%%?%$?d", "(%%d+)", 1):gsub("%%%%%d*%%?%$?s", ".-")
+    else
+      pat = pat:gsub("%%%%%d*%%?%$?s", "(%%d+)", 1):gsub("%%%%%d*%%?%$?s", ".-")
+    end
+    if pat:find("(%d+)", 1, true) then
+      cachedLevelPat = pat
+      return pat
+    end
+  end
+  cachedLevelPat = "[Ll]evel%s+(%d+)"
+  return cachedLevelPat
+end
+
+local function TooltipLevel(lines)
+  if type(lines) ~= "table" then return nil end
+  local unitLevelType = Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.UnitLevel
+  if unitLevelType ~= nil then
+    for _, line in ipairs(lines) do
+      if Readable(line) and type(line) == "table" and Plain(line.type) == unitLevelType then
+        local clean = CleanText(Text(line))
+        if clean then
+          local lvl = clean:match("(%d+)")
+          if lvl then return tonumber(lvl) end
+        end
+      end
+    end
+  end
+  local pat = LevelPattern()
+  for _, line in ipairs(lines) do
+    local clean = CleanText(Text(line))
+    if clean then
+      local lvl = clean:match(pat) or clean:match("[Ll]evel%s+(%d+)")
+      if lvl then return tonumber(lvl) end
+    end
+  end
+end
+
+local function InspectCorpseLines(lines)
+  if type(lines) ~= "table" then return false, false, nil end
+  local titleName = lines[1] and CleanCorpseTitle(Text(lines[1])) or nil
+  local hasBossTag, hasSkullText = false, false
+  local bossWord = _G and Plain(_G.BOSS)
+  local bossToken = type(bossWord) == "string" and bossWord ~= "" and ("(" .. CleanText(bossWord) .. ")") or nil
+  local unitLevelType = Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.UnitLevel
+  local skullPat = LevelPattern():gsub("%%(%d%+%)", "%%?%%?")
+  for _, line in ipairs(lines) do
+    local clean = CleanText(Text(line))
+    if clean and clean ~= "" then
+      if not hasBossTag then
+        if clean:find("%(%s*[Bb][Oo][Ss][Ss]%s*%)") or (bossToken and clean:find(bossToken, 1, true)) then
+          hasBossTag = true
+        end
+      end
+      if not hasSkullText then
+        local isLevelLine = unitLevelType ~= nil and Readable(line) and type(line) == "table"
+          and Plain(line.type) == unitLevelType
+        if (isLevelLine and clean:find("??", 1, true))
+          or clean:find("[Ll]evel%s+%?%?")
+          or (skullPat ~= LevelPattern() and clean:find(skullPat)) then
+          hasSkullText = true
+        end
+      end
+    end
+  end
+  return hasBossTag, hasSkullText, titleName
+end
+
+local function MatchesCorpsePair(clean, pair)
+  if not clean or clean == "" then return false end
+  local wanted = _G and Plain(_G[pair[1]])
+  if type(wanted) == "string" and clean == CleanText(wanted) then return true end
+  local reqFmt = _G and Plain(_G.ITEM_REQ_SKILL)
+  local sname = SKILL_NAMES[pair[2]]
+  if sname then
+    if clean == ("Requires " .. sname) then return true end
+    if type(reqFmt) == "string" and reqFmt:find("%%s") then
+      local ok, formatted = pcall(string.format, reqFmt, sname)
+      if ok and type(formatted) == "string" and clean == CleanText(formatted) then return true end
+    end
+  end
+  return false
+end
+
+local function HasCorpseSkillLine(lines)
+  if type(lines) ~= "table" then return false end
+  for _, line in ipairs(lines) do
+    local clean = CleanText(Text(line))
+    if clean and clean ~= "" then
+      for _, pair in ipairs(CORPSE_LINES) do
+        if MatchesCorpsePair(clean, pair) then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+local ReadTooltipLineColor
+local function DetectSecretCorpseGather(lines, tooltip)
+  if not HasSecretUnitName(lines) then return nil end
+  local lineTypes = Enum and Enum.TooltipDataLineType
+  local unitLevelType = lineTypes and lineTypes.UnitLevel or 47
+  local unitDeadType = lineTypes and lineTypes.UnitDead or 49
+  local hasDeadLine = false
+  for _, line in ipairs(lines) do
+    if Readable(line) and type(line) == "table" and Plain(line.type) == unitDeadType then
+      hasDeadLine = true
+      break
+    end
+  end
+  local anchorType = hasDeadLine and unitDeadType or unitLevelType
+  local seenAnchor = false
+  for i, line in ipairs(lines) do
+    local lineOk = Readable(line) and type(line) == "table"
+    local ltype = lineOk and Plain(line.type) or nil
+    if ltype == anchorType then
+      seenAnchor = true
+    elseif seenAnchor and lineOk and IsSecret(line.leftText)
+      and (ltype == 0 or ltype == 41 or ltype == 42 or ltype == 43) then
+      local r, g, b = LineRGB(line)
+      if not r and tooltip and ReadTooltipLineColor then
+        local lineIdx = Plain(line.lineIndex)
+        r, g, b = ReadTooltipLineColor(tooltip, type(lineIdx) == "number" and lineIdx > 0 and lineIdx or i)
+      end
+      local band = GatherBandFromRGB(r, g, b)
+      if band then
+        return band
+      end
+    end
+  end
+  return nil
+end
+
+local NON_SKINNABLE_TYPES = {
+  "elemental", "mechanical", "undead", "demon", "totem", "aberration", "giant",
+}
+
+local function IsExcludedCreatureType(val)
+  if type(val) ~= "string" or val == "" then return false end
+  local low = val:lower()
+  for _, bad in ipairs(NON_SKINNABLE_TYPES) do
+    if low:find("%f[%a]" .. bad .. "%f[^%a]") then return true end
+  end
+  return false
+end
+
+local function IsSkinnableCreatureFallback(lines, extra)
+  if not (settings and settings.mode == "custom" and settings.corpses == true) then return false end
+  if not (type(extra) == "table" and extra.isDeadNpc == true) then return false end
+  if Gather.Skill("skin") ~= nil then return false end
+  if HasSecretUnitName(lines) then return false end
+  if IsExcludedCreatureType(extra.creatureType) then return false end
+  local beastWord = _G and Plain(_G.CREATURE_TYPE_BEAST)
+  local dragonWord = _G and Plain(_G.CREATURE_TYPE_DRAGONKIN)
+  local function isSkinType(val)
+    if type(val) ~= "string" or val == "" then return false end
+    local low = val:lower()
+    if low:find("%f[%a]beast%f[^%a]") or low:find("%f[%a]dragonkin%f[^%a]") then return true end
+    if type(beastWord) == "string" and beastWord ~= "" and low:find(beastWord:lower(), 1, true) then return true end
+    if type(dragonWord) == "string" and dragonWord ~= "" and low:find(dragonWord:lower(), 1, true) then return true end
+    return false
+  end
+  if isSkinType(extra.creatureType) then return true end
+  for _, line in ipairs(lines) do
+    local clean = CleanText(Text(line))
+    if clean then
+      if IsExcludedCreatureType(clean) then return false end
+      if isSkinType(clean) then return true end
+    end
+  end
+  local name = extra.unitName or (lines[1] and CleanCorpseTitle(Text(lines[1]))) or nil
+  if type(name) == "string" and name ~= "" then
+    local low = name:lower()
+    if SKINNABLE_BOSS_NAMES[low] then return true end
+    for _, kw in ipairs(SKINNABLE_NAME_KEYWORDS) do
+      if low:find(kw, 1, true) then return true end
+    end
+  end
+  return false
 end
 
 local function ReadSkillLive(id, kind)
@@ -312,30 +606,116 @@ function Gather.ObjectLine(name, guid)
   end
 end
 
+local function ResolveCorpseNeed(lines, level, extra)
+  local resolvedLevel = (type(level) == "number" and level > 0) and level or TooltipLevel(lines)
+  local hasBossTag, hasSkullText, titleName = InspectCorpseLines(lines)
+  local isSkull = (level == -1) or hasSkullText or (type(extra) == "table" and extra.isSkull == true)
+  local playerLevel = type(extra) == "table" and type(extra.playerLevel) == "number" and extra.playerLevel or nil
+  local maxCap = type(extra) == "table" and type(extra.maxPlayerLevel) == "number" and extra.maxPlayerLevel > 0
+    and extra.maxPlayerLevel or 60
+  local isBoss = (type(extra) == "table" and extra.isBoss == true)
+    or hasBossTag
+    or (titleName ~= nil and BOSS_LEVEL_BY_NAME[titleName] ~= nil)
+    or (isSkull and playerLevel ~= nil and playerLevel >= maxCap)
+  if not resolvedLevel and isBoss then
+    resolvedLevel = (titleName and BOSS_LEVEL_BY_NAME[titleName])
+      or ((playerLevel and playerLevel > maxCap) and (playerLevel + 3) or (maxCap + 3))
+  end
+  return Gather.CorpseNeed(resolvedLevel), isSkull, playerLevel
+end
+
+local function FormatCorpseResult(kind, lines, level, extra, isRedHint, rank, bonus, name)
+  local need, isSkull, playerLevel = ResolveCorpseNeed(lines, level, extra)
+  if need then
+    return FilterLine(Gather.Line(kind, need, rank, bonus, name))
+  end
+  if isSkull and playerLevel and playerLevel > 0 then
+    local minNeed = Gather.CorpseNeed(playerLevel + 10)
+    if minNeed then
+      if rank == nil then rank, bonus, name = Gather.Skill(kind) end
+      local sname = name or SKILL_NAMES[kind]
+      local isRed = isRedHint or not rank or (rank + (bonus or 0) < minNeed)
+      local color = isRed and "red" or Gather.Color(rank, bonus, minNeed)
+      return FilterLine(("%s %d+ · %s"):format(sname, minNeed, You(rank, bonus)), color)
+    end
+  end
+  if rank == nil then rank, bonus, name = Gather.Skill(kind) end
+  local unkColor = isRedHint and "red" or "grey"
+  return FilterLine(("%s: level unknown · %s"):format(name or SKILL_NAMES[kind], You(rank, bonus)), unkColor)
+end
+
+local SECRET_CORPSE_KINDS = { "skin", "mine", "herb", "eng" }
+
+local function FormatSecretCorpseLine(lines, level, extra, observedBand)
+  local learned = {}
+  for _, kind in ipairs(SECRET_CORPSE_KINDS) do
+    local rank, bonus, name = Gather.Skill(kind)
+    if rank then
+      learned[#learned + 1] = { kind = kind, rank = rank, bonus = bonus, name = name or SKILL_NAMES[kind] }
+    end
+  end
+  if #learned == 0 then return nil end
+  local need, isSkull, playerLevel = ResolveCorpseNeed(lines, level, extra)
+  local matched = learned
+  if #learned > 1 and need then
+    local byBand = {}
+    for _, entry in ipairs(learned) do
+      if Gather.Color(entry.rank, entry.bonus, need) == observedBand then
+        byBand[#byBand + 1] = entry
+      end
+    end
+    if #byBand > 0 then matched = byBand end
+  end
+  if #matched == 1 then
+    local entry = matched[1]
+    return FormatCorpseResult(entry.kind, lines, level, extra, observedBand == "red", entry.rank, entry.bonus, entry.name)
+  end
+  local parts = {}
+  for _, entry in ipairs(matched) do
+    local val = entry.bonus and entry.bonus ~= 0 and ("%d (%+d)"):format(entry.rank, entry.bonus) or tostring(entry.rank)
+    parts[#parts + 1] = entry.name .. " " .. val
+  end
+  local skillSummary = table.concat(parts, " / ")
+  if need then
+    return FilterLine(("Gather %d · %s"):format(need, skillSummary), observedBand)
+  end
+  if isSkull and playerLevel and playerLevel > 0 then
+    local minNeed = Gather.CorpseNeed(playerLevel + 10)
+    if minNeed then
+      return FilterLine(("Gather %d+ · %s"):format(minNeed, skillSummary), observedBand)
+    end
+  end
+  return FilterLine(("Gather: level unknown · %s"):format(skillSummary), observedBand)
+end
+
 -- The line a corpse's tooltip gets: the game says "Skinnable" (or "Requires Herbalism", ...), not how much.
-function Gather.CorpseLine(lines, level)
+function Gather.CorpseLine(lines, level, extra)
   if not settings or type(lines) ~= "table" then return nil end
   local auto = settings.mode == "auto"
   if not auto and not settings.corpses then return nil end
   for _, line in ipairs(lines) do
-    local text = Text(line)
-    if text then
+    local rawText = Text(line)
+    local cleanText = rawText and CleanText(rawText) or nil
+    if cleanText and cleanText ~= "" then
       for _, pair in ipairs(CORPSE_LINES) do
-        local wanted = _G[pair[1]]
-        if type(wanted) == "string" and text == wanted then
+        if MatchesCorpsePair(cleanText, pair) then
           local rank, bonus, name
           if auto then
             rank, bonus, name = Gather.Skill(pair[2])
             if not rank then return nil end
           end
-          local need = Gather.CorpseNeed(level)
-          if not need then
-            if rank == nil then rank, bonus, name = Gather.Skill(pair[2]) end
-            return FilterLine(("%s: level unknown · %s"):format(name or SKILL_NAMES[pair[2]], You(rank, bonus)), "grey")
-          end
-          return FilterLine(Gather.Line(pair[2], need, rank, bonus, name))
+          return FormatCorpseResult(pair[2], lines, level, extra, IsRedLine(line, rawText), rank, bonus, name)
         end
       end
+    end
+  end
+  if type(extra) == "table" and extra.isDeadNpc == true then
+    local observedBand = DetectSecretCorpseGather(lines, extra.tooltip)
+    if observedBand then
+      return FormatSecretCorpseLine(lines, level, extra, observedBand)
+    end
+    if IsSkinnableCreatureFallback(lines, extra) then
+      return FormatCorpseResult("skin", lines, level, extra, true, nil, nil, nil)
     end
   end
 end
@@ -397,40 +777,6 @@ end
 
 local WORDS = { herbs = "Herbs", ore = "Ore", corpses = "Corpses", chests = "Locked chests", fishing = "Fishing pools" }
 
-local cachedLevelFmt, cachedLevelPat
-local function LevelPattern()
-  local fmt = _G and _G.TOOLTIP_UNIT_LEVEL
-  if fmt == cachedLevelFmt and cachedLevelPat then return cachedLevelPat end
-  cachedLevelFmt = fmt
-  if type(fmt) == "string" and fmt ~= "" then
-    local pat = fmt:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")
-    local hasNum = pat:find("%%%%%d*%%?%$?d") ~= nil
-    if hasNum then
-      pat = pat:gsub("%%%%%d*%%?%$?d", "(%%d+)", 1):gsub("%%%%%d*%%?%$?s", ".-")
-    else
-      pat = pat:gsub("%%%%%d*%%?%$?s", "(%%d+)", 1):gsub("%%%%%d*%%?%$?s", ".-")
-    end
-    if pat:find("(%d+)", 1, true) then
-      cachedLevelPat = pat
-      return pat
-    end
-  end
-  cachedLevelPat = "[Ll]evel%s+(%d+)"
-  return cachedLevelPat
-end
-
-local function TooltipLevel(lines)
-  if type(lines) ~= "table" then return nil end
-  local pat = LevelPattern()
-  for _, line in ipairs(lines) do
-    local text = Text(line)
-    if text then
-      local lvl = text:match(pat) or text:match("[Ll]evel%s+(%d+)")
-      if lvl then return tonumber(lvl) end
-    end
-  end
-end
-
 local function TooltipPrefix(tooltip)
   local prefix = tooltip and tooltip.GetName and Call(tooltip.GetName, tooltip)
   if type(prefix) == "string" and prefix ~= "" then return prefix end
@@ -442,16 +788,47 @@ local function TooltipLineCount(tooltip)
   return type(n) == "number" and n > 0 and math.min(n, 40) or 6
 end
 
+local function TooltipLeftRegion(tooltip, prefix, index)
+  if type(index) ~= "number" or index <= 0 then return nil end
+  local region = prefix and _G and _G[prefix .. "TextLeft" .. index] or nil
+  if not region and tooltip and type(tooltip.GetLeftLine) == "function" then
+    region = Call(tooltip.GetLeftLine, tooltip, index)
+  end
+  return region
+end
+
+ReadTooltipLineColor = function(tooltip, index)
+  local region = TooltipLeftRegion(tooltip, TooltipPrefix(tooltip), index)
+  if region and region.GetTextColor then
+    local ok, cr, cg, cb = pcall(region.GetTextColor, region)
+    if ok then
+      local r, g, b = Plain(cr), Plain(cg), Plain(cb)
+      if type(r) == "number" and type(g) == "number" and type(b) == "number" then
+        return r, g, b
+      end
+    end
+  end
+end
+
 local function ReadTooltipLines(tooltip)
   local prefix = TooltipPrefix(tooltip)
-  if not (prefix and _G) then return nil end
+  if not prefix and not (tooltip and type(tooltip.GetLeftLine) == "function") then return nil end
   local out = {}
   for i = 1, TooltipLineCount(tooltip) do
-    local region = _G[prefix .. "TextLeft" .. i]
+    local region = TooltipLeftRegion(tooltip, prefix, i)
     if region and region.GetText then
       local text = Call(region.GetText, region)
       if type(text) == "string" and text ~= "" then
-        out[#out + 1] = { leftText = text }
+        local r, g, b
+        if region.GetTextColor then
+          local ok, cr, cg, cb = pcall(region.GetTextColor, region)
+          if ok then r, g, b = Plain(cr), Plain(cg), Plain(cb) end
+        end
+        out[#out + 1] = {
+          leftText = text,
+          leftColor = (type(r) == "number" and type(g) == "number" and type(b) == "number")
+            and { r = r, g = g, b = b } or nil,
+        }
       end
     end
   end
@@ -460,9 +837,10 @@ end
 
 local function HasLine(tooltip, wanted)
   local prefix = TooltipPrefix(tooltip)
-  if not (prefix and _G and type(wanted) == "string") then return false end
+  if type(wanted) ~= "string" then return false end
+  if not prefix and not (tooltip and type(tooltip.GetLeftLine) == "function") then return false end
   for i = 1, TooltipLineCount(tooltip) do
-    local region = _G[prefix .. "TextLeft" .. i]
+    local region = TooltipLeftRegion(tooltip, prefix, i)
     if region and region.GetText and Call(region.GetText, region) == wanted then
       return true
     end
@@ -488,6 +866,119 @@ Helper.Feature(function()
     Helper.On(event, RefreshZoneCache)
   end
 
+  local function ProcessCorpse(tooltip, data)
+    if tooltip ~= GameTooltip or not settings or not settings.enabled
+      or (settings.mode ~= "auto" and not settings.corpses) then
+      return false
+    end
+    if tooltip.IsForbidden and tooltip:IsForbidden() then return false end
+    local dataOk = Readable(data) and type(data) == "table"
+    local dataLines = dataOk and Plain(data.lines) or nil
+    local domLines
+    local lines = dataLines
+    local secretUnitLines = HasSecretUnitName(lines)
+    local hasReadableSkillLine = type(lines) == "table" and HasCorpseSkillLine(lines) or false
+    if type(lines) ~= "table" or not hasReadableSkillLine then
+      domLines = ReadTooltipLines(tooltip)
+      if type(domLines) == "table" and (type(lines) ~= "table" or HasCorpseSkillLine(domLines)) then
+        lines = domLines
+        secretUnitLines = HasSecretUnitName(lines)
+        hasReadableSkillLine = HasCorpseSkillLine(lines)
+      end
+    end
+    if type(lines) ~= "table" then return false end
+    local customNonSkinner = settings.mode == "custom" and settings.corpses == true and Gather.Skill("skin") == nil
+    if not hasReadableSkillLine and not secretUnitLines and not customNonSkinner then
+      return false
+    end
+
+    local guid = dataOk and Plain(data.guid) or nil
+    local unit = type(guid) == "string" and UnitTokenFromGUID and Call(UnitTokenFromGUID, guid) or nil
+    local provenUnit = unit ~= nil
+    if not unit and tooltip.GetUnit then
+      local _, tipUnit = Call(tooltip.GetUnit, tooltip)
+      if type(tipUnit) == "string" and tipUnit ~= "" and (not UnitExists or Call(UnitExists, tipUnit) ~= false) then
+        local candGuid = UnitGUID and Call(UnitGUID, tipUnit)
+        if not (type(guid) == "string" and type(candGuid) == "string" and guid ~= candGuid) then
+          unit = tipUnit
+          provenUnit = true
+        end
+      end
+    end
+    if not unit and UnitExists and Call(UnitExists, "mouseover") then
+      local candGuid = UnitGUID and Call(UnitGUID, "mouseover")
+      if type(guid) == "string" and type(candGuid) == "string" then
+        if guid == candGuid then
+          unit = "mouseover"
+          provenUnit = true
+        end
+      else
+        local tipName = lines[1] and CleanCorpseTitle(Text(lines[1])) or nil
+        local moName = UnitName and Call(UnitName, "mouseover")
+        if not (type(tipName) == "string" and tipName ~= "" and type(moName) == "string" and moName ~= ""
+          and tipName ~= moName) then
+          unit = "mouseover"
+        end
+      end
+    end
+    local rawDead = unit and UnitIsDead and Call(UnitIsDead, unit)
+    local isCorpseUnit = unit and UnitIsCorpse and Call(UnitIsCorpse, unit)
+    if rawDead == false and isCorpseUnit ~= true then
+      if provenUnit then return false end
+      unit = nil
+    end
+
+    local isDeadNpc = unit ~= nil and (rawDead == true or isCorpseUnit == true)
+      and not (UnitIsPlayer and Call(UnitIsPlayer, unit) == true)
+      and not (UnitPlayerControlled and Call(UnitPlayerControlled, unit) == true)
+      and not (UnitReaction and (tonumber(Call(UnitReaction, "player", unit)) or 0) >= 5)
+
+    local rawLevel = unit and UnitLevel and Call(UnitLevel, unit)
+    if (type(rawLevel) ~= "number" or rawLevel <= 0) and unit and UnitEffectiveLevel then
+      local eff = Call(UnitEffectiveLevel, unit)
+      if type(eff) == "number" and eff > 0 then rawLevel = eff end
+    end
+    local level = (type(rawLevel) == "number" and rawLevel > 0) and rawLevel or TooltipLevel(lines)
+    if not level and not secretUnitLines then
+      if domLines == nil then domLines = ReadTooltipLines(tooltip) end
+      if type(domLines) == "table" and domLines ~= lines then
+        level = TooltipLevel(domLines)
+      end
+    end
+    if not level and type(rawLevel) == "number" then level = rawLevel end
+
+    -- If data.lines lacked leftColor on the corpse skill line, backfill from rendered FontStrings.
+    if hasReadableSkillLine and lines == dataLines and (not level or level <= 0) then
+      if domLines == nil then domLines = ReadTooltipLines(tooltip) end
+      if type(domLines) == "table" and HasCorpseSkillLine(domLines) then
+        lines = domLines
+      end
+    end
+
+    local classif = unit and UnitClassification and Call(UnitClassification, unit)
+    local isBoss = (classif == "worldboss")
+      or (unit ~= nil and UnitIsBossMob ~= nil and Call(UnitIsBossMob, unit) == true)
+    local playerLevel = UnitLevel and Call(UnitLevel, "player")
+    local maxPlayerLevel = GetMaxPlayerLevel and Call(GetMaxPlayerLevel)
+    local creatureType = unit and UnitCreatureType and Call(UnitCreatureType, unit)
+    local unitName = unit and UnitName and Call(UnitName, unit)
+    local text, color = Gather.CorpseLine(lines, level, {
+      isBoss = isBoss,
+      isSkull = rawLevel == -1,
+      playerLevel = playerLevel,
+      maxPlayerLevel = maxPlayerLevel,
+      isDeadNpc = isDeadNpc,
+      creatureType = creatureType,
+      unitName = unitName,
+      tooltip = tooltip,
+    })
+    if text and not HasLine(tooltip, text) then
+      Add(tooltip, text, color)
+      return true
+    end
+    return false
+  end
+
   local function ProcessWorldObject(tooltip, data)
     if tooltip ~= GameTooltip or not settings or not settings.enabled then return end
     if tooltip.IsForbidden and tooltip:IsForbidden() then return end
@@ -498,11 +989,22 @@ Helper.Feature(function()
     if not name and _G and _G.GameTooltipTextLeft1 and _G.GameTooltipTextLeft1.GetText then
       name = Call(_G.GameTooltipTextLeft1.GetText, _G.GameTooltipTextLeft1)
     end
-    if type(name) ~= "string" or name == "" then return end
-    local text, color = Gather.ObjectLine(name, guid)
-    if text and not HasLine(tooltip, text) then
-      Add(tooltip, text, color)
+    if type(name) == "string" and name ~= "" then
+      local text, color = Gather.ObjectLine(name, guid)
+      if not text then
+        local cleanName = CleanText(name)
+        if cleanName and cleanName ~= name and cleanName ~= "" then
+          text, color = Gather.ObjectLine(cleanName, guid)
+        end
+      end
+      if text then
+        if not HasLine(tooltip, text) then
+          Add(tooltip, text, color)
+        end
+        return
+      end
     end
+    ProcessCorpse(tooltip, data)
   end
 
   local hasAllTypesHook = false
@@ -519,42 +1021,10 @@ Helper.Feature(function()
       TooltipDataProcessor.AddTooltipPostCall(types.Object, ProcessWorldObject)
     end
     if types.Unit ~= nil then
-      TooltipDataProcessor.AddTooltipPostCall(types.Unit, function(tooltip, data)
-        if tooltip ~= GameTooltip or not settings.enabled or (settings.mode ~= "auto" and not settings.corpses) then
-          return
-        end
-        if tooltip.IsForbidden and tooltip:IsForbidden() then return end
-        local dataOk = Readable(data) and type(data) == "table"
-        local lines = dataOk and Plain(data.lines) or nil
-        if type(lines) ~= "table" then lines = ReadTooltipLines(tooltip) end
-        if type(lines) ~= "table" then return end
-        local guid = dataOk and Plain(data.guid) or nil
-        local unit = type(guid) == "string" and UnitTokenFromGUID and Call(UnitTokenFromGUID, guid) or nil
-        if not unit then
-          local candidate
-          if tooltip.GetUnit then
-            local _, tipUnit = Call(tooltip.GetUnit, tooltip)
-            candidate = tipUnit
-          end
-          if type(candidate) ~= "string" or candidate == "" then candidate = "mouseover" end
-          if UnitExists and Call(UnitExists, candidate) then
-            local candGuid = UnitGUID and Call(UnitGUID, candidate)
-            if not (type(guid) == "string" and type(candGuid) == "string" and guid ~= candGuid) then
-              unit = candidate
-            end
-          end
-        end
-        local dead = unit and UnitIsDead and Call(UnitIsDead, unit)
-        if dead == false then return end
-        local level = unit and UnitLevel and Call(UnitLevel, unit)
-        if type(level) ~= "number" then
-          level = TooltipLevel(lines)
-        end
-        local text, color = Gather.CorpseLine(lines, level)
-        if text and not HasLine(tooltip, text) then
-          Add(tooltip, text, color)
-        end
-      end)
+      TooltipDataProcessor.AddTooltipPostCall(types.Unit, ProcessCorpse)
+    end
+    if types.Corpse ~= nil then
+      TooltipDataProcessor.AddTooltipPostCall(types.Corpse, ProcessCorpse)
     end
     if TooltipDataProcessor.AllTypes ~= nil then
       hasAllTypesHook = true
@@ -591,17 +1061,21 @@ Helper.Feature(function()
       if tooltip.IsForbidden and tooltip:IsForbidden() then return end
       if tooltip.GetItem and Call(tooltip.GetItem, tooltip) ~= nil then return end
       if tooltip.GetSpell and Call(tooltip.GetSpell, tooltip) ~= nil then return end
-      if tooltip.GetUnit and Call(tooltip.GetUnit, tooltip) ~= nil then return end
       local left1 = _G and _G.GameTooltipTextLeft1
       local name = left1 and left1.GetText and Call(left1.GetText, left1) or nil
-      if type(name) ~= "string" or name == "" then return end
-      local text, color = Gather.ObjectLine(name, nil)
-      if text and not HasLine(tooltip, text) then
-        inShow = true
-        Add(tooltip, text, color)
-        if tooltip.Show then pcall(tooltip.Show, tooltip) end
-        inShow = false
+      if type(name) == "string" and name ~= "" and not (tooltip.GetUnit and Call(tooltip.GetUnit, tooltip) ~= nil) then
+        local text, color = Gather.ObjectLine(name, nil)
+        if text and not HasLine(tooltip, text) then
+          inShow = true
+          Add(tooltip, text, color)
+          if tooltip.Show then pcall(tooltip.Show, tooltip) end
+          inShow = false
+          return
+        end
       end
+      inShow = true
+      if ProcessCorpse(tooltip, nil) and tooltip.Show then pcall(tooltip.Show, tooltip) end
+      inShow = false
     end)
   end
 
@@ -634,10 +1108,92 @@ Helper.Feature(function()
       local suffix = settings.mode == "auto"
         and " (Auto mode is active — switch to Custom selection to use manual switches.)" or ""
       Helper.Print(("%s: skill on their tooltips %s.%s"):format(WORDS[word], arg, suffix))
+    elseif word == "probe" then
+      local function DescribeVal(val)
+        if IsSecret(val) then return "<secret>" end
+        if val == nil then return "nil" end
+        if type(val) == "string" then return ('"%s"'):format(val) end
+        return tostring(val)
+      end
+      local function DescribeCall(fn, ...)
+        if type(fn) ~= "function" then return "n/a" end
+        local ok, v = pcall(fn, ...)
+        if not ok then return "<err>" end
+        return DescribeVal(v)
+      end
+      local function DescribeRGB(r, g, b, rawObj)
+        if rawObj ~= nil and IsSecret(rawObj) then return "<secret>" end
+        if IsSecret(r) or IsSecret(g) or IsSecret(b) then return "<secret>" end
+        if type(r) == "number" and type(g) == "number" and type(b) == "number" then
+          return ("%.2f,%.2f,%.2f"):format(r, g, b)
+        end
+        return "nil"
+      end
+      Helper.Print(("Gather probe mouseover: exists=%s dead=%s corpse=%s lvl=%s eff=%s class=%s boss=%s name=%s type=%s"):format(
+        DescribeCall(UnitExists, "mouseover"),
+        DescribeCall(UnitIsDead, "mouseover"),
+        DescribeCall(UnitIsCorpse, "mouseover"),
+        DescribeCall(UnitLevel, "mouseover"),
+        DescribeCall(UnitEffectiveLevel, "mouseover"),
+        DescribeCall(UnitClassification, "mouseover"),
+        DescribeCall(UnitIsBossMob, "mouseover"),
+        DescribeCall(UnitName, "mouseover"),
+        DescribeCall(UnitCreatureType, "mouseover")))
+      local rawData
+      if C_TooltipInfo and type(C_TooltipInfo.GetWorldCursor) == "function" then
+        local ok, d = pcall(C_TooltipInfo.GetWorldCursor)
+        if ok and d ~= nil then rawData = d end
+      end
+      if rawData == nil and GameTooltip and type(GameTooltip.GetPrimaryTooltipData) == "function" then
+        local ok, d = pcall(GameTooltip.GetPrimaryTooltipData, GameTooltip)
+        if ok and d ~= nil then rawData = d end
+      end
+      if rawData == nil then
+        Helper.Print("Gather probe tooltip: no world-cursor or primary tooltip data (hover a corpse first).")
+      elseif not Readable(rawData) or type(rawData) ~= "table" then
+        Helper.Print("Gather probe tooltip: data=" .. DescribeVal(rawData))
+      else
+        local dlines = Plain(rawData.lines)
+        local n = type(dlines) == "table" and #dlines or 0
+        Helper.Print(("Gather probe tooltip: type=%s lines=%d"):format(DescribeVal(rawData.type), n))
+        if type(dlines) == "table" then
+          local prefix = TooltipPrefix(GameTooltip)
+          for i, line in ipairs(dlines) do
+            if not Readable(line) or type(line) ~= "table" then
+              Helper.Print(("  [%d] %s"):format(i, DescribeVal(line)))
+            else
+              local lcol = line.leftColor
+              local lrgb = "nil"
+              if lcol ~= nil then
+                if IsSecret(lcol) then
+                  lrgb = "<secret>"
+                elseif type(lcol) == "table" then
+                  if type(lcol.GetRGB) == "function" then
+                    local cok, cr, cg, cb = pcall(lcol.GetRGB, lcol)
+                    lrgb = cok and DescribeRGB(cr, cg, cb) or "<err>"
+                  else
+                    lrgb = DescribeRGB(lcol.r, lcol.g, lcol.b)
+                  end
+                end
+              end
+              local idx = Plain(line.lineIndex)
+              local fsIdx = type(idx) == "number" and idx > 0 and idx or i
+              local region = TooltipLeftRegion(GameTooltip, prefix, fsIdx)
+              local frgb = "nil"
+              if region and region.GetTextColor then
+                local fok, fr, fg, fb = pcall(region.GetTextColor, region)
+                frgb = fok and DescribeRGB(fr, fg, fb) or "<err>"
+              end
+              Helper.Print(("  [%d] type=%s idx=%s text=%s leftColor=%s fsColor=%s"):format(
+                i, DescribeVal(line.type), DescribeVal(line.lineIndex), DescribeVal(line.leftText), lrgb, frgb))
+            end
+          end
+        end
+      end
     elseif word == "on" or word == "off" or word == "" then
       Helper.Toggle(settings, word, "Gathering skill on tooltips")
     else
-      Helper.Print("/rtw gather [on | off | auto | custom | all [on | off] | red [on | off] | herbs on | off | ore on | off | corpses on | off | chests on | off | fishing on | off]")
+      Helper.Print("/rtw gather [on | off | auto | custom | all [on | off] | red [on | off] | herbs on | off | ore on | off | corpses on | off | chests on | off | fishing on | off | probe]")
     end
   end
   Helper.help[#Helper.help + 1] = "/rtw gather [on | off] - the skill herbs, ore, chests, fishing pools and corpses need, on their tooltips"

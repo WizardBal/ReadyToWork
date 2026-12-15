@@ -1761,6 +1761,26 @@ local function BuildGatherReferenceRows()
     local sure = (tonumber(v) or 0) + 95
     return ("Min %d · Sure %d"):format(req, math.max(1, sure))
   end)
+  for _, band in ipairs({
+    { "Corpse Level 1–9", "Skill 1" },
+    { "Corpse Level 10–19", "Skill (level - 10) × 10 (10–90)" },
+    { "Corpse Level 20–59", "Skill level × 5 (100–295)" },
+    { "Corpse Level 60", "Skill 300" },
+    { "Corpse Level 61", "Skill 305" },
+    { "Corpse Level 62 (incl. The Beast)", "Skill 310" },
+    { "Corpse Level 63 / Raid Boss (??)", "Skill 315" },
+  }) do
+    rows[#rows + 1] = {
+      key = "Skinning:" .. band[1],
+      label = band[1],
+      sortName = band[1],
+      kind = "gather",
+      category = "Skinning",
+      meta = "Skinning · " .. band[2],
+      metaColor = { 0.32, 0.92, 0.68, 1 },
+      search = (band[1] .. " skinning corpse boss " .. band[2]):lower(),
+    }
+  end
   table.sort(rows, ComparePlainName)
   return rows
 end
@@ -1849,7 +1869,9 @@ local diagMgr = Manager.Create({
 
 Managers.OpenDiagnostics = function(tab, search)
   local mapped = tab
-  if tab == "gather" or tab == "herbs" or tab == "mining" or tab == "fishing" then mapped = "gather"
+  if tab == "gather" or tab == "herbs" or tab == "mining" or tab == "fishing"
+    or tab == "skinning" or tab == "skin" or tab == "corpses" then
+    mapped = "gather"
   elseif tab == "spells" or tab == "spell" then mapped = "spells"
   elseif tab == "quests" or tab == "quest" or tab == "questkills" then mapped = "quests" end
   return diagMgr:Open(mapped, search)

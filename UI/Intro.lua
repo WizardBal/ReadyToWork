@@ -14,6 +14,13 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.4.1",
+    newModule = false,
+    notes = {
+      "Gather tooltips — Level 61+ & Raid Boss skinning: resolves required Skinning skill on level 61 (305), level 62 / The Beast (310), and level 63 / '??' Raid Boss (315) corpses (plus below-cap '??' minimum estimates), hooks Corpse/world-cursor tooltips and color-escaped lines, supports secret-text dungeon/raid corpse gather lines safely without false positives on unskinnable mobs, adds Forever Skinning level bands to Browse gather data (/rtw diag skinning), and adds /rtw gather probe.",
+    },
+  },
+  {
     version = "2.4.0",
     newModule = false,
     notes = {
