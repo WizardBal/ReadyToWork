@@ -14,6 +14,13 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.5.1",
+    newModule = false,
+    notes = {
+      "Hotfix — Settings keyboard lockout: fixed an issue on the Settings > Loot rolls page where idle keybind tiles implicitly enabled keyboard capture (swallowing WASD, Space, and hotkeys while Settings was open), and hardened Settings search clear/hide focus handling so keyboard control always returns to the game immediately.",
+    },
+  },
+  {
     version = "2.5.0",
     newModule = false,
     notes = {

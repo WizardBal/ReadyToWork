@@ -1684,6 +1684,11 @@ function bindState.stop()
   local cap = bindState.capture
   if cap and cap.frame then
     local f = cap.frame
+    if f.SetScript then
+      pcall(f.SetScript, f, "OnKeyDown", nil)
+      pcall(f.SetScript, f, "OnKeyUp", nil)
+      pcall(f.SetScript, f, "OnMouseDown", nil)
+    end
     if f.EnableKeyboard then pcall(f.EnableKeyboard, f, false) end
     if f.SetPropagateKeyboardInput then
       if not (type(InCombatLockdown) == "function" and InCombatLockdown() == true) then
@@ -1759,12 +1764,20 @@ editors.lootRollBinds = function(_, option)
       b.key:SetJustifyH("CENTER")
       if b.key.SetWordWrap then b.key:SetWordWrap(false) end
       b:SetScript("OnHide", function(self)
-        if bindState.capture and bindState.capture.frame == self then bindState.stop() end
+        if bindState.capture and bindState.capture.frame == self then
+          bindState.stop()
+        else
+          self:SetScript("OnKeyDown", nil)
+          self:SetScript("OnKeyUp", nil)
+          self:SetScript("OnMouseDown", nil)
+          if self.EnableKeyboard then pcall(self.EnableKeyboard, self, false) end
+        end
       end)
       return b
     end, x, y, tileW, tileH)
 
-    local capturingThis = bindState.capture ~= nil and bindState.capture.kind == slot.kind
+    local kind = slot.kind
+    local capturingThis = bindState.capture ~= nil and bindState.capture.kind == kind
     local _, pretty = readLootBind(slot)
     tile.title:SetText(slot.title)
     tile.title:SetTextColor(unpack(slot.labelColor))
@@ -1779,12 +1792,62 @@ editors.lootRollBinds = function(_, option)
       tile.key:SetText("Press a key...")
       tile.key:SetTextColor(1.0, 0.86, 0.25)
       if tile.border then W.SetColor(tile.border, 1.0, 0.86, 0.25, 0.95) end
+      tile:SetScript("OnKeyDown", function(_, key)
+        local cap = bindState.capture
+        if not cap or cap.kind ~= kind or type(key) ~= "string" then return end
+        if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
+          bindState.stop(); draw(); return
+        end
+        if key == "ESCAPE" then
+          bindState.stop()
+          draw()
+          return
+        end
+        if key == "BACKSPACE" or key == "DELETE" then
+          bindState.stop()
+          if Helper.LootRoll and Helper.LootRoll.ClearBind then Helper.LootRoll.ClearBind(kind) end
+          draw()
+          return
+        end
+        if MODIFIER_KEYS[key] then return end
+        cap.pending = { combo = buildBindCombo(key), key = key }
+      end)
+      tile:SetScript("OnKeyUp", function(_, key)
+        local cap = bindState.capture
+        if not cap or cap.kind ~= kind or not cap.pending then return end
+        if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
+          bindState.stop(); draw(); return
+        end
+        if key ~= cap.pending.key then return end
+        local combo = cap.pending.combo
+        bindState.stop()
+        if Helper.LootRoll and Helper.LootRoll.SetBind then Helper.LootRoll.SetBind(kind, combo) end
+        draw()
+      end)
+      tile:SetScript("OnMouseDown", function(_, mouse)
+        local cap = bindState.capture
+        if not cap or cap.kind ~= kind then return end
+        if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
+          bindState.stop(); draw(); return
+        end
+        if mouse == "MiddleButton" or mouse == "Button4" or mouse == "Button5" then
+          local combo = buildBindCombo(mouse)
+          bindState.stop()
+          if Helper.LootRoll and Helper.LootRoll.SetBind then Helper.LootRoll.SetBind(kind, combo) end
+          draw()
+        end
+      end)
       if tile.EnableKeyboard then pcall(tile.EnableKeyboard, tile, true) end
       if tile.SetPropagateKeyboardInput then
         pcall(tile.SetPropagateKeyboardInput, tile, false)
         tile._propDisabled = true
       end
     else
+      -- Detach keyboard scripts BEFORE EnableKeyboard(false): in WoW, setting a non-nil OnKeyDown/OnKeyUp
+      -- implicitly enables keyboard capture with PropagateKeyboardInput=false and locks out WASD/Space.
+      tile:SetScript("OnKeyDown", nil)
+      tile:SetScript("OnKeyUp", nil)
+      tile:SetScript("OnMouseDown", nil)
       if tile.EnableKeyboard then pcall(tile.EnableKeyboard, tile, false) end
       if tile._propDisabled and tile.SetPropagateKeyboardInput and not inCombat then
         pcall(tile.SetPropagateKeyboardInput, tile, true)
@@ -1801,7 +1864,6 @@ editors.lootRollBinds = function(_, option)
       end
     end
 
-    local kind = slot.kind
     tile:SetScript("OnClick", function(self, mouse)
       if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
         Helper.Print("Cannot change keybinds during combat.")
@@ -1822,54 +1884,6 @@ editors.lootRollBinds = function(_, option)
       bindState.stop()
       bindState.capture = { kind = kind, frame = self, pending = nil }
       draw()
-    end)
-
-    tile:SetScript("OnKeyDown", function(_, key)
-      local cap = bindState.capture
-      if not cap or cap.kind ~= kind or type(key) ~= "string" then return end
-      if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
-        bindState.stop(); draw(); return
-      end
-      if key == "ESCAPE" then
-        bindState.stop()
-        draw()
-        return
-      end
-      if key == "BACKSPACE" or key == "DELETE" then
-        bindState.stop()
-        if Helper.LootRoll and Helper.LootRoll.ClearBind then Helper.LootRoll.ClearBind(kind) end
-        draw()
-        return
-      end
-      if MODIFIER_KEYS[key] then return end
-      cap.pending = { combo = buildBindCombo(key), key = key }
-    end)
-
-    tile:SetScript("OnKeyUp", function(_, key)
-      local cap = bindState.capture
-      if not cap or cap.kind ~= kind or not cap.pending then return end
-      if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
-        bindState.stop(); draw(); return
-      end
-      if key ~= cap.pending.key then return end
-      local combo = cap.pending.combo
-      bindState.stop()
-      if Helper.LootRoll and Helper.LootRoll.SetBind then Helper.LootRoll.SetBind(kind, combo) end
-      draw()
-    end)
-
-    tile:SetScript("OnMouseDown", function(_, mouse)
-      local cap = bindState.capture
-      if not cap or cap.kind ~= kind then return end
-      if type(InCombatLockdown) == "function" and InCombatLockdown() == true then
-        bindState.stop(); draw(); return
-      end
-      if mouse == "MiddleButton" or mouse == "Button4" or mouse == "Button5" then
-        local combo = buildBindCombo(mouse)
-        bindState.stop()
-        if Helper.LootRoll and Helper.LootRoll.SetBind then Helper.LootRoll.SetBind(kind, combo) end
-        draw()
-      end
     end)
 
     W.Tooltip(tile, slot.title, "Left-click and press a key (or modifier + key) to bind item #1 in the roll queue. Right-click to clear. Esc cancels.", "ANCHOR_TOP")
@@ -3117,8 +3131,12 @@ local function build()
   window:SetClampedToScreen(true); window:EnableMouse(true); window:SetMovable(true)
   window:RegisterForDrag("LeftButton")
   window:SetResizable(true)
+  window:SetScript("OnMouseDown", function()
+    clearSearchFocus()
+  end)
   window:SetScript("OnDragStart", function(self)
     if resize then return end
+    clearSearchFocus()
     self.moving = true
     self:StartMoving()
   end)
@@ -3481,6 +3499,7 @@ local function build()
       self:StopMovingOrSizing()
     end
     bindState.stop()
+    clearSearchFocus()
     if Helper.Unlock and Helper.Unlock.Preview then Helper.Unlock.Preview(false) end
     if Helper.Flight and Helper.Flight.HidePreview then Helper.Flight.HidePreview() end
     if Helper.QuestMarkers and Helper.QuestMarkers.hidePreview then Helper.QuestMarkers.hidePreview() end

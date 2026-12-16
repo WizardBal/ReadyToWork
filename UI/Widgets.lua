@@ -435,6 +435,7 @@ function W.Input(parent, name, placeholder)
   clear:Hide()
   clear:SetScript("OnClick", function()
     box:SetText("")
+    if box.ClearFocus then box:ClearFocus() end
     if box.onClear then
       box.onClear(box)
     elseif box.scripts and box.scripts.OnTextChanged then

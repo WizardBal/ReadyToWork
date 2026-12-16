@@ -1,5 +1,10 @@
 # ReadyToWork Changelog
 
+## 2.5.1 (2026-12-16): Hotfix — Fix WASD/Space keyboard lockout on Settings > Loot rolls
+- **Settings UI (`UI/Window.lua`, `UI/Widgets.lua`):**
+  - Fixed a keyboard-capture bug on **Settings > Loot rolls** where idle Need/Greed/Pass keybind tiles attached `OnKeyDown`/`OnKeyUp` scripts after `EnableKeyboard(false)`, causing WoW's frame engine to implicitly re-enable keyboard capture with `PropagateKeyboardInput = false` and swallow WASD, Space, and hotkeys while the Settings window was open. Keybind scripts are now attached strictly while actively capturing a keybind and detached immediately on key-up, Escape, combat, or hide.
+  - Hardened Settings search box focus handling so clicking the clear `X` button, clicking/dragging the window, or closing Settings always clears keyboard focus immediately.
+
 ## 2.5.0 (2026-12-16): 4-Edge Dockable Loot History Drawer, Auto-Columnar Roll Chat & Dungeon Skinning Cursor Fix
 - **Loot rolls — Opt-in 4-Edge Dockable Auto-Columnar Loot History Drawer (`LootRollDrawer.lua`, `LootRoll.lua`, `LootRollChat.lua`, `Core/Features.lua`, `Core/Frames.lua`, `UI/Window.lua`, `ReadyToWork.toc`):**
   - Opt-in (**off by default**, zero frames/CPU/GC when disabled, zero `OnUpdate` scripts) collapsible loot history rail that docks cleanly to any screen edge (`left`, `right`, `top`, `bottom`) with a fixed-pixel handle/header bar that never shifts or resizes when tucking or expanding.
