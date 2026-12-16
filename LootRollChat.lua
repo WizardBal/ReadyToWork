@@ -21,6 +21,42 @@ local MAX_LINE_CACHE = 64
 local LOOT_ABSORB_WINDOW_SEC = 8
 local LATE_ROLL_WINDOW_SEC = 3
 local LINK_PREFIX = "addon:ReadyToWork:roll:"
+local SEP_COLOR = "|cff7f8794"
+local NUM_COLOR = "|cfff3f5f8"
+local WIN_NUM_COLOR = "|cffffe27a"
+local MUTED_COLOR = "|cff9aa3ad"
+local LINK_COLOR = "|cff66c8ff"
+local WIN_ICON = "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_1:11:11:0:0|t"
+local WIN_ICON_WIDTH = 14
+local SELF_ICON = "|TInterface\\AddOns\\ReadyToWork\\Media\\circle.png:7:7:0:0:32:32:0:32:0:32:94:232:156|t"
+local SELF_ICON_WIDTH = 10
+local SPACER_TEX = "Interface\\AddOns\\ReadyToWork\\Media\\spacer.png"
+local PASS_SUMMARY_THRESHOLD = 6
+local TOOLTIP_RAID_THRESHOLD = 6
+local TOOLTIP_MAX_RAID_ACTIVE = 40
+local DEFAULT_CHAT_WIDTH = 560
+
+-- Four readable shades per class so multiple rollers of the same class stay visually distinct.
+local CLASS_SHADES = {
+  WARRIOR     = { "|cffc69b6d", "|cffdfb88c", "|cffb08252", "|cffeed0aa" },
+  PALADIN     = { "|cfff48cba", "|cffffb4d6", "|cffda6b9d", "|cffffd0e6" },
+  HUNTER      = { "|cffaad372", "|cff7fc454", "|cffc6e694", "|cff63b042" },
+  ROGUE       = { "|cfffff468", "|cffe2cc3b", "|cfffff99e", "|cffd4b92c" },
+  PRIEST      = { "|cffffffff", "|cffcfd8e6", "|cffe4ecf7", "|cffb2c0d4" },
+  SHAMAN      = { "|cff3393ff", "|cff6bb5ff", "|cff1f78e5", "|cff99ccff" },
+  MAGE        = { "|cff3fc7eb", "|cff7cd9f5", "|cff21a8cf", "|cffaae7fa" },
+  WARLOCK     = { "|cff9482c9", "|cffb3a1e6", "|cff7b67b5", "|cffccc0f5" },
+  DRUID       = { "|cffff7c0a", "|cffffa048", "|cffe06400", "|cffffbc78" },
+  DEATHKNIGHT = { "|cffc41e3a", "|cffe0485e", "|cffa6162e", "|cffff7386" },
+  MONK        = { "|cff00ff98", "|cff5effbd", "|cff00d67f", "|cff99ffd6" },
+  DEMONHUNTER = { "|cffa330c9", "|cffc25ee6", "|cff8922ab", "|cffd98ff5" },
+  EVOKER      = { "|cff33937f", "|cff52b8a2", "|cff237564", "|cff7ad4c1" },
+}
+
+local FALLBACK_COLORS = {
+  "|cff8ad4ff", "|cffffb88a", "|cffb5e89a", "|cffe2a8ff",
+  "|cffffe082", "|cff9ae6e6", "|cffff9eb5", "|cffd2c4ff",
+}
 
 local CHOICE_META = {
   need       = { label = "Need",  color = "|cff5ee89c" },
@@ -57,8 +93,18 @@ local recordsByLhID = {}
 local recordsByRollID = {}
 local lineDecisions = {}
 local lineOrder = {}
+local rosterClasses = {}
+local measureFrame = nil
+local measureFS = nil
 local tooltipRecordID = nil
 local tooltipOwner = nil
+local listeners = {}
+
+local function NotifyListeners(rec, kind)
+  for i = 1, #listeners do
+    pcall(listeners[i], rec, kind)
+  end
+end
 
 -- Secret-safe & Forever-safe helpers ----------------------------------------------------------------------
 
@@ -153,8 +199,13 @@ local function GeneralFrame()
   return _G.ChatFrame1 or _G.DEFAULT_CHAT_FRAME
 end
 
+local function IsDrawerRedirecting()
+  return settings ~= nil and settings.enabled == true and settings.historyDrawer == true
+end
+
 local function IsActive()
-  return settings ~= nil and settings.enabled == true and settings.compactChat ~= false
+  return settings ~= nil and settings.enabled == true
+    and (settings.compactChat ~= false or settings.historyDrawer == true)
 end
 
 local function ShouldCompactFrame(chatFrame)
@@ -455,7 +506,67 @@ local function GetOrCreateRecord(link, lhID, allowRecent)
   return CreateRecord(link, lhID, nil)
 end
 
-local function UpsertRoll(rec, name, choice, rollNum, isSelf)
+local function UnitClassFile(unit)
+  if type(UnitClass) ~= "function" then return nil end
+  local ok, _, classFile = pcall(UnitClass, unit)
+  if not ok then return nil end
+  classFile = Plain(classFile)
+  return type(classFile) == "string" and classFile ~= "" and classFile or nil
+end
+
+local function RecordUnitClass(unit)
+  if type(UnitName) ~= "function" then return end
+  local classFile = UnitClassFile(unit)
+  if not classFile then return end
+  local name, realm
+  if type(UnitFullName) == "function" then
+    local ok, n, r = pcall(UnitFullName, unit)
+    if ok then
+      name, realm = Plain(n), Plain(r)
+    end
+  end
+  if type(name) ~= "string" or name == "" then
+    name = Read(UnitName, unit)
+  end
+  if type(name) ~= "string" or name == "" then return end
+  rosterClasses[name:lower()] = classFile
+  if type(realm) == "string" and realm ~= "" then
+    rosterClasses[(name .. "-" .. realm):lower()] = classFile
+  end
+end
+
+local function RefreshRosterClasses()
+  RecordUnitClass("player")
+  if type(IsInRaid) == "function" and Read(IsInRaid) == true then
+    local n = type(GetNumGroupMembers) == "function" and (tonumber(Read(GetNumGroupMembers)) or 40) or 40
+    for i = 1, math.min(40, math.max(0, n)) do
+      RecordUnitClass("raid" .. i)
+    end
+  else
+    for i = 1, 4 do
+      RecordUnitClass("party" .. i)
+    end
+  end
+end
+
+local function LookupClass(name, isSelf)
+  if isSelf then
+    local mine = UnitClassFile("player")
+    if mine then return mine end
+  end
+  if type(name) ~= "string" or name == "" then return nil end
+  local lower = name:lower()
+  local cls = rosterClasses[lower]
+  if cls then return cls end
+  local short = lower:match("^([^%-]+)%-")
+  if short and rosterClasses[short] then return rosterClasses[short] end
+  RefreshRosterClasses()
+  cls = rosterClasses[lower]
+  if not cls and short then cls = rosterClasses[short] end
+  return cls
+end
+
+local function UpsertRoll(rec, name, choice, rollNum, isSelf, explicitClass)
   if not rec then return end
   local mine = isSelf == true or IsMe(name)
   local displayName = mine and PlayerName() or Plain(name)
@@ -472,6 +583,11 @@ local function UpsertRoll(rec, name, choice, rollNum, isSelf)
   if not entry then
     entry = { name = displayName, isMe = mine }
     rec.rolls[#rec.rolls + 1] = entry
+  end
+  if explicitClass then
+    entry.classFile = explicitClass
+  elseif not entry.classFile then
+    entry.classFile = LookupClass(displayName, mine)
   end
   if choice then entry.choice = choice end
   if type(rollNum) == "number" and rollNum > 0 then entry.roll = rollNum end
@@ -516,16 +632,139 @@ local function ChoiceTag(choice)
   return meta.color .. meta.label .. "|r"
 end
 
-local function FormatParen(choice, rollNum)
+local function FormatParen(choice, rollNum, isWinner)
   local tag = ChoiceTag(choice)
+  local nCol = isWinner and WIN_NUM_COLOR or NUM_COLOR
   if tag and type(rollNum) == "number" and rollNum > 0 then
-    return (" (%s %d)"):format(tag, rollNum)
+    return (" %s(|r%s %s%d|r%s)|r"):format(SEP_COLOR, tag, nCol, rollNum, SEP_COLOR)
   elseif tag then
-    return (" (%s)"):format(tag)
+    return (" %s(|r%s%s)|r"):format(SEP_COLOR, tag, SEP_COLOR)
   elseif type(rollNum) == "number" and rollNum > 0 then
-    return (" (%d)"):format(rollNum)
+    return (" %s(|r%s%d|r%s)|r"):format(SEP_COLOR, nCol, rollNum, SEP_COLOR)
   end
   return ""
+end
+
+local function Spacer(px)
+  local w = math.floor((px or 0) + 0.5)
+  if w <= 0 then return "" end
+  return ("|T%s:1:%d|t"):format(SPACER_TEX, w)
+end
+
+local function ChatFrameWidth(chatFrame)
+  if chatFrame and type(chatFrame.GetWidth) == "function" then
+    local w = tonumber(Read(chatFrame.GetWidth, chatFrame))
+    if w and w > 100 then return w end
+  end
+  return DEFAULT_CHAT_WIDTH
+end
+
+local function SyncMeasureFont(chatFrame)
+  if not measureFS and not measureFrame and type(CreateFrame) == "function" then
+    local ok, f = pcall(CreateFrame, "Frame", nil, UIParent)
+    if ok and f then
+      if type(f.Hide) == "function" then pcall(f.Hide, f) end
+      measureFrame = f
+      if type(f.CreateFontString) == "function" then
+        local okFS, fs = pcall(f.CreateFontString, f, nil, "ARTWORK")
+        if okFS and fs then measureFS = fs end
+      end
+    end
+  end
+  if measureFS and chatFrame and type(chatFrame.GetFont) == "function" and type(measureFS.SetFont) == "function" then
+    local ok, font, size, flags = pcall(chatFrame.GetFont, chatFrame)
+    if ok and type(Plain(font)) == "string" and type(Plain(size)) == "number" then
+      pcall(measureFS.SetFont, measureFS, Plain(font), Plain(size), Plain(flags) or "")
+    end
+  end
+  return measureFS
+end
+
+local function MeasureTextPx(plainStr, chatFrame)
+  if type(plainStr) ~= "string" or plainStr == "" then return 0 end
+  local fs = SyncMeasureFont(chatFrame)
+  if fs and type(fs.SetText) == "function" then
+    local ok = pcall(fs.SetText, fs, plainStr)
+    if ok then
+      local w
+      if type(fs.GetUnboundedStringWidth) == "function" then
+        w = tonumber(Read(fs.GetUnboundedStringWidth, fs))
+      end
+      if (not w or w <= 0) and type(fs.GetStringWidth) == "function" then
+        w = tonumber(Read(fs.GetStringWidth, fs))
+      end
+      if w and w > 0 then return w end
+    end
+  end
+  return #plainStr * 6.8
+end
+
+local function NameHashIndex(key, count)
+  local h = 0
+  for i = 1, #key do
+    h = (h * 31 + key:byte(i)) % 2147483647
+  end
+  return (h % count) + 1
+end
+
+local function AssignRollColors(rec, buckets)
+  local colorByKey = {}
+  local seenClass = {}
+  local usedFallback = {}
+
+  local function assignOne(name, classFile, isSelf)
+    if type(name) ~= "string" or name == "" then return end
+    local key = name:lower()
+    if colorByKey[key] then
+      if isSelf then colorByKey.__me__ = colorByKey[key] end
+      return
+    end
+    local cls = classFile or LookupClass(name, isSelf)
+    local shades = cls and CLASS_SHADES[cls] or nil
+    local col
+    if shades then
+      local count = (seenClass[cls] or 0) + 1
+      seenClass[cls] = count
+      col = shades[((count - 1) % #shades) + 1]
+    else
+      local idx = NameHashIndex(key, #FALLBACK_COLORS)
+      local tries = 0
+      while usedFallback[idx] and tries < #FALLBACK_COLORS do
+        idx = (idx % #FALLBACK_COLORS) + 1
+        tries = tries + 1
+      end
+      usedFallback[idx] = true
+      col = FALLBACK_COLORS[idx]
+    end
+    colorByKey[key] = col
+    if isSelf then colorByKey.__me__ = col end
+  end
+
+  for i = 1, #EXPAND_GROUPS do
+    local list = buckets[EXPAND_GROUPS[i].key]
+    if list then
+      for j = 1, #list do
+        local r = list[j]
+        assignOne(r.name, r.classFile, r.isMe)
+      end
+    end
+  end
+  if type(rec.winner) == "string" and rec.winner ~= "" then
+    assignOne(rec.winner, nil, rec.winnerIsMe == true)
+  end
+  if rec.myChoice or (type(rec.myRoll) == "number" and rec.myRoll > 0) then
+    assignOne(PlayerName(), nil, true)
+  end
+  return colorByKey
+end
+
+local function ColorForRoll(colorByKey, name, isSelf)
+  if isSelf and colorByKey.__me__ then return colorByKey.__me__ end
+  if type(name) == "string" and name ~= "" then
+    local c = colorByKey[name:lower()]
+    if c then return c end
+  end
+  return "|cffffffff"
 end
 
 local function HasExpandableDetails(rec, rollCount)
@@ -556,75 +795,126 @@ local function BuildGroupedRolls(rec)
   return buckets
 end
 
-function Chat.FormatMessage(rec, expanded)
+local function RollBadge(isWin, isMe)
+  if isWin then return " " .. WIN_ICON, WIN_ICON_WIDTH end
+  if isMe then return " " .. SELF_ICON, SELF_ICON_WIDTH end
+  return "", 0
+end
+
+function Chat.FormatMessage(rec, expanded, chatFrame)
   if type(rec) ~= "table" then return "" end
   local itemText = (type(rec.link) == "string" and rec.link ~= "") and rec.link or ItemDisplayName(rec.link)
   local rollCount = CountParticipants(rec)
   local canExpand = HasExpandableDetails(rec, rollCount)
   local isExpanded = expanded == true and canExpand
+  local buckets = BuildGroupedRolls(rec)
+  local colorByKey = AssignRollColors(rec, buckets)
 
   local header
   if rec.allPassed and rollCount == 0 then
-    header = ("%s · |cff9aa3adAll passed|r"):format(itemText)
+    header = ("%s %s·|r %sAll passed|r"):format(itemText, SEP_COLOR, MUTED_COLOR)
   elseif rec.winnerIsMe then
-    local paren = FormatParen(rec.winnerChoice or rec.myChoice, rec.winnerRoll or rec.myRoll)
-    header = ("%s · |cff5ee89cYou won|r%s"):format(itemText, paren)
+    local paren = FormatParen(rec.winnerChoice or rec.myChoice, rec.winnerRoll or rec.myRoll, true)
+    header = ("%s %s·|r |cff5ee89cYou won|r%s"):format(itemText, SEP_COLOR, paren)
   else
     local winnerName = (type(rec.winner) == "string" and rec.winner ~= "") and rec.winner or "Unknown"
-    local paren = FormatParen(rec.winnerChoice, rec.winnerRoll)
+    local winnerCol = ColorForRoll(colorByKey, winnerName, false)
+    local paren = FormatParen(rec.winnerChoice, rec.winnerRoll, true)
     local myPart = ""
     if rec.myChoice or (type(rec.myRoll) == "number" and rec.myRoll > 0) then
+      local myCol = ColorForRoll(colorByKey, PlayerName(), true)
       local myTag = ChoiceTag(rec.myChoice)
-      if myTag and type(rec.myRoll) == "number" and rec.myRoll > 0 then
-        myPart = (" · You: %s %d"):format(myTag, rec.myRoll)
+      local hasRoll = type(rec.myRoll) == "number" and rec.myRoll > 0
+      if (rec.myChoice == "pass" or rec.myChoice == "autopass") and not hasRoll then
+        myPart = (" %s·|r %sYou|r %sPass|r"):format(SEP_COLOR, myCol, MUTED_COLOR)
+      elseif hasRoll and rec.myChoice and rec.myChoice == rec.winnerChoice then
+        myPart = (" %s·|r %sYou|r %s%d|r"):format(SEP_COLOR, myCol, NUM_COLOR, rec.myRoll)
+      elseif myTag and hasRoll then
+        myPart = (" %s·|r %sYou|r %s %s%d|r"):format(SEP_COLOR, myCol, myTag, NUM_COLOR, rec.myRoll)
       elseif myTag then
-        myPart = (" · You: %s"):format(myTag)
-      elseif type(rec.myRoll) == "number" and rec.myRoll > 0 then
-        myPart = (" · You: %d"):format(rec.myRoll)
+        myPart = (" %s·|r %sYou|r %s"):format(SEP_COLOR, myCol, myTag)
+      elseif hasRoll then
+        myPart = (" %s·|r %sYou|r %s%d|r"):format(SEP_COLOR, myCol, NUM_COLOR, rec.myRoll)
       end
     end
-    header = ("%s · Won: |cffffffff%s|r%s%s"):format(itemText, winnerName, paren, myPart)
+    header = ("%s %s·|r %s%s|r%s%s"):format(itemText, SEP_COLOR, winnerCol, winnerName, paren, myPart)
   end
 
   if canExpand then
     local badge
     if isExpanded then
-      badge = "- Hide"
+      badge = "[Hide]"
     elseif rollCount >= 2 then
-      badge = ("+ %d rolls"):format(rollCount)
+      badge = ("[+%d]"):format(rollCount)
     else
-      badge = "+ Details"
+      badge = "[+Details]"
     end
-    header = header .. ("  |cff66c8ff|H%s%d|h[%s]|h|r"):format(LINK_PREFIX, rec.id, badge)
+    header = header .. (" %s|H%s%d|h%s|h|r"):format(LINK_COLOR, LINK_PREFIX, rec.id, badge)
   end
 
   if not isExpanded then
     return header
   end
 
-  local buckets = BuildGroupedRolls(rec)
+  local avail = math.max(220, ChatFrameWidth(chatFrame) - 44)
+  local numColW = math.ceil(MeasureTextPx("100", chatFrame))
+  local gutter = 14
   local lines = { header }
+
   for i = 1, #EXPAND_GROUPS do
     local g = EXPAND_GROUPS[i]
     local list = buckets[g.key]
     if list and #list > 0 then
-      local parts = {}
-      for j = 1, #list do
-        local r = list[j]
-        local who = r.isMe and "You" or (r.name or "?")
-        local isWin = (rec.winnerIsMe and r.isMe) or (rec.winner and SamePlayer(r.name, rec.winner))
-        local itemStr
-        if g.key ~= "pass" and type(r.roll) == "number" and r.roll > 0 then
-          itemStr = ("%s (%d)"):format(who, r.roll)
-        else
-          itemStr = who
+      if g.key == "pass" and #list > PASS_SUMMARY_THRESHOLD then
+        lines[#lines + 1] = ("  %s%s|r %s(%d):|r %s%d players passed|r"):format(
+          g.color, g.label, SEP_COLOR, #list, MUTED_COLOR, #list)
+      else
+        lines[#lines + 1] = ("  %s%s|r %s(%d):|r"):format(g.color, g.label, SEP_COLOR, #list)
+        local cells = {}
+        local maxW = 0
+        for j = 1, #list do
+          local r = list[j]
+          local who = r.isMe and "You" or (r.name or "?")
+          local isWin = (rec.winnerIsMe and r.isMe) or (rec.winner and SamePlayer(r.name, rec.winner))
+          local nameCol = ColorForRoll(colorByKey, r.name, r.isMe)
+          local textStr, cellW
+          if g.key ~= "pass" and type(r.roll) == "number" and r.roll > 0 then
+            local numText = tostring(r.roll)
+            local numW = MeasureTextPx(numText, chatFrame)
+            local numPad = math.max(0, numColW - numW)
+            local nCol = isWin and WIN_NUM_COLOR or NUM_COLOR
+            local badge, badgeW = RollBadge(isWin, r.isMe)
+            textStr = ("%s%s%s|r%s%s%s|r%s"):format(
+              Spacer(numPad), nCol, numText, Spacer(6), nameCol, who, badge)
+            cellW = numColW + 6 + MeasureTextPx(who, chatFrame) + badgeW
+          else
+            local badge, badgeW = RollBadge(false, r.isMe)
+            textStr = ("%s%s|r%s"):format(nameCol, who, badge)
+            cellW = MeasureTextPx(who, chatFrame) + badgeW
+          end
+          if cellW > maxW then maxW = cellW end
+          cells[j] = { text = textStr, w = cellW }
         end
-        if isWin then
-          itemStr = "|cffffffff" .. itemStr .. "|r"
+
+        local colW = math.ceil(maxW) + 12
+        local cols = math.max(1, math.min(3, math.floor((avail + gutter) / (colW + gutter))))
+        cols = math.min(cols, #cells)
+
+        for rowStart = 1, #cells, cols do
+          local rowParts = { Spacer(18) }
+          for c = 0, cols - 1 do
+            local idx = rowStart + c
+            local cell = cells[idx]
+            if not cell then break end
+            rowParts[#rowParts + 1] = cell.text
+            if c < cols - 1 and idx < #cells then
+              local pad = math.max(10, (colW - cell.w) + gutter)
+              rowParts[#rowParts + 1] = Spacer(pad)
+            end
+          end
+          lines[#lines + 1] = table.concat(rowParts)
         end
-        parts[#parts + 1] = itemStr
       end
-      lines[#lines + 1] = ("  %s%s:|r %s"):format(g.color, g.label, table.concat(parts, ", "))
     end
   end
   return table.concat(lines, "\n")
@@ -638,7 +928,7 @@ local function ApplyRecordToFrame(rec, chatFrame, wantExpanded)
   local rollCount = CountParticipants(rec)
   local canExpand = HasExpandableDetails(rec, rollCount)
   local finalExpanded = wantExpanded == true and canExpand
-  local newBody = Chat.FormatMessage(rec, finalExpanded)
+  local newBody = Chat.FormatMessage(rec, finalExpanded, chatFrame)
   local oldBody = rec.renderedByFrame[chatFrame] or rec.lastText
   local marker = "|H" .. LINK_PREFIX .. tostring(rec.id) .. "|h"
   local matched = false
@@ -689,64 +979,235 @@ local function UpdateRenderedFrames(rec)
     local frame = frames[i]
     ApplyRecordToFrame(rec, frame, rec.expandedFrames[frame] == true)
   end
+  NotifyListeners(rec, "updated")
 end
 
--- Hover tooltip preview -----------------------------------------------------------------------------------
+-- Hover tooltip preview (shared by chat hyperlink hover & LootRollDrawer cards) ---------------------------
 
-local function ShowHoverTooltip(rec, chatFrame)
+local function ItemQualityRGB(link, quality)
+  if type(link) == "string" then
+    local rh, gh, bh = link:match("|c%x%x(%x%x)(%x%x)(%x%x)")
+    if rh and gh and bh then
+      local r, g, b = tonumber(rh, 16), tonumber(gh, 16), tonumber(bh, 16)
+      if r and g and b then return r / 255, g / 255, b / 255 end
+    end
+  end
+  if type(quality) == "number" and type(ITEM_QUALITY_COLORS) == "table" and type(ITEM_QUALITY_COLORS[quality]) == "table" then
+    local c = ITEM_QUALITY_COLORS[quality]
+    if c.r and c.g and c.b then return c.r, c.g, c.b end
+  end
+  return 1, 1, 1
+end
+
+local function AddTooltipRow(leftText, rightText, lr, lg, lb, rr, rg, rb)
+  if GameTooltip and type(GameTooltip.AddDoubleLine) == "function" then
+    pcall(GameTooltip.AddDoubleLine, GameTooltip, leftText, rightText, lr or 1, lg or 1, lb or 1, rr or 1, rg or 1, rb or 1)
+  elseif GameTooltip and type(GameTooltip.AddLine) == "function" then
+    pcall(GameTooltip.AddLine, GameTooltip, leftText .. "  " .. rightText, lr or 1, lg or 1, lb or 1)
+  end
+end
+
+function Chat.PopulateHoverTooltip(rec, owner, anchor, footerText)
   if not (rec and GameTooltip and type(GameTooltip.SetOwner) == "function") then return end
-  local owner = chatFrame or GeneralFrame() or UIParent
-  tooltipRecordID = rec.id
+  owner = owner or GeneralFrame() or UIParent
   tooltipOwner = owner
-  pcall(GameTooltip.SetOwner, GameTooltip, owner, "ANCHOR_CURSOR")
+  pcall(GameTooltip.SetOwner, GameTooltip, owner, anchor or "ANCHOR_CURSOR")
   if type(GameTooltip.ClearLines) == "function" then
     pcall(GameTooltip.ClearLines, GameTooltip)
   end
-  local title = ItemDisplayName(rec.link)
-  pcall(GameTooltip.SetText, GameTooltip, title, 1, 1, 1)
-  local rollCount = CountParticipants(rec)
-  if rec.allPassed and rollCount == 0 then
-    pcall(GameTooltip.AddLine, GameTooltip, "All passed", 0.60, 0.64, 0.68)
-  elseif rec.winnerIsMe then
-    pcall(GameTooltip.AddLine, GameTooltip, "You won" .. FormatParen(rec.winnerChoice or rec.myChoice, rec.winnerRoll or rec.myRoll), 0.37, 0.91, 0.61)
-  elseif rec.winner then
-    pcall(GameTooltip.AddLine, GameTooltip, "Winner: " .. rec.winner .. FormatParen(rec.winnerChoice, rec.winnerRoll), 1, 0.85, 0.35)
-  end
+  local title = (type(rec.link) == "string" and rec.link ~= "") and ItemDisplayName(rec.link) or (rec.name or "Item")
+  local tr, tg, tb = ItemQualityRGB(rec.link, rec.quality)
+  pcall(GameTooltip.SetText, GameTooltip, title, tr, tg, tb)
+
   local buckets = BuildGroupedRolls(rec)
+  local colorByKey = AssignRollColors(rec, buckets)
+  local activeTotal = 0
   for i = 1, #EXPAND_GROUPS do
     local g = EXPAND_GROUPS[i]
-    local list = buckets[g.key]
-    if list and #list > 0 then
-      local parts = {}
-      for j = 1, #list do
-        local r = list[j]
-        local who = r.isMe and "You" or (r.name or "?")
-        if g.key ~= "pass" and type(r.roll) == "number" and r.roll > 0 then
-          parts[#parts + 1] = ("%s (%d)"):format(who, r.roll)
-        else
-          parts[#parts + 1] = who
-        end
-      end
-      pcall(GameTooltip.AddLine, GameTooltip, ("%s%s:|r %s"):format(g.color, g.label, table.concat(parts, ", ")), 0.88, 0.90, 0.94, true)
+    if g.key ~= "pass" and buckets[g.key] then
+      activeTotal = activeTotal + #buckets[g.key]
     end
   end
-  local expanded = chatFrame and rec.expandedFrames[chatFrame] == true
-  pcall(GameTooltip.AddLine, GameTooltip, expanded and "Click to collapse in chat" or "Click to expand in chat", 0.40, 0.78, 1.0)
+
+  if rec.allPassed and activeTotal == 0 then
+    pcall(GameTooltip.AddLine, GameTooltip, "All passed", 0.60, 0.64, 0.68)
+  elseif activeTotal == 0 then
+    if rec.winnerIsMe then
+      pcall(GameTooltip.AddLine, GameTooltip,
+        "|cff5ee89cYou won|r" .. FormatParen(rec.winnerChoice or rec.myChoice, rec.winnerRoll or rec.myRoll, true),
+        0.88, 0.90, 0.94)
+    elseif rec.winner then
+      local wCol = ColorForRoll(colorByKey, rec.winner, false)
+      pcall(GameTooltip.AddLine, GameTooltip,
+        ("%s%s|r%s"):format(wCol, rec.winner, FormatParen(rec.winnerChoice, rec.winnerRoll, true)),
+        0.88, 0.90, 0.94)
+    end
+  end
+
+  local passList = buckets.pass
+  if activeTotal > TOOLTIP_RAID_THRESHOLD then
+    -- Paired 2-column columnar raid hover layout (matches inline chat & drawer)
+    local function formatRaidCell(r, isPass)
+      local who = r.isMe and "You" or (r.name or "?")
+      local nameCol = ColorForRoll(colorByKey, r.name, r.isMe)
+      if isPass then
+        local badge = RollBadge(false, r.isMe)
+        return ("%s%s|r%s"):format(nameCol, who, badge)
+      end
+      local isWin = (rec.winnerIsMe and r.isMe) or (rec.winner and SamePlayer(r.name, rec.winner))
+      local badge = RollBadge(isWin, r.isMe)
+      if type(r.roll) == "number" and r.roll > 0 then
+        return ("%s%d|r  %s%s|r%s"):format(isWin and WIN_NUM_COLOR or NUM_COLOR, r.roll, nameCol, who, badge)
+      end
+      return ("%s%s|r%s"):format(nameCol, who, badge)
+    end
+
+    local shown = 0
+    for i = 1, #EXPAND_GROUPS do
+      local g = EXPAND_GROUPS[i]
+      local list = buckets[g.key]
+      if g.key ~= "pass" and list and #list > 0 then
+        if shown >= TOOLTIP_MAX_RAID_ACTIVE then break end
+        pcall(GameTooltip.AddLine, GameTooltip, ("%s%s|r %s(%d)|r"):format(g.color, g.label, SEP_COLOR, #list), 0.90, 0.92, 0.96)
+        for j = 1, #list, 2 do
+          if shown >= TOOLTIP_MAX_RAID_ACTIVE then break end
+          local leftCell = formatRaidCell(list[j], false)
+          shown = shown + 1
+          local rightCell = " "
+          if list[j + 1] and shown < TOOLTIP_MAX_RAID_ACTIVE then
+            rightCell = formatRaidCell(list[j + 1], false)
+            shown = shown + 1
+          end
+          AddTooltipRow(leftCell, rightCell)
+        end
+      end
+    end
+
+    if activeTotal > shown then
+      pcall(GameTooltip.AddLine, GameTooltip, ("+ %d more rolls"):format(activeTotal - shown), 0.60, 0.64, 0.68)
+    end
+
+    if passList and #passList > 0 then
+      if #passList > PASS_SUMMARY_THRESHOLD then
+        AddTooltipRow(
+          ("%sPass|r %s(%d)|r"):format(MUTED_COLOR, SEP_COLOR, #passList),
+          MUTED_COLOR .. tostring(#passList) .. " players passed|r"
+        )
+      else
+        pcall(GameTooltip.AddLine, GameTooltip, ("%sPass|r %s(%d)|r"):format(MUTED_COLOR, SEP_COLOR, #passList), 0.60, 0.64, 0.68)
+        for j = 1, #passList, 2 do
+          local leftCell = formatRaidCell(passList[j], true)
+          local rightCell = passList[j + 1] and formatRaidCell(passList[j + 1], true) or " "
+          AddTooltipRow(leftCell, rightCell)
+        end
+      end
+    end
+  else
+    -- Standard 5-man / small roll layout: Player Name (LEFT) | Choice Roll (RIGHT)
+    for i = 1, #EXPAND_GROUPS do
+      local g = EXPAND_GROUPS[i]
+      local list = buckets[g.key]
+      if g.key ~= "pass" and list and #list > 0 then
+        for j = 1, #list do
+          local r = list[j]
+          local who = r.isMe and "You" or (r.name or "?")
+          local isWin = (rec.winnerIsMe and r.isMe) or (rec.winner and SamePlayer(r.name, rec.winner))
+          local nameCol = ColorForRoll(colorByKey, r.name, r.isMe)
+          local badge = RollBadge(isWin, r.isMe)
+          local left = ("%s%s|r%s"):format(nameCol, who, badge)
+          local right
+          if type(r.roll) == "number" and r.roll > 0 then
+            right = ("%s%s|r  %s%d|r"):format(g.color, g.label, isWin and WIN_NUM_COLOR or NUM_COLOR, r.roll)
+          else
+            right = ("%s%s|r"):format(g.color, g.label)
+          end
+          AddTooltipRow(left, right)
+        end
+      end
+    end
+
+    if passList and #passList > 0 then
+      if #passList > PASS_SUMMARY_THRESHOLD then
+        AddTooltipRow(MUTED_COLOR .. "Pass|r", MUTED_COLOR .. tostring(#passList) .. " players passed|r")
+      else
+        for j = 1, #passList do
+          local r = passList[j]
+          local who = r.isMe and "You" or (r.name or "?")
+          local nameCol = ColorForRoll(colorByKey, r.name, r.isMe)
+          local badge = RollBadge(false, r.isMe)
+          AddTooltipRow(("%s%s|r%s"):format(nameCol, who, badge), MUTED_COLOR .. "Pass|r")
+        end
+      end
+    end
+  end
+
+  if type(footerText) == "string" and footerText ~= "" then
+    pcall(GameTooltip.AddLine, GameTooltip, footerText, 0.40, 0.78, 1.0)
+  end
   if type(GameTooltip.Show) == "function" then
     pcall(GameTooltip.Show, GameTooltip)
   end
 end
 
-local function HideHoverTooltip()
-  if not tooltipRecordID then return end
-  local owner = tooltipOwner
-  tooltipRecordID = nil
-  tooltipOwner = nil
+function Chat.HideHoverTooltip(owner)
+  local checkOwner = owner or tooltipOwner
+  if not owner or owner == tooltipOwner then
+    tooltipRecordID = nil
+    tooltipOwner = nil
+  end
   if GameTooltip and type(GameTooltip.Hide) == "function" then
-    if not owner or type(GameTooltip.IsOwned) ~= "function" or Read(GameTooltip.IsOwned, GameTooltip, owner) == true then
+    if not checkOwner or type(GameTooltip.IsOwned) ~= "function" or Read(GameTooltip.IsOwned, GameTooltip, checkOwner) == true then
       pcall(GameTooltip.Hide, GameTooltip)
     end
   end
+end
+
+local function ShowHoverTooltip(rec, chatFrame)
+  if not rec then return end
+  local owner = chatFrame or GeneralFrame() or UIParent
+  tooltipRecordID = rec.id
+  local expanded = chatFrame and rec.expandedFrames[chatFrame] == true
+  Chat.PopulateHoverTooltip(rec, owner, "ANCHOR_CURSOR", expanded and "Click to collapse in chat" or "Click to expand in chat")
+end
+
+local function HideHoverTooltip()
+  if not tooltipRecordID then return end
+  Chat.HideHoverTooltip(tooltipOwner)
+end
+
+Chat.BuildGroupedRolls = BuildGroupedRolls
+Chat.AssignRollColors = AssignRollColors
+Chat.ColorForRoll = ColorForRoll
+Chat.ItemQualityRGB = ItemQualityRGB
+Chat.ItemDisplayName = ItemDisplayName
+Chat.LookupClass = LookupClass
+Chat.CountParticipants = CountParticipants
+Chat.HasExpandableDetails = HasExpandableDetails
+Chat.SamePlayer = SamePlayer
+Chat.FormatParen = FormatParen
+Chat.ChoiceTag = ChoiceTag
+Chat.Constants = {
+  EXPAND_GROUPS = EXPAND_GROUPS,
+  CHOICE_META = CHOICE_META,
+  WIN_ICON = WIN_ICON,
+  SELF_ICON = SELF_ICON,
+  WIN_NUM_COLOR = WIN_NUM_COLOR,
+  NUM_COLOR = NUM_COLOR,
+  MUTED_COLOR = MUTED_COLOR,
+  SEP_COLOR = SEP_COLOR,
+  PASS_SUMMARY_THRESHOLD = PASS_SUMMARY_THRESHOLD,
+}
+
+function Chat.RecentRecords()
+  return records
+end
+
+function Chat.AddListener(fn)
+  if type(fn) ~= "function" then return end
+  for i = 1, #listeners do
+    if listeners[i] == fn then return end
+  end
+  listeners[#listeners + 1] = fn
 end
 
 function Chat.Toggle(id, chatFrame)
@@ -792,6 +1253,9 @@ local function IngestChatMessage(text, lineID)
   local function finish(act, rec)
     decision = { action = act, rec = rec }
     CacheLineDecision(lineID, decision)
+    if act == "replace" and rec then
+      NotifyListeners(rec, "resolved")
+    end
     return decision
   end
 
@@ -1012,8 +1476,11 @@ local function OnLootChatFilter(chatFrame, _, msg, a2, a3, a4, a5, a6, a7, a8, a
     return true
   end
   if decision.action == "replace" and decision.rec then
+    if IsDrawerRedirecting() then
+      return true
+    end
     local rec = decision.rec
-    local text = Chat.FormatMessage(rec, false)
+    local text = Chat.FormatMessage(rec, false, chatFrame)
     rec.renderedByFrame[chatFrame] = text
     rec.expandedFrames[chatFrame] = false
     rec.lastText = text
@@ -1025,16 +1492,22 @@ end
 -- Live sample helper (/rtw rolls compact test) ------------------------------------------------------------
 
 function Chat.PrintSample(targetFrame)
+  if IsDrawerRedirecting() then
+    if Helper.Print then
+      Helper.Print("Loot history drawer is on, so loot rolls are hidden from chat. Use /rtw rolls drawer test to preview the drawer, or /rtw rolls drawer off to use compact rolls in chat.")
+    end
+    return false
+  end
   local frame = targetFrame or GeneralFrame()
   if not (frame and type(frame.AddMessage) == "function") then return false end
   local info = (type(_G.ChatTypeInfo) == "table" and _G.ChatTypeInfo.LOOT) or { r = 0, g = 0.67, b = 0 }
 
   local rec1 = CreateRecord("|cff0070dd|Hitem:5191::::::::60:::::::|h[Cruel Barb]|h|r", nil, nil)
-  UpsertRoll(rec1, "Tank Guy", "need", 87, false)
+  UpsertRoll(rec1, "Tank Guy", "need", 87, false, "WARRIOR")
   UpsertRoll(rec1, PlayerName(), "need", 42, true)
-  UpsertRoll(rec1, "Healer Pal", "greed", 91, false)
-  UpsertRoll(rec1, "Mage Buddy", "greed", 18, false)
-  UpsertRoll(rec1, "Rogue Guy", "pass", nil, false)
+  UpsertRoll(rec1, "Healer Pal", "greed", 91, false, "PALADIN")
+  UpsertRoll(rec1, "Mage Buddy", "greed", 18, false, "MAGE")
+  UpsertRoll(rec1, "Rogue Guy", "pass", nil, false, "ROGUE")
   rec1.winner = "Tank Guy"
   rec1.winnerIsMe = false
   rec1.winnerChoice = "need"
@@ -1042,7 +1515,7 @@ function Chat.PrintSample(targetFrame)
   rec1.resolved = true
   rec1.resolvedAt = Clock()
 
-  local text1 = Chat.FormatMessage(rec1, false)
+  local text1 = Chat.FormatMessage(rec1, false, frame)
   rec1.renderedByFrame[frame] = text1
   rec1.expandedFrames[frame] = false
   rec1.lastText = text1
@@ -1050,17 +1523,19 @@ function Chat.PrintSample(targetFrame)
 
   local rec2 = CreateRecord("|cff1eff00|Hitem:4794::::::::60:::::::|h[Green Bracers]|h|r", nil, nil)
   UpsertRoll(rec2, PlayerName(), "pass", nil, true)
-  UpsertRoll(rec2, "Tank Guy", "pass", nil, false)
-  UpsertRoll(rec2, "Healer Pal", "pass", nil, false)
+  UpsertRoll(rec2, "Tank Guy", "pass", nil, false, "WARRIOR")
+  UpsertRoll(rec2, "Healer Pal", "pass", nil, false, "PALADIN")
   rec2.allPassed = true
   rec2.resolved = true
   rec2.resolvedAt = Clock()
 
-  local text2 = Chat.FormatMessage(rec2, false)
+  local text2 = Chat.FormatMessage(rec2, false, frame)
   rec2.renderedByFrame[frame] = text2
   rec2.expandedFrames[frame] = false
   rec2.lastText = text2
   frame:AddMessage(text2, info.r, info.g, info.b, info.id)
+  NotifyListeners(rec1, "sample")
+  NotifyListeners(rec2, "sample")
   return true, rec1, rec2
 end
 
@@ -1072,6 +1547,7 @@ function Chat.ResetForTests()
   recordsByRollID = {}
   lineDecisions = {}
   lineOrder = {}
+  rosterClasses = {}
   tooltipRecordID = nil
   tooltipOwner = nil
   patterns = nil
@@ -1082,6 +1558,11 @@ end
 Helper.Feature(function()
   settings = Helper.db and Helper.db.lootRoll or nil
   if type(settings) ~= "table" then return end
+
+  RefreshRosterClasses()
+  for _, ev in ipairs({ "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "GROUP_ROSTER_UPDATE" }) do
+    Helper.On(ev, RefreshRosterClasses)
+  end
 
   if not filterRegistered then
     if ChatFrameUtil and type(ChatFrameUtil.AddMessageEventFilter) == "function" then

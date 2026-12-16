@@ -520,7 +520,14 @@ end
 
 -- History management (scoped strictly to dungeons & raids) ------------------------------------------------
 
+local function NotifyDrawer(isNewDrop)
+  if Helper.LootRollDrawer and Helper.LootRollDrawer.OnLootEvent then
+    Helper.LootRollDrawer.OnLootEvent(isNewDrop == true)
+  end
+end
+
 local function CoalesceSettingsRefresh()
+  NotifyDrawer(false)
   if refreshPending then return end
   if not Helper.RefreshSettings then return end
   refreshPending = true
@@ -883,6 +890,7 @@ local function OnLootChat(text)
         if num then entry.winnerRoll = num end
         entry.winnerChoice = ns.kind
         entry.resolved = true
+        NotifyDrawer(true)
         CoalesceSettingsRefresh()
       end
       return
@@ -899,6 +907,7 @@ local function OnLootChat(text)
       entry.winnerRoll = entry.myRoll or entry.winnerRoll
       entry.winnerChoice = entry.myChoice or entry.winnerChoice
       entry.resolved = true
+      NotifyDrawer(true)
       CoalesceSettingsRefresh()
     end
     return
@@ -919,6 +928,7 @@ local function OnLootChat(text)
         end
       end
       entry.resolved = true
+      NotifyDrawer(true)
       CoalesceSettingsRefresh()
     end
     return
@@ -931,6 +941,7 @@ local function OnLootChat(text)
     if entry then
       entry.allPassed = true
       entry.resolved = true
+      NotifyDrawer(true)
       CoalesceSettingsRefresh()
     end
     return
@@ -4269,6 +4280,7 @@ Helper.Feature(function()
     if rollNum and rollNum > 0 then entry.winnerRoll = rollNum end
     if choice then entry.winnerChoice = choice end
     entry.resolved = true
+    NotifyDrawer(true)
     CoalesceSettingsRefresh()
   end)
 
@@ -4374,6 +4386,72 @@ Helper.Feature(function()
       elseif sub == "off" then settings.compactChatHideLooted = false
       else settings.compactChatHideLooted = (settings.compactChatHideLooted == false) end
       Helper.Print("Hide duplicate loot line after win " .. (settings.compactChatHideLooted ~= false and "on." or "off."))
+      return
+    end
+    if first == "drawer" then
+      local D = Helper.LootRollDrawer
+      if not D then
+        Helper.Print("Loot history drawer module is not loaded.")
+        return
+      end
+      local sub, arg3 = (second or ""):match("^(%S*)%s*(.-)$")
+      sub = (sub or ""):lower()
+      if sub == "on" then
+        settings.enabled = true
+        settings.historyDrawer = true
+        D.Apply({ historyDrawer = true })
+        D.SetTucked(false)
+        Helper.Print("Loot history drawer on. Right-click its handle to flip sides or change expand direction.")
+      elseif sub == "off" then
+        settings.historyDrawer = false
+        D.Apply({ historyDrawer = true })
+        Helper.Print("Loot history drawer off.")
+      elseif sub == "toggle" or sub == "" then
+        if settings.historyDrawer ~= true or settings.enabled ~= true then
+          settings.enabled = true
+          settings.historyDrawer = true
+          D.Apply({ historyDrawer = true })
+          D.SetTucked(false)
+        else
+          D.Toggle()
+        end
+      elseif sub == "left" or sub == "right" or sub == "top" or sub == "bottom" then
+        settings.enabled = true
+        settings.historyDrawer = true
+        D.Apply({ historyDrawer = true })
+        D.SetEdge(sub)
+        Helper.Print("Loot history drawer docked to " .. sub .. " edge.")
+      elseif sub == "flip" then
+        settings.enabled = true
+        settings.historyDrawer = true
+        D.Apply({ historyDrawer = true })
+        D.FlipEdge()
+        Helper.Print("Loot history drawer flipped to " .. D.GetEdge() .. " edge.")
+      elseif sub == "auto" then
+        D.SetAutoExpand(settings.drawerAutoExpand == false)
+        Helper.Print("Drawer auto-expand on loot " .. (settings.drawerAutoExpand ~= false and "on." or "off."))
+      elseif sub == "pin" then
+        D.SetPinned(settings.drawerPinned ~= true)
+        Helper.Print("Drawer pin " .. (settings.drawerPinned == true and "on." or "off."))
+      elseif sub == "width" then
+        local n = tonumber(arg3)
+        if not n then
+          Helper.Print(("Drawer width: %dpx (340-580)."):format(D.GetWidth()))
+        else
+          D.SetWidth(n)
+          Helper.Print(("Drawer width set to %dpx."):format(D.GetWidth()))
+        end
+      elseif sub == "reset" then
+        D.ResetPosition()
+        Helper.Print("Loot history drawer position reset.")
+      elseif sub == "test" or sub == "preview" then
+        settings.enabled = true
+        settings.historyDrawer = true
+        D.AddDemoData()
+        Helper.Print("Showing sample loot history drawer. Left-click any card to expand, right-click card for Auto-Greed/Pass, right-click handle to flip sides.")
+      else
+        Helper.Print("Use /rtw rolls drawer [on|off|toggle|left|right|top|bottom|flip|auto|pin|width <340-580>|reset|test].")
+      end
       return
     end
     if first == "greed" or first == "pass" or first == "clearrule" then

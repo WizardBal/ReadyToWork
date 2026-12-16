@@ -420,48 +420,81 @@ local function HasCorpseSkillLine(lines)
   return false
 end
 
-local WIDTH_PROBE_CANDIDATES = {
-  { "skin", "UNIT_SKINNABLE_LEATHER", "Skinnable" },
-  { "herb", "UNIT_SKINNABLE_HERB",    "Requires Herbalism" },
-  { "mine", "UNIT_SKINNABLE_ROCK",    "Requires Mining" },
-  { "eng",  "UNIT_SKINNABLE_BOLTS",   "Requires Engineering" },
+-- Verified WoW cursor FileDataIDs (classic, crosshair, and HD 2x) for gatherable corpses.
+-- PvP enemy-player looting cursors (SkinHorde / SkinAlliance) are intentionally excluded.
+local CURSOR_FILE_IDS = {
+  [131035] = "skin", [131062] = "skin",
+  [4675657] = "skin", [4675709] = "skin",
+  [7958194] = "skin", [7958594] = "skin",
+  [131025] = "mine", [131052] = "mine",
+  [4675640] = "mine", [4675692] = "mine",
+  [7958147] = "mine", [7958227] = "mine",
+  [131018] = "herb", [131045] = "herb",
+  [4675631] = "herb", [4675683] = "herb",
+  [7958141] = "herb", [7958221] = "herb",
+  [235498] = "eng", [235501] = "eng",
+  [4675627] = "eng", [4675680] = "eng",
+  [7958135] = "eng",
 }
 
-local function IdentifySecretGatherKindByWidth(tooltip, lineIdx)
-  if not (tooltip and TooltipLeftRegion and TooltipPrefix and type(lineIdx) == "number" and lineIdx > 0) then
-    return nil
-  end
-  local region = TooltipLeftRegion(tooltip, TooltipPrefix(tooltip), lineIdx)
-  if not region or type(region.GetUnboundedStringWidthForText) ~= "function" then return nil end
-  local actualW = (type(region.GetUnboundedStringWidth) == "function" and Call(region.GetUnboundedStringWidth, region))
-    or (type(region.GetStringWidth) == "function" and Call(region.GetStringWidth, region))
-    or nil
-  if type(actualW) ~= "number" or actualW <= 0 then return nil end
-  local bestKind, bestDiff, secondDiff
-  for _, cand in ipairs(WIDTH_PROBE_CANDIDATES) do
-    local label = (_G and Plain(_G[cand[2]])) or cand[3]
-    if type(label) == "string" and label ~= "" then
-      local expectedW = Call(region.GetUnboundedStringWidthForText, region, label)
-      if type(expectedW) == "number" and expectedW > 0 then
-        local diff = math.abs(actualW - expectedW)
-        if not bestDiff or diff < bestDiff then
-          secondDiff = bestDiff
-          bestDiff = diff
-          bestKind = cand[1]
-        elseif not secondDiff or diff < secondDiff then
-          secondDiff = diff
-        end
+local function CursorKindFromAsset(rawTex, rawPath, rawID, rawAtlas)
+  if type(rawID) == "number" and CURSOR_FILE_IDS[rawID] then return CURSOR_FILE_IDS[rawID] end
+  if type(rawTex) == "number" and CURSOR_FILE_IDS[rawTex] then return CURSOR_FILE_IDS[rawTex] end
+  for _, candidate in ipairs({ rawTex, rawPath, rawAtlas }) do
+    if type(candidate) == "string" and candidate ~= "" then
+      local s = candidate:lower()
+      if s:find("skinhorde", 1, true) or s:find("skinalliance", 1, true) then
+        return nil
       end
+      if s:find("engineerskin", 1, true) then return "eng" end
+      if s:find("skin", 1, true) then return "skin" end
+      if s:find("mine", 1, true) then return "mine" end
+      if s:find("gather", 1, true) or s:find("herb", 1, true) then return "herb" end
     end
-  end
-  if bestKind and bestDiff <= 1.5 and (not secondDiff or (secondDiff - bestDiff) >= 3.0) then
-    return bestKind
   end
   return nil
 end
 
-local function DetectSecretCorpseGather(lines, tooltip)
+local cursorProbeTex
+local function EnsureCursorProbeTexture()
+  if cursorProbeTex then return cursorProbeTex end
+  if UIParent and type(UIParent.CreateTexture) == "function" then
+    local ok, tex = pcall(UIParent.CreateTexture, UIParent, nil, "BACKGROUND")
+    if ok and tex then
+      if type(tex.Hide) == "function" then pcall(tex.Hide, tex) end
+      cursorProbeTex = tex
+      return cursorProbeTex
+    end
+  end
+end
+
+-- Uses Forever 1.60.1's non-secret SetUnitCursorTexture API on a single hidden scratch Texture
+-- to detect gatherable corpses (and their exact profession) even when unit tooltip text, colors,
+-- and FontString widths are all secret inside dungeons/raids.
+local function DetectCursorGatherKind(unit)
+  if type(unit) ~= "string" or unit == "" or type(SetUnitCursorTexture) ~= "function" then
+    return nil
+  end
+  local tex = EnsureCursorProbeTexture()
+  if not tex then return nil end
+  if type(tex.SetTexture) == "function" then pcall(tex.SetTexture, tex, nil) end
+  local mouseStyle = Enum and Enum.CursorStyle and Enum.CursorStyle.Mouse or 0
+  local crossStyle = Enum and Enum.CursorStyle and Enum.CursorStyle.Crosshair or 1
+  local hasCursor = Call(SetUnitCursorTexture, tex, unit, mouseStyle, true)
+  if not hasCursor then
+    hasCursor = Call(SetUnitCursorTexture, tex, unit, crossStyle, true)
+  end
+  if not hasCursor then return nil end
+  local rawTex = type(tex.GetTexture) == "function" and Call(tex.GetTexture, tex) or nil
+  local rawPath = type(tex.GetTextureFilePath) == "function" and Call(tex.GetTextureFilePath, tex) or nil
+  local rawID = type(tex.GetTextureFileID) == "function" and Call(tex.GetTextureFileID, tex) or nil
+  local rawAtlas = type(tex.GetAtlas) == "function" and Call(tex.GetAtlas, tex) or nil
+  return CursorKindFromAsset(rawTex, rawPath, rawID, rawAtlas)
+end
+
+local function DetectSecretCorpseGather(lines, tooltip, unit)
   if not HasSecretUnitName(lines) then return nil end
+  local cursorKind = DetectCursorGatherKind(unit)
   local lineTypes = Enum and Enum.TooltipDataLineType
   local unitLevelType = lineTypes and lineTypes.UnitLevel or 47
   local unitDeadType = lineTypes and lineTypes.UnitDead or 49
@@ -473,10 +506,7 @@ local function DetectSecretCorpseGather(lines, tooltip)
     local line = lines[i]
     if Readable(line) and type(line) == "table" and IsSecret(line.leftText)
       and Plain(line.type) == errorLineType then
-      local idx = Plain(line.lineIndex)
-      local fsIdx = (type(idx) == "number" and idx > 0) and idx or i
-      local kind = IdentifySecretGatherKindByWidth(tooltip, fsIdx)
-      return "red", false, kind
+      return "red", false, cursorKind
     end
   end
   local hasDeadLine = false
@@ -509,9 +539,7 @@ local function DetectSecretCorpseGather(lines, tooltip)
         local r, g, b = CandidateRGB(line, i)
         local band, isAmbiguous = GatherBandFromRGB(r, g, b, true, true)
         if band then
-          local idx = Plain(line.lineIndex)
-          local fsIdx = (type(idx) == "number" and idx > 0) and idx or i
-          return band, isAmbiguous, IdentifySecretGatherKindByWidth(tooltip, fsIdx)
+          return band, isAmbiguous, cursorKind
         end
       end
     end
@@ -532,11 +560,14 @@ local function DetectSecretCorpseGather(lines, tooltip)
       local r, g, b = CandidateRGB(line, i)
       local band = GatherBandFromRGB(r, g, b, false, false)
       if band and not (hasDeadLine and band == "green") then
-        local idx = Plain(line.lineIndex)
-        local fsIdx = (type(idx) == "number" and idx > 0) and idx or i
-        return band, false, IdentifySecretGatherKindByWidth(tooltip, fsIdx)
+        return band, false, cursorKind
       end
     end
+  end
+  -- Pass 3: non-red dungeon/raid corpses (e.g. a Skinner who CAN skin a level 58-60 corpse) emit
+  -- line type=0 with all text/colors/widths secret, so SetUnitCursorTexture is the authoritative signal.
+  if cursorKind then
+    return nil, false, cursorKind
   end
   return nil
 end
@@ -1055,8 +1086,8 @@ function Gather.CorpseLine(lines, level, extra)
     end
   end
   if type(extra) == "table" and extra.isDeadNpc == true then
-    local observedBand, isAmbiguous, resolvedKind = DetectSecretCorpseGather(lines, extra.tooltip)
-    if observedBand then
+    local observedBand, isAmbiguous, resolvedKind = DetectSecretCorpseGather(lines, extra.tooltip, extra.unit)
+    if observedBand or resolvedKind then
       return FormatSecretCorpseLine(lines, level, extra, observedBand, isAmbiguous, resolvedKind)
     end
     if IsSkinnableCreatureFallback(lines, extra) then
@@ -1316,6 +1347,7 @@ Helper.Feature(function()
       creatureType = creatureType,
       unitName = unitName,
       tooltip = tooltip,
+      unit = unit,
     })
     if text and not HasLine(tooltip, text) then
       Add(tooltip, text, color)
@@ -1552,7 +1584,7 @@ Helper.Feature(function()
           local moLevel = UnitLevel and Call(UnitLevel, "mouseover") or nil
           local moClass = UnitClassification and Call(UnitClassification, "mouseover") or nil
           local moBoss = moClass == "worldboss" or (UnitIsBossMob and Call(UnitIsBossMob, "mouseover") == true)
-          local secBand, secAmb, secKind = DetectSecretCorpseGather(dlines, GameTooltip)
+          local secBand, secAmb, secKind = DetectSecretCorpseGather(dlines, GameTooltip, "mouseover")
           local resText, resColor = Gather.CorpseLine(dlines, moLevel, {
             isBoss = moBoss,
             isSkull = moLevel == -1,
@@ -1562,6 +1594,7 @@ Helper.Feature(function()
             creatureType = UnitCreatureType and Call(UnitCreatureType, "mouseover") or nil,
             unitName = UnitName and Call(UnitName, "mouseover") or nil,
             tooltip = GameTooltip,
+            unit = "mouseover",
           })
           local objName = dlines[1] and Text(dlines[1]) or nil
           local objGuid = Plain(rawData.guid)
@@ -1575,8 +1608,11 @@ Helper.Feature(function()
               end
             end
           end
-          Helper.Print(("Gather probe eval: secretBand=%s(amb=%s kind=%s) result=%s color=%s objResult=%s objColor=%s"):format(
-            tostring(secBand), tostring(secAmb), tostring(secKind), DescribeVal(resText), tostring(resColor),
+          Helper.Print(("Gather probe eval: secretBand=%s(amb=%s kind=%s) interact=%s loot=%s result=%s color=%s objResult=%s objColor=%s"):format(
+            tostring(secBand), tostring(secAmb), tostring(secKind),
+            DescribeCall(UnitIsInteractable, "mouseover"),
+            DescribeCall(UnitHasLootInteraction, "mouseover"),
+            DescribeVal(resText), tostring(resColor),
             DescribeVal(objText), tostring(objColor)))
         end
       end

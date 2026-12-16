@@ -27,7 +27,7 @@ local function EnsureStoreHook()
 end
 
 local MIN_SCALE, MAX_SCALE = 0.5, 2
-local OWN_HINTS = { destroy = true, barProfiles = true }
+local OWN_HINTS = { destroy = true, barProfiles = true, lootRollDrawer = true }
 
 local function InCombat()
   return type(InCombatLockdown) == "function" and InCombatLockdown()
@@ -43,7 +43,7 @@ end
 local function Owner(key)
   for _, name in ipairs(Helper.featureOrder) do
     local spec = Helper.features[name]
-    if spec.position == key then return name, spec end
+    if spec.position == key or (spec.frames and spec.frames[key]) then return name, spec end
   end
 end
 
@@ -198,9 +198,21 @@ function Frames.Movable()
   local list = {}
   for _, key in ipairs(order) do
     local entry = registered[key]
-    if entry.title then list[key] = entry end
+    if entry.title and entry.active ~= false then list[key] = entry end
   end
   return list
+end
+
+function Frames.SetDefault(key, point, relativePoint, x, y)
+  local entry = registered[key]
+  if not entry then return end
+  entry.default = { point, relativePoint, x, y }
+end
+
+function Frames.SetMovableActive(key, active)
+  local entry = registered[key]
+  if not entry then return end
+  entry.active = (active ~= false)
 end
 
 function Frames.Order()

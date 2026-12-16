@@ -1,5 +1,18 @@
 # ReadyToWork Changelog
 
+## 2.5.0 (2026-12-16): 4-Edge Dockable Loot History Drawer, Auto-Columnar Roll Chat & Dungeon Skinning Cursor Fix
+- **Loot rolls — Opt-in 4-Edge Dockable Auto-Columnar Loot History Drawer (`LootRollDrawer.lua`, `LootRoll.lua`, `LootRollChat.lua`, `Core/Features.lua`, `Core/Frames.lua`, `UI/Window.lua`, `ReadyToWork.toc`):**
+  - Opt-in (**off by default**, zero frames/CPU/GC when disabled, zero `OnUpdate` scripts) collapsible loot history rail that docks cleanly to any screen edge (`left`, `right`, `top`, `bottom`) with a fixed-pixel handle/header bar that never shifts or resizes when tucking or expanding.
+  - **Right-click the handle/header bar** to flip sides (`Flip side`), switch expand direction (`Left`, `Right`, `Top`, `Bottom`), toggle **Auto-expand on loot** / **Pin open**, pick width & column density (`360px 1-col`, `420px 2-col`, `540px 3-col`), **Unlock & move**, **Reset position**, or **Hide drawer**.
+  - Includes a **Live Session + 10-run** switcher, **5 live-count filter pills** (`All`, `Won`, `Need`, `Greed`, `Pass`), mouse-wheel scrolling, **Left-click anywhere on a card** to expand/collapse its Auto-Columnar roll breakdown (`1–3` cols, `> 6` passers summarized, `All passed` cards kept clean with no chevron), **Shift + Left-click** to link in chat, **Hover** for the shared columnar tooltip, and **Right-click anywhere on a card** for `Auto-Greed this item` / `Auto-Pass this item` / `Clear auto-rule` (quiet pill only when a rule is active).
+  - **Automatic chat-vs-drawer routing:** while the drawer is ON, all loot roll messages are silenced from chat and routed straight to the drawer (regular non-roll loot stays visible); turning the drawer OFF immediately restores compact expandable rolls with hover in chat.
+  - Added `/rtw rolls drawer [on|off|toggle|left|right|top|bottom|flip|auto|pin|width <340-580>|reset|test]`.
+- **Loot rolls — Auto-Columnar Chat & Hover Tooltip Overhaul (`LootRollChat.lua`, `Media/spacer.png`):**
+  - Upgraded expanded in-place chat rolls to pixel-aligned **Auto-Columnar** `1–3` columns adapting to `ChatFrame:GetWidth()`, with event-driven roster class colors, **4-shade same-class tint shifts**, `> 6` passers summary, native gold winner star (`UI-RaidTargetingIcon_1`), and a tiny `7px` emerald self-indicator dot (`circle.png`) next to `You` (stepping aside when you win so the gold star stays clean).
+  - Fixed 5-man hover tooltips (removed redundant winner subtitle above row 1; aligned `Pass` rows with **Player Name** on the left and **`Pass`** on the right) and added **paired 2-column columnar** raid hover tooltips for `> 6` active rolls (20/40-man raids).
+- **Gather tooltips — Non-red dungeon & raid corpse skinning (`GatherTips.lua`):**
+  - Added `SetUnitCursorTexture` live cursor detection alongside `ErrorLine (41)` and `INSTANCE_CORPSE_KINDS` fallback so trained skinners see required Skinning levels on green/yellow/gray dungeon & raid corpses on Forever `1.60.1` even when Blizzard hides all tooltip text, colors, and widths as secret values.
+
 ## 2.4.2 (2026-12-15): Compact expandable loot roll chat, Gather tooltip color & raid corpse fixes, and Flight path shorthand
 - **Loot rolls — Compact expandable chat rolls (`LootRollChat.lua`, `LootRoll.lua`, `Core/Features.lua`, `ReadyToWork.toc`):**
   - Compacts multi-line `CHAT_MSG_LOOT` group roll spam via taint-safe `ChatFrameUtil.AddMessageEventFilter` into 1 summary line showing the winner's roll vs. your roll, preserving native Loot chat color, timestamps, and scrollback.

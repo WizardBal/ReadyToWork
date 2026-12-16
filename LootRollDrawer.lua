@@ -1,0 +1,1967 @@
+-- Opt-in (OFF by default) 4-Edge Dockable Auto-Columnar Loot History Drawer.
+--
+-- Features:
+--   - Docks cleanly to any screen edge (left, right, top, bottom) with a FIXED-PIXEL handle/header bar
+--     that NEVER shifts or resizes when tucking or expanding.
+--   - Right-click the handle/header bar to flip sides, change expand direction, toggle Auto-expand / Pin,
+--     pick width/column density (360px 1-col / 420px 2-col / 540px 3-col), Unlock & move, Reset, or Hide.
+--   - 5 filter pills with live counts (All, Won, Need, Greed, Pass) + Run switcher (Live + 10 saved runs).
+--   - Left-click ANYWHERE on a drop card to expand/collapse its Auto-Columnar roll breakdown (1-3 cols);
+--     Shift+Left-click links item in chat; Hover shows the shared Columnar Hover Tooltip; Right-click
+--     opens quickdrop Auto-Greed / Auto-Pass menu (NO "+ Auto" clutter on cards).
+--   - Zero OnUpdate scripts; zero frames allocated while OFF by default.
+
+local _, Helper = ...
+
+local Drawer = {}
+Helper.LootRollDrawer = Drawer
+
+local HANDLE_W, HANDLE_H = 40, 116
+local BAR_H = 38
+local MIN_WIDTH, MAX_WIDTH, DEFAULT_WIDTH = 340, 580, 420
+local MIN_DRAWER_H, MAX_DRAWER_H = 176, 440
+local CARD_BASE_H = 50
+local CARD_GAP = 6
+local MAX_POOL_CARDS = 8
+local DETAIL_ROW_H = 16
+local DETAIL_HDR_H = 16
+local PASS_SUMMARY_THRESHOLD = 6
+local DEFAULT_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
+local DICE_ICON = "Interface\\Icons\\INV_Misc_Dice_01"
+local MEDIA = "Interface\\AddOns\\ReadyToWork\\Media\\"
+
+local EDGE_DEFAULTS = {
+  left   = { "LEFT",   "LEFT",    12,   0 },
+  right  = { "RIGHT",  "RIGHT",  -12,   0 },
+  top    = { "TOP",    "TOP",      0, -18 },
+  bottom = { "BOTTOM", "BOTTOM",   0, 110 },
+}
+
+local EDGE_FLIP = {
+  left = "right",
+  right = "left",
+  top = "bottom",
+  bottom = "top",
+}
+
+local FILTERS = {
+  { key = "all",   label = "All",   rgb = { 0.37, 0.91, 0.61 }, borderCol = { 0.37, 0.91, 0.61, 0.85 } },
+  { key = "won",   label = "Won",   rgb = { 0.37, 0.91, 0.61 }, borderCol = { 0.37, 0.91, 0.61, 0.85 } },
+  { key = "need",  label = "Need",  rgb = { 0.37, 0.91, 0.61 }, borderCol = { 0.37, 0.91, 0.61, 0.85 } },
+  { key = "greed", label = "Greed", rgb = { 0.97, 0.82, 0.38 }, borderCol = { 0.97, 0.82, 0.38, 0.85 } },
+  { key = "pass",  label = "Pass",  rgb = { 0.60, 0.64, 0.68 }, borderCol = { 0.60, 0.64, 0.68, 0.85 } },
+}
+
+local COL_BORDER_DIM = { 1, 1, 1, 0.16 }
+local COL_BORDER_SUBTLE = { 1, 1, 1, 0.10 }
+local COL_BORDER_PIN_OFF = { 1, 1, 1, 0.14 }
+local COL_BORDER_ACCENT = { 0.22, 0.88, 0.62, 0.95 }
+local COL_BORDER_PIN_ON = { 0.22, 0.88, 0.62, 0.85 }
+local COL_BORDER_WIN = { 0.22, 0.88, 0.62, 0.48 }
+local COL_BORDER_EXP = { 0.30, 0.46, 0.64, 0.65 }
+local COL_PILL_ON_BG = { 0.10, 0.36, 0.27, 0.55 }
+local COL_PILL_OFF_BG = { 0.08, 0.09, 0.11, 0.80 }
+local COL_RULE_GREED_BG = { 0.22, 0.18, 0.06, 0.90 }
+local COL_RULE_GREED_BD = { 0.97, 0.82, 0.38, 0.55 }
+local COL_RULE_PASS_BG = { 0.28, 0.09, 0.11, 0.90 }
+local COL_RULE_PASS_BD = { 0.95, 0.44, 0.46, 0.55 }
+local COL_CARD_BG_FALLBACK = { 0.094, 0.101, 0.118, 0.98 }
+local COL_CARD_HOVER_FALLBACK = { 0.13, 0.14, 0.17, 1 }
+
+local settings
+local anchor, sideHandle, edgeBar, drawer
+local hdr, runBtn, pinBtn, tuckBtn, filterBar, listArea, emptyFS, footer, statusFS, hintFS
+local filterButtons = {}
+local cardPool = {}
+local activeMenu
+local tucked = true
+local activeFilter = "all"
+local selectedRun = "live"
+local scrollOffset = 0
+local unreadCount = 0
+local expandedKeys = {}
+local demoRecords = nil
+local refreshPending = false
+local chatSubscribed = false
+local dragMoved = false
+local lastGeomEdge, lastGeomWidth
+local scratchCounts = { all = 0, won = 0, need = 0, greed = 0, pass = 0 }
+local scratchFiltered = {}
+local displayCache = {}
+
+-- Secret-safe & Forever-safe helpers ----------------------------------------------------------------------
+
+local function Readable(v)
+  if canaccessvalue then
+    if not canaccessvalue(v) then return false end
+    if type(v) == "table" then
+      if issecrettable and issecrettable(v) then return false end
+      if canaccesstable then return canaccesstable(v) == true end
+    end
+    return true
+  end
+  if issecretvalue and issecretvalue(v) then return false end
+  if type(v) == "table" and issecrettable and issecrettable(v) then return false end
+  return true
+end
+
+local function Plain(v)
+  if Readable(v) then return v end
+end
+
+local function Read(fn, ...)
+  if type(fn) ~= "function" then return nil end
+  local ok, v = pcall(fn, ...)
+  if ok then return Plain(v) end
+end
+
+local function NormalizeEdge(e)
+  if type(e) == "string" then
+    local low = e:lower()
+    if EDGE_DEFAULTS[low] then return low end
+  end
+  return "left"
+end
+
+local function ClampWidth(w)
+  local n = tonumber(w)
+  if not n or n ~= n then return DEFAULT_WIDTH end
+  return math.max(MIN_WIDTH, math.min(MAX_WIDTH, math.floor(n + 0.5)))
+end
+
+local function ColumnsForWidth(w)
+  if w >= 500 then return 3 end
+  if w >= 380 then return 2 end
+  return 1
+end
+
+local function TooltipAnchorForEdge(edge)
+  if edge == "left" then return "ANCHOR_RIGHT" end
+  if edge == "right" then return "ANCHOR_LEFT" end
+  if edge == "top" then return "ANCHOR_BOTTOM" end
+  return "ANCHOR_TOP"
+end
+
+local function ItemIDFromLink(link)
+  if type(link) ~= "string" then return nil end
+  return tonumber(link:match("item:(%d+)"))
+end
+
+local function ResolveIcon(rec)
+  if type(rec.icon) == "number" or (type(rec.icon) == "string" and rec.icon ~= "") then
+    return rec.icon
+  end
+  local id = rec.itemID or ItemIDFromLink(rec.link)
+  if id and C_Item then
+    if type(C_Item.GetItemIconByID) == "function" then
+      local tex = Read(C_Item.GetItemIconByID, id)
+      if tex then return tex end
+    end
+    if type(C_Item.GetItemInfoInstant) == "function" then
+      local ok, _, _, _, _, icon = pcall(C_Item.GetItemInfoInstant, id)
+      icon = ok and Plain(icon) or nil
+      if icon then return icon end
+    end
+  end
+  return DEFAULT_ICON
+end
+
+local function InsertChatLink(link)
+  if type(link) ~= "string" or link == "" then return false end
+  if ChatFrameUtil and type(ChatFrameUtil.InsertLink) == "function" then
+    local ok, inserted = pcall(ChatFrameUtil.InsertLink, link)
+    if ok and inserted then return true end
+  end
+  if type(_G.ChatEdit_InsertLink) == "function" then
+    local ok, inserted = pcall(_G.ChatEdit_InsertLink, link)
+    if ok and inserted then return true end
+  end
+  if type(HandleModifiedItemClick) == "function" then
+    pcall(HandleModifiedItemClick, link)
+    return true
+  end
+  return false
+end
+
+local function ApplySurface(frame, radius, fill, border)
+  local W = Helper.Widgets
+  if W and W.Surface then
+    return W.Surface(frame, radius, fill, border)
+  end
+  local bg = frame:CreateTexture(nil, "BACKGROUND")
+  bg:SetAllPoints()
+  if bg.SetColorTexture then bg:SetColorTexture(fill[1], fill[2], fill[3], fill[4] or 1) end
+  return bg, nil
+end
+
+local function MakeFont(parent, style)
+  local W = Helper.Widgets
+  if W and W.Font then
+    return W.Font(parent, style)
+  end
+  local fs = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  return fs
+end
+
+local function MakeGlyph(parent, file, size, color)
+  local W = Helper.Widgets
+  if W and W.Glyph then
+    return W.Glyph(parent, file, size, color)
+  end
+  local tex = parent:CreateTexture(nil, "ARTWORK")
+  tex:SetTexture(MEDIA .. file)
+  tex:SetSize(size, size)
+  if color and tex.SetVertexColor then
+    tex:SetVertexColor(color[1], color[2], color[3], color[4] or 1)
+  end
+  return tex
+end
+
+local function SetTexColor(tex, rgba)
+  if not (tex and rgba) then return end
+  if tex._rtwCol == rgba then return end
+  tex._rtwCol = rgba
+  local W = Helper.Widgets
+  if W and W.SetColor then
+    W.SetColor(tex, rgba[1], rgba[2], rgba[3], rgba[4] or 1)
+  elseif tex.SetVertexColor then
+    tex:SetVertexColor(rgba[1], rgba[2], rgba[3], rgba[4] or 1)
+  end
+end
+
+local function EnsureMenuUtil()
+  if not MenuUtil and C_AddOns and type(C_AddOns.LoadAddOn) == "function" then
+    pcall(C_AddOns.LoadAddOn, "Blizzard_Menu")
+  end
+  return MenuUtil and type(MenuUtil.CreateContextMenu) == "function"
+end
+
+local function CloseActiveMenu()
+  if activeMenu and type(activeMenu.Close) == "function" then
+    pcall(activeMenu.Close, activeMenu)
+  end
+  activeMenu = nil
+end
+
+-- Record normalization, merging & filtering ---------------------------------------------------------------
+
+local function NormalizeRecord(raw, keyPrefix, idx)
+  if type(raw) ~= "table" then return nil end
+  local Chat = Helper.LootRollChat
+  local link = Plain(raw.link)
+  local itemID = tonumber(Plain(raw.itemID)) or ItemIDFromLink(link)
+  local name = Plain(raw.name)
+  if (type(name) ~= "string" or name == "") and Chat and Chat.ItemDisplayName and link then
+    name = Chat.ItemDisplayName(link)
+  end
+  name = (type(name) == "string" and name ~= "") and name or (itemID and ("Item #" .. tostring(itemID)) or "Item")
+
+  local rolls = {}
+  if type(raw.rolls) == "table" then
+    for i = 1, #raw.rolls do
+      local r = raw.rolls[i]
+      if type(r) == "table" and type(Plain(r.name)) == "string" then
+        rolls[#rolls + 1] = {
+          name = Plain(r.name),
+          choice = Plain(r.choice),
+          roll = tonumber(Plain(r.roll)),
+          isMe = Plain(r.isMe) == true,
+          classFile = Plain(r.classFile),
+        }
+      end
+    end
+  end
+
+  local key = raw.key
+    or (raw.id and ("chat:" .. tostring(raw.id)))
+    or (raw.rollID and ("roll:" .. tostring(raw.rollID)))
+    or (keyPrefix .. ":" .. tostring(idx) .. ":" .. tostring(itemID or name))
+
+  return {
+    key = key,
+    id = raw.id,
+    rollID = raw.rollID,
+    lhID = raw.lhID or raw.lootHistoryID,
+    itemID = itemID,
+    link = link,
+    name = name,
+    icon = Plain(raw.icon) or Plain(raw.texture),
+    quality = tonumber(Plain(raw.quality)),
+    rolls = rolls,
+    winner = Plain(raw.winner),
+    winnerIsMe = Plain(raw.winnerIsMe) == true,
+    winnerChoice = Plain(raw.winnerChoice),
+    winnerRoll = tonumber(Plain(raw.winnerRoll)),
+    myChoice = Plain(raw.myChoice),
+    myRoll = tonumber(Plain(raw.myRoll)),
+    allPassed = Plain(raw.allPassed) == true,
+    resolved = raw.resolved ~= false,
+    at = tonumber(Plain(raw.resolvedAt)) or tonumber(Plain(raw.at)) or 0,
+  }
+end
+
+local function SameDrop(a, b)
+  if a.rollID and b.rollID and a.rollID == b.rollID then return true end
+  if a.lhID and b.lhID and a.lhID == b.lhID then return true end
+  if a.itemID and b.itemID and a.itemID == b.itemID then
+    if a.at > 0 and b.at > 0 and math.abs(a.at - b.at) <= 5 then
+      return true
+    end
+  end
+  return false
+end
+
+local function MergeDrop(dst, src)
+  if not dst.link and src.link then dst.link = src.link end
+  if not dst.icon and src.icon then dst.icon = src.icon end
+  if not dst.quality and src.quality then dst.quality = src.quality end
+  if not dst.winner and src.winner then dst.winner = src.winner end
+  if src.winnerIsMe then dst.winnerIsMe = true end
+  if not dst.winnerChoice and src.winnerChoice then dst.winnerChoice = src.winnerChoice end
+  if not dst.winnerRoll and src.winnerRoll then dst.winnerRoll = src.winnerRoll end
+  if not dst.myChoice and src.myChoice then dst.myChoice = src.myChoice end
+  if not dst.myRoll and src.myRoll then dst.myRoll = src.myRoll end
+  if src.allPassed and #dst.rolls == 0 then dst.allPassed = true end
+  if #src.rolls > #dst.rolls then
+    dst.rolls = src.rolls
+  end
+end
+
+local function BuildRunRecords()
+  if selectedRun == "demo" and type(demoRecords) == "table" then
+    return demoRecords
+  end
+
+  if selectedRun ~= "live" and Helper.LootRoll and type(Helper.LootRoll.Runs) == "function" then
+    local runs = Helper.LootRoll.Runs()
+    for i = 1, #runs do
+      local run = runs[i]
+      if run and run.id == selectedRun and type(run.items) == "table" then
+        local out = {}
+        for j = #run.items, 1, -1 do
+          local rec = NormalizeRecord(run.items[j], "run:" .. tostring(run.id), j)
+          if rec then out[#out + 1] = rec end
+        end
+        return out
+      end
+    end
+    selectedRun = "live"
+  end
+
+  local merged = {}
+  local Chat = Helper.LootRollChat
+  if Chat and type(Chat.RecentRecords) == "function" then
+    local recent = Chat.RecentRecords()
+    if type(recent) == "table" then
+      for i = #recent, 1, -1 do
+        local raw = recent[i]
+        if raw and raw.resolved then
+          local rec = NormalizeRecord(raw, "chat", i)
+          if rec then merged[#merged + 1] = rec end
+        end
+      end
+    end
+  end
+
+  if Helper.LootRoll and type(Helper.LootRoll.History) == "function" then
+    local hist = Helper.LootRoll.History()
+    if hist and type(hist.items) == "table" then
+      for i = #hist.items, 1, -1 do
+        local rec = NormalizeRecord(hist.items[i], "hist", i)
+        if rec then
+          local matched
+          for k = 1, #merged do
+            if SameDrop(merged[k], rec) then
+              matched = merged[k]
+              break
+            end
+          end
+          if matched then
+            MergeDrop(matched, rec)
+          else
+            merged[#merged + 1] = rec
+          end
+        end
+      end
+    end
+  end
+
+  return merged
+end
+
+local function MatchesFilter(rec, filter)
+  if filter == "all" then return true end
+  if filter == "won" then return rec.winnerIsMe == true end
+  if filter == "need" then
+    if rec.myChoice == "need" or rec.winnerChoice == "need" then return true end
+    for i = 1, #rec.rolls do
+      if rec.rolls[i].choice == "need" then return true end
+    end
+    return false
+  end
+  if filter == "greed" then
+    if rec.myChoice == "greed" or rec.winnerChoice == "greed" then return true end
+    for i = 1, #rec.rolls do
+      if rec.rolls[i].choice == "greed" then return true end
+    end
+    return false
+  end
+  if filter == "pass" then
+    if rec.allPassed or rec.myChoice == "pass" or rec.myChoice == "autopass" then return true end
+    for i = 1, #rec.rolls do
+      local ch = rec.rolls[i].choice
+      if ch == "pass" or ch == "autopass" then return true end
+    end
+    return false
+  end
+  return true
+end
+
+local function ActiveRunTitle(totalCount)
+  if selectedRun == "demo" then
+    return ("Preview (%d)"):format(totalCount)
+  end
+  if selectedRun ~= "live" and Helper.LootRoll and type(Helper.LootRoll.Runs) == "function" then
+    local runs = Helper.LootRoll.Runs()
+    for i = 1, #runs do
+      if runs[i] and runs[i].id == selectedRun then
+        return ("%s (%d)"):format(runs[i].dungeon or "Run", totalCount)
+      end
+    end
+  end
+  local hist = Helper.LootRoll and type(Helper.LootRoll.History) == "function" and Helper.LootRoll.History() or nil
+  if hist and type(hist.dungeon) == "string" and hist.dungeon ~= "" then
+    return ("%s · Live (%d)"):format(hist.dungeon, totalCount)
+  end
+  return ("Live Session (%d)"):format(totalCount)
+end
+
+-- Context Menus (Handle/Bar dock menu, Run switcher menu, Card Auto-rule menu) ----------------------------
+
+local function OpenHandleMenu(owner)
+  if not EnsureMenuUtil() then return end
+  CloseActiveMenu()
+  local curEdge = Drawer.GetEdge()
+  local curWidth = ClampWidth(settings and settings.drawerWidth)
+  activeMenu = MenuUtil.CreateContextMenu(owner or anchor or UIParent, function(_, root)
+    if root.AddMenuReleasedCallback then
+      root:AddMenuReleasedCallback(function(released)
+        if released == activeMenu then activeMenu = nil end
+      end)
+    end
+    if root.SetMinimumWidth then root:SetMinimumWidth(210) end
+    root:CreateTitle("Loot History Drawer")
+
+    local edgeChoices = {
+      { "left",   "Left edge (expand right)" },
+      { "right",  "Right edge (expand left)" },
+      { "top",    "Top edge (expand down)" },
+      { "bottom", "Bottom edge (expand up)" },
+    }
+    for i = 1, #edgeChoices do
+      local eKey, eLbl = edgeChoices[i][1], edgeChoices[i][2]
+      root:CreateRadio(eLbl, function() return curEdge == eKey end, function()
+        Drawer.SetEdge(eKey)
+      end)
+    end
+    root:CreateButton("Flip side", function()
+      Drawer.FlipEdge()
+    end)
+
+    root:CreateDivider()
+    root:CreateCheckbox("Auto-expand on loot", function()
+      return not settings or settings.drawerAutoExpand ~= false
+    end, function()
+      Drawer.SetAutoExpand(settings and settings.drawerAutoExpand == false)
+    end)
+    root:CreateCheckbox("Pin open", function()
+      return settings and settings.drawerPinned == true
+    end, function()
+      Drawer.SetPinned(not (settings and settings.drawerPinned == true))
+    end)
+
+    root:CreateDivider()
+    local widthChoices = {
+      { 360, "Compact (360px · 1 col)" },
+      { 420, "Standard (420px · 2 cols)" },
+      { 540, "Wide (540px · 3 cols)" },
+    }
+    for i = 1, #widthChoices do
+      local wVal, wLbl = widthChoices[i][1], widthChoices[i][2]
+      root:CreateRadio(wLbl, function() return curWidth == wVal end, function()
+        Drawer.SetWidth(wVal)
+      end)
+    end
+
+    root:CreateDivider()
+    root:CreateButton("Browse full history...", function()
+      if Helper.LootRoll and Helper.LootRoll.OpenHistoryManager then
+        Helper.LootRoll.OpenHistoryManager()
+      elseif Helper.Managers and Helper.Managers.OpenLootHistory then
+        Helper.Managers.OpenLootHistory()
+      end
+    end)
+    root:CreateButton("Unlock & move", function()
+      if Helper.Unlock and Helper.Unlock.Start then
+        Helper.Unlock.Start("lootRollDrawer")
+      end
+    end)
+    root:CreateButton("Reset position", function()
+      Drawer.ResetPosition()
+    end)
+    root:CreateButton("Hide drawer", function()
+      if settings then
+        if Helper.Store and Helper.Store.Edit then
+          Helper.Store.Edit("lootRoll", "Hide loot history drawer", function()
+            settings.historyDrawer = false
+          end)
+        else
+          settings.historyDrawer = false
+        end
+      end
+      Drawer.Apply({ historyDrawer = true })
+    end)
+  end)
+end
+
+local function OpenRunMenu(owner)
+  if not EnsureMenuUtil() then return end
+  CloseActiveMenu()
+  activeMenu = MenuUtil.CreateContextMenu(owner or runBtn or UIParent, function(_, root)
+    if root.AddMenuReleasedCallback then
+      root:AddMenuReleasedCallback(function(released)
+        if released == activeMenu then activeMenu = nil end
+      end)
+    end
+    if root.SetMinimumWidth then root:SetMinimumWidth(200) end
+    root:CreateTitle("Select Run")
+    root:CreateRadio("Live Session", function() return selectedRun == "live" end, function()
+      demoRecords = nil
+      Drawer.SelectRun("live")
+    end)
+    if demoRecords then
+      root:CreateRadio("Preview Samples", function() return selectedRun == "demo" end, function()
+        Drawer.SelectRun("demo")
+      end)
+    end
+    local runs = Helper.LootRoll and type(Helper.LootRoll.Runs) == "function" and Helper.LootRoll.Runs() or {}
+    if #runs > 0 then
+      root:CreateDivider()
+      for i = 1, #runs do
+        local run = runs[i]
+        if run and run.id then
+          local label = ("%s (%d)"):format(run.dungeon or "Run", type(run.items) == "table" and #run.items or 0)
+          local rid = run.id
+          root:CreateRadio(label, function() return selectedRun == rid end, function()
+            Drawer.SelectRun(rid)
+          end)
+        end
+      end
+    end
+    root:CreateDivider()
+    root:CreateButton("Browse full history...", function()
+      if Helper.LootRoll and Helper.LootRoll.OpenHistoryManager then
+        Helper.LootRoll.OpenHistoryManager()
+      elseif Helper.Managers and Helper.Managers.OpenLootHistory then
+        Helper.Managers.OpenLootHistory()
+      end
+    end)
+    if demoRecords then
+      root:CreateButton("Exit preview", function()
+        Drawer.ClearDemoData()
+      end)
+    end
+  end)
+end
+
+local function OpenCardMenu(owner, rec)
+  if not (rec and EnsureMenuUtil()) then return end
+  CloseActiveMenu()
+  local curRule = (rec.itemID and Helper.LootRoll and Helper.LootRoll.GetAutoRule)
+    and Helper.LootRoll.GetAutoRule(rec.itemID) or nil
+  activeMenu = MenuUtil.CreateContextMenu(owner or drawer or UIParent, function(_, root)
+    if root.AddMenuReleasedCallback then
+      root:AddMenuReleasedCallback(function(released)
+        if released == activeMenu then activeMenu = nil end
+      end)
+    end
+    if root.SetMinimumWidth then root:SetMinimumWidth(190) end
+    root:CreateTitle(rec.name or "Item")
+    if rec.itemID and Helper.LootRoll and Helper.LootRoll.SetAutoRule then
+      root:CreateRadio("Auto-Greed this item", function() return curRule == "greed" end, function()
+        Helper.LootRoll.SetAutoRule(rec.itemID, "greed", rec.link or rec.name)
+        Drawer.Refresh()
+      end)
+      root:CreateRadio("Auto-Pass this item", function() return curRule == "pass" end, function()
+        Helper.LootRoll.SetAutoRule(rec.itemID, "pass", rec.link or rec.name)
+        Drawer.Refresh()
+      end)
+      if curRule then
+        root:CreateButton("Clear auto-rule", function()
+          Helper.LootRoll.SetAutoRule(rec.itemID, nil)
+          Drawer.Refresh()
+        end)
+      end
+      root:CreateDivider()
+    end
+    if type(rec.link) == "string" and rec.link ~= "" then
+      root:CreateButton("Link item in chat", function()
+        InsertChatLink(rec.link)
+      end)
+    end
+    if owner and owner.canExpand then
+      local isExp = expandedKeys[rec.key] == true
+      root:CreateButton(isExp and "Collapse rolls" or "Expand rolls", function()
+        expandedKeys[rec.key] = not isExp
+        Drawer.Refresh()
+      end)
+    end
+  end)
+end
+
+-- Card pooling & Auto-Columnar breakdown rendering --------------------------------------------------------
+
+local function EnsureDetailHeader(box, idx)
+  box.headerPool = box.headerPool or {}
+  local fs = box.headerPool[idx]
+  if not fs then
+    fs = MakeFont(box, "micro")
+    fs:SetJustifyH("LEFT")
+    if fs.SetWordWrap then fs:SetWordWrap(false) end
+    box.headerPool[idx] = fs
+  end
+  return fs
+end
+
+local function EnsureDetailCell(box, idx)
+  box.cellPool = box.cellPool or {}
+  local fs = box.cellPool[idx]
+  if not fs then
+    fs = MakeFont(box, "micro")
+    fs:SetJustifyH("LEFT")
+    if fs.SetWordWrap then fs:SetWordWrap(false) end
+    box.cellPool[idx] = fs
+  end
+  return fs
+end
+
+local function LayoutDetailBreakdown(card, rec, innerDetailW, maxDetailH, buckets, colorByKey)
+  local box = card.detailBox
+  local Chat = Helper.LootRollChat
+  if not (box and Chat and Chat.BuildGroupedRolls and Chat.AssignRollColors) then
+    return 0
+  end
+  local C = Chat.Constants
+  buckets = buckets or Chat.BuildGroupedRolls(rec)
+  colorByKey = colorByKey or Chat.AssignRollColors(rec, buckets)
+  local maxCols = ColumnsForWidth(ClampWidth(settings and settings.drawerWidth))
+  local colGap = 8
+
+  local hdrIdx, cellIdx = 0, 0
+  local ry = 6
+  local truncated = 0
+  local bodyLimit = math.max(32, maxDetailH - 22)
+
+  for i = 1, #C.EXPAND_GROUPS do
+    local g = C.EXPAND_GROUPS[i]
+    local list = buckets[g.key]
+    if list and #list > 0 then
+      if g.key == "pass" and #list > PASS_SUMMARY_THRESHOLD then
+        if ry + DETAIL_HDR_H <= bodyLimit then
+          hdrIdx = hdrIdx + 1
+          local fs = EnsureDetailHeader(box, hdrIdx)
+          fs:ClearAllPoints()
+          fs:SetPoint("TOPLEFT", box, "TOPLEFT", 4, -ry)
+          fs:SetPoint("TOPRIGHT", box, "TOPRIGHT", -4, -ry)
+          fs:SetHeight(15)
+          fs:SetText(("%s%s|r %s(%d):|r %s%d players passed|r"):format(
+            g.color, g.label, C.SEP_COLOR, #list, C.MUTED_COLOR, #list))
+          fs:Show()
+          ry = ry + DETAIL_HDR_H + 2
+        else
+          truncated = truncated + #list
+        end
+      else
+        if ry + DETAIL_HDR_H + DETAIL_ROW_H > bodyLimit then
+          truncated = truncated + #list
+        else
+          hdrIdx = hdrIdx + 1
+          local hfs = EnsureDetailHeader(box, hdrIdx)
+          hfs:ClearAllPoints()
+          hfs:SetPoint("TOPLEFT", box, "TOPLEFT", 4, -ry)
+          hfs:SetPoint("TOPRIGHT", box, "TOPRIGHT", -4, -ry)
+          hfs:SetHeight(15)
+          hfs:SetText(("%s%s|r %s(%d):|r"):format(g.color, g.label, C.SEP_COLOR, #list))
+          hfs:Show()
+          ry = ry + DETAIL_HDR_H
+
+          local cols = math.max(1, math.min(maxCols, #list))
+          local colW = math.max(60, math.floor((innerDetailW - 8 - (cols - 1) * colGap) / cols))
+          for rowStart = 1, #list, cols do
+            if ry + DETAIL_ROW_H > bodyLimit then
+              truncated = truncated + (#list - rowStart + 1)
+              break
+            end
+            for c = 0, cols - 1 do
+              local r = list[rowStart + c]
+              if not r then break end
+              cellIdx = cellIdx + 1
+              local cfs = EnsureDetailCell(box, cellIdx)
+              local who = r.isMe and "You" or (r.name or "?")
+              local nameCol = Chat.ColorForRoll(colorByKey, r.name, r.isMe)
+              local text
+              if g.key ~= "pass" and type(r.roll) == "number" and r.roll > 0 then
+                local isWin = (rec.winnerIsMe and r.isMe) or (rec.winner and Chat.SamePlayer(r.name, rec.winner))
+                local nCol = isWin and C.WIN_NUM_COLOR or C.NUM_COLOR
+                local badge = isWin and (" " .. C.WIN_ICON) or ((r.isMe and C.SELF_ICON) and (" " .. C.SELF_ICON) or "")
+                text = ("%s%2d|r  %s%s|r%s"):format(nCol, r.roll, nameCol, who, badge)
+              else
+                local badge = (r.isMe and C.SELF_ICON) and (" " .. C.SELF_ICON) or ""
+                text = ("%s%s|r%s"):format(nameCol, who, badge)
+              end
+              cfs:ClearAllPoints()
+              cfs:SetPoint("TOPLEFT", box, "TOPLEFT", 4 + c * (colW + colGap), -ry)
+              cfs:SetSize(colW, 15)
+              cfs:SetText(text)
+              cfs:Show()
+            end
+            ry = ry + DETAIL_ROW_H
+          end
+          ry = ry + 4
+        end
+      end
+    end
+  end
+
+  if truncated > 0 and ry + 15 <= maxDetailH - 4 then
+    hdrIdx = hdrIdx + 1
+    local tfs = EnsureDetailHeader(box, hdrIdx)
+    tfs:ClearAllPoints()
+    tfs:SetPoint("TOPLEFT", box, "TOPLEFT", 4, -ry)
+    tfs:SetPoint("TOPRIGHT", box, "TOPRIGHT", -4, -ry)
+    tfs:SetHeight(15)
+    tfs:SetText(("%s+ %d more rolls (hover for full tooltip)|r"):format(C.MUTED_COLOR, truncated))
+    tfs:Show()
+    ry = ry + 16
+  end
+
+  for i = hdrIdx + 1, #(box.headerPool or {}) do
+    box.headerPool[i]:Hide()
+  end
+  for i = cellIdx + 1, #(box.cellPool or {}) do
+    box.cellPool[i]:Hide()
+  end
+
+  box._visibleHeaders = hdrIdx
+  box._visibleCells = cellIdx
+  box._activeCols = maxCols
+  return math.min(maxDetailH, math.max(22, ry + 4))
+end
+
+local function FormatCardSubline(rec, buckets, colorByKey)
+  local Chat = Helper.LootRollChat
+  if not Chat then
+    if rec.allPassed then return "All passed" end
+    if rec.winnerIsMe then return "You won" end
+    return rec.winner or "Resolved"
+  end
+  local C = Chat.Constants
+  buckets = buckets or Chat.BuildGroupedRolls(rec)
+  colorByKey = colorByKey or Chat.AssignRollColors(rec, buckets)
+  local rollCount = Chat.CountParticipants(rec)
+  if rec.allPassed and rollCount == 0 then
+    return C.MUTED_COLOR .. "All passed|r"
+  elseif rec.winnerIsMe then
+    return "|cff5ee89cYou won|r" .. Chat.FormatParen(rec.winnerChoice or rec.myChoice, rec.winnerRoll or rec.myRoll, true)
+  end
+  local winnerName = (type(rec.winner) == "string" and rec.winner ~= "") and rec.winner or "Unknown"
+  local wCol = Chat.ColorForRoll(colorByKey, winnerName, false)
+  local paren = Chat.FormatParen(rec.winnerChoice, rec.winnerRoll, true)
+  local myPart = ""
+  if rec.myChoice or (type(rec.myRoll) == "number" and rec.myRoll > 0) then
+    local myCol = Chat.ColorForRoll(colorByKey, "You", true)
+    local hasRoll = type(rec.myRoll) == "number" and rec.myRoll > 0
+    if (rec.myChoice == "pass" or rec.myChoice == "autopass") and not hasRoll then
+      myPart = (" %s·|r %sYou|r %sPass|r"):format(C.SEP_COLOR, myCol, C.MUTED_COLOR)
+    elseif hasRoll and rec.myChoice and rec.myChoice == rec.winnerChoice then
+      myPart = (" %s·|r %sYou|r %s%d|r"):format(C.SEP_COLOR, myCol, C.NUM_COLOR, rec.myRoll)
+    else
+      local tag = Chat.ChoiceTag(rec.myChoice)
+      if tag and hasRoll then
+        myPart = (" %s·|r %sYou|r %s %s%d|r"):format(C.SEP_COLOR, myCol, tag, C.NUM_COLOR, rec.myRoll)
+      elseif tag then
+        myPart = (" %s·|r %sYou|r %s"):format(C.SEP_COLOR, myCol, tag)
+      elseif hasRoll then
+        myPart = (" %s·|r %sYou|r %s%d|r"):format(C.SEP_COLOR, myCol, C.NUM_COLOR, rec.myRoll)
+      end
+    end
+  end
+  return ("%s%s|r%s%s"):format(wCol, winnerName, paren, myPart)
+end
+
+local function GetDisplayData(rec)
+  local key = rec.key
+  local n = #rec.rolls
+  local cached = key and displayCache[key] or nil
+  if cached and cached.n == n and cached.winner == rec.winner and cached.wRoll == rec.winnerRoll
+      and cached.myChoice == rec.myChoice and cached.myRoll == rec.myRoll and cached.allPassed == rec.allPassed then
+    return cached.buckets, cached.colorByKey, cached.subline
+  end
+  local Chat = Helper.LootRollChat
+  local buckets, colorByKey
+  if Chat and Chat.BuildGroupedRolls and Chat.AssignRollColors then
+    buckets = Chat.BuildGroupedRolls(rec)
+    colorByKey = Chat.AssignRollColors(rec, buckets)
+  end
+  local subline = FormatCardSubline(rec, buckets, colorByKey)
+  if key then
+    displayCache[key] = {
+      n = n,
+      winner = rec.winner,
+      wRoll = rec.winnerRoll,
+      myChoice = rec.myChoice,
+      myRoll = rec.myRoll,
+      allPassed = rec.allPassed,
+      buckets = buckets,
+      colorByKey = colorByKey,
+      subline = subline,
+    }
+  end
+  return buckets, colorByKey, subline
+end
+
+local function EnsureCard(idx)
+  local card = cardPool[idx]
+  if card then return card end
+  local W = Helper.Widgets
+  card = CreateFrame("Button", nil, listArea)
+  card:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  card:EnableMouse(true)
+  local bgCol = (W and W.colors.card) or { 0.094, 0.101, 0.118, 0.98 }
+  local bdCol = (W and W.colors.border) or { 1, 1, 1, 0.10 }
+  card.bg, card.border = ApplySurface(card, "md", bgCol, bdCol)
+
+  card.iconBorder = CreateFrame("Frame", nil, card)
+  card.iconBorder:SetSize(32, 32)
+  card.iconBorder:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -9)
+  card.iconBorder.bg = card.iconBorder:CreateTexture(nil, "BACKGROUND")
+  card.iconBorder.bg:SetAllPoints()
+  if card.iconBorder.bg.SetColorTexture then card.iconBorder.bg:SetColorTexture(0.22, 0.26, 0.32, 1) end
+
+  card.iconTex = card.iconBorder:CreateTexture(nil, "ARTWORK")
+  card.iconTex:SetSize(30, 30)
+  card.iconTex:SetPoint("CENTER", card.iconBorder, "CENTER", 0, 0)
+  if card.iconTex.SetTexCoord then card.iconTex:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
+
+  card.chevTex = MakeGlyph(card, "icon_chevron.png", 10, { 0.40, 0.78, 1.0, 0.9 })
+  card.chevTex:SetPoint("TOPRIGHT", card, "TOPRIGHT", -8, -19)
+
+  card.rulePill = CreateFrame("Frame", nil, card)
+  card.rulePill:SetSize(66, 16)
+  card.rulePill:SetPoint("TOPRIGHT", card, "TOPRIGHT", -24, -8)
+  card.rulePill.bg, card.rulePill.border = ApplySurface(card.rulePill, "pill", { 0.22, 0.18, 0.06, 0.90 }, { 0.97, 0.82, 0.38, 0.55 })
+  card.rulePill.text = MakeFont(card.rulePill, "micro")
+  card.rulePill.text:SetPoint("CENTER", card.rulePill, "CENTER", 0, 0)
+  card.rulePill.text:SetSize(62, 12)
+  card.rulePill.text:SetJustifyH("CENTER")
+  card.rulePill:Hide()
+
+  card.nameFS = MakeFont(card, "body")
+  card.nameFS:SetPoint("TOPLEFT", card, "TOPLEFT", 48, -8)
+  card.nameFS:SetPoint("TOPRIGHT", card, "TOPRIGHT", -24, -8)
+  card.nameFS:SetHeight(16)
+  card.nameFS:SetJustifyH("LEFT")
+  if card.nameFS.SetWordWrap then card.nameFS:SetWordWrap(false) end
+
+  card.subFS = MakeFont(card, "small")
+  card.subFS:SetPoint("TOPLEFT", card, "TOPLEFT", 48, -27)
+  card.subFS:SetPoint("TOPRIGHT", card, "TOPRIGHT", -24, -27)
+  card.subFS:SetHeight(15)
+  card.subFS:SetJustifyH("LEFT")
+  if card.subFS.SetWordWrap then card.subFS:SetWordWrap(false) end
+
+  card.detailBox = CreateFrame("Frame", nil, card)
+  card.detailBox:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -CARD_BASE_H)
+  card.detailBox:SetPoint("TOPRIGHT", card, "TOPRIGHT", -8, -CARD_BASE_H)
+  card.detailBox:SetHeight(24)
+  card.detailBox.divider = card.detailBox:CreateTexture(nil, "ARTWORK")
+  card.detailBox.divider:SetPoint("TOPLEFT", card.detailBox, "TOPLEFT", 0, 0)
+  card.detailBox.divider:SetPoint("TOPRIGHT", card.detailBox, "TOPRIGHT", 0, 0)
+  card.detailBox.divider:SetHeight(1)
+  if card.detailBox.divider.SetColorTexture then card.detailBox.divider:SetColorTexture(1, 1, 1, 0.08) end
+  card.detailBox:Hide()
+
+  card:SetScript("OnClick", function(self, button)
+    local rec = self.rec
+    if not rec then return end
+    if button == "RightButton" then
+      OpenCardMenu(self, rec)
+      return
+    end
+    if type(IsShiftKeyDown) == "function" and IsShiftKeyDown() and type(rec.link) == "string" and rec.link ~= "" then
+      InsertChatLink(rec.link)
+      return
+    end
+    if self.canExpand then
+      expandedKeys[rec.key] = (expandedKeys[rec.key] ~= true)
+      Drawer.Refresh()
+    end
+  end)
+
+  card:SetScript("OnEnter", function(self)
+    local W2 = Helper.Widgets
+    SetTexColor(self.bg, (W2 and W2.colors.cardHover) or COL_CARD_HOVER_FALLBACK)
+    if self.rec and Helper.LootRollChat and Helper.LootRollChat.PopulateHoverTooltip then
+      Helper.LootRollChat.PopulateHoverTooltip(
+        self.rec,
+        self,
+        TooltipAnchorForEdge(Drawer.GetEdge()),
+        "Click to expand · Shift-click link · Right-click auto-rule"
+      )
+    end
+  end)
+
+  card:SetScript("OnLeave", function(self)
+    local W2 = Helper.Widgets
+    SetTexColor(self.bg, (W2 and W2.colors.card) or COL_CARD_BG_FALLBACK)
+    if Helper.LootRollChat and Helper.LootRollChat.HideHoverTooltip then
+      Helper.LootRollChat.HideHoverTooltip(self)
+    end
+  end)
+
+  card:Hide()
+  cardPool[idx] = card
+  return card
+end
+
+-- Layout & Rendering --------------------------------------------------------------------------------------
+
+local function ApplyHandleVisuals(totalCount, wonCount, needCount)
+  if not anchor then return end
+  local edge = Drawer.GetEdge()
+  local hasUnread = tucked and unreadCount > 0
+  local accentBorder = hasUnread and COL_BORDER_ACCENT or COL_BORDER_DIM
+
+  if edge == "left" or edge == "right" then
+    sideHandle:Show()
+    edgeBar:Hide()
+    if sideHandle._stripEdge ~= edge then
+      sideHandle._stripEdge = edge
+      sideHandle.edgeStrip:ClearAllPoints()
+      if edge == "left" then
+        sideHandle.edgeStrip:SetPoint("TOPLEFT", sideHandle, "TOPLEFT", 0, -6)
+        sideHandle.edgeStrip:SetPoint("BOTTOMLEFT", sideHandle, "BOTTOMLEFT", 0, 6)
+      else
+        sideHandle.edgeStrip:SetPoint("TOPRIGHT", sideHandle, "TOPRIGHT", 0, -6)
+        sideHandle.edgeStrip:SetPoint("BOTTOMRIGHT", sideHandle, "BOTTOMRIGHT", 0, 6)
+      end
+      sideHandle.edgeStrip:SetWidth(3)
+    end
+    SetTexColor(sideHandle.border, accentBorder)
+    sideHandle.countFS:SetText(tostring(totalCount))
+    if hasUnread then
+      sideHandle.subFS:SetText("NEW")
+      sideHandle.subFS:SetTextColor(0.37, 0.91, 0.61, 1)
+    else
+      sideHandle.subFS:SetText(totalCount == 1 and "drop" or "drops")
+      sideHandle.subFS:SetTextColor(0.60, 0.64, 0.68, 1)
+    end
+    if sideHandle.chevTex.SetRotation then
+      local pointRight = (edge == "left" and tucked) or (edge == "right" and not tucked)
+      sideHandle.chevTex:SetRotation(pointRight and (math.pi / 2) or (-math.pi / 2))
+    end
+  else
+    sideHandle:Hide()
+    edgeBar:Show()
+    if edgeBar._stripEdge ~= edge then
+      edgeBar._stripEdge = edge
+      edgeBar.edgeStrip:ClearAllPoints()
+      if edge == "top" then
+        edgeBar.edgeStrip:SetPoint("TOPLEFT", edgeBar, "TOPLEFT", 8, 0)
+        edgeBar.edgeStrip:SetPoint("TOPRIGHT", edgeBar, "TOPRIGHT", -8, 0)
+      else
+        edgeBar.edgeStrip:SetPoint("BOTTOMLEFT", edgeBar, "BOTTOMLEFT", 8, 0)
+        edgeBar.edgeStrip:SetPoint("BOTTOMRIGHT", edgeBar, "BOTTOMRIGHT", -8, 0)
+      end
+      edgeBar.edgeStrip:SetHeight(2)
+    end
+    SetTexColor(edgeBar.border, accentBorder)
+    if hasUnread then
+      edgeBar.summaryFS:SetText(("%d NEW · %d drops · %d won"):format(unreadCount, totalCount, wonCount))
+      edgeBar.summaryFS:SetTextColor(0.37, 0.91, 0.61, 1)
+    else
+      edgeBar.summaryFS:SetText(("%d %s · %d won · %d Need"):format(
+        totalCount, totalCount == 1 and "drop" or "drops", wonCount, needCount))
+      edgeBar.summaryFS:SetTextColor(0.72, 0.76, 0.82, 1)
+    end
+    edgeBar.chevLbl:SetText(tucked and "Expand" or "Hide")
+    if edgeBar.chevTex.SetRotation then
+      local pointDown = (edge == "top" and tucked) or (edge == "bottom" and not tucked)
+      edgeBar.chevTex:SetRotation(pointDown and 0 or math.pi)
+    end
+  end
+end
+
+local function ApplyEdgeGeometry()
+  if not (anchor and drawer) then return end
+  local edge = Drawer.GetEdge()
+  local w = ClampWidth(settings and settings.drawerWidth)
+
+  -- Fixed anchor footprint (NEVER changes between tucked and expanded -> ZERO jump!)
+  if edge == "left" or edge == "right" then
+    anchor:SetSize(HANDLE_W, HANDLE_H)
+  else
+    anchor:SetSize(w, BAR_H)
+  end
+
+  if edge == lastGeomEdge and w == lastGeomWidth then return end
+  lastGeomEdge = edge
+  lastGeomWidth = w
+
+  drawer:ClearAllPoints()
+  if edge == "left" then
+    drawer:SetPoint("LEFT", anchor, "RIGHT", 6, 0)
+  elseif edge == "right" then
+    drawer:SetPoint("RIGHT", anchor, "LEFT", -6, 0)
+  elseif edge == "top" then
+    drawer:SetPoint("TOP", anchor, "BOTTOM", 0, -6)
+  else
+    drawer:SetPoint("BOTTOM", anchor, "TOP", 0, 6)
+  end
+
+  local innerW = w - 20
+  local pillW = math.floor((innerW - 16) / 5)
+  for i = 1, #filterButtons do
+    local b = filterButtons[i]
+    b:ClearAllPoints()
+    b:SetPoint("TOPLEFT", filterBar, "TOPLEFT", (i - 1) * (pillW + 4), 0)
+    b:SetSize(pillW, 22)
+  end
+
+  if tuckBtn and tuckBtn.chevTex and tuckBtn.chevTex.SetRotation then
+    local rot
+    if edge == "left" then rot = -math.pi / 2
+    elseif edge == "right" then rot = math.pi / 2
+    elseif edge == "top" then rot = math.pi
+    else rot = 0 end
+    tuckBtn.chevTex:SetRotation(rot)
+  end
+end
+
+local function RenderAll()
+  if not (anchor and drawer) then return end
+  local all = BuildRunRecords()
+  local counts = scratchCounts
+  counts.all, counts.won, counts.need, counts.greed, counts.pass = #all, 0, 0, 0, 0
+  local filtered = scratchFiltered
+  local fCount = 0
+  for i = 1, #all do
+    local rec = all[i]
+    if MatchesFilter(rec, "won") then counts.won = counts.won + 1 end
+    if MatchesFilter(rec, "need") then counts.need = counts.need + 1 end
+    if MatchesFilter(rec, "greed") then counts.greed = counts.greed + 1 end
+    if MatchesFilter(rec, "pass") then counts.pass = counts.pass + 1 end
+    if MatchesFilter(rec, activeFilter) then
+      fCount = fCount + 1
+      filtered[fCount] = rec
+    end
+  end
+  for i = fCount + 1, #filtered do filtered[i] = nil end
+
+  ApplyEdgeGeometry()
+  ApplyHandleVisuals(counts.all, counts.won, counts.need)
+
+  if tucked then
+    drawer:Hide()
+    return
+  end
+
+  local w = ClampWidth(settings and settings.drawerWidth)
+  local innerW = w - 20
+  runBtn.label:SetText(ActiveRunTitle(counts.all))
+  local isPinned = settings and settings.drawerPinned == true
+  pinBtn.label:SetText(isPinned and "Pinned" or "Pin")
+  SetTexColor(pinBtn.border, isPinned and COL_BORDER_PIN_ON or COL_BORDER_PIN_OFF)
+  pinBtn.label:SetTextColor(isPinned and 0.37 or 0.72, isPinned and 0.91 or 0.76, isPinned and 0.61 or 0.82, 1)
+
+  for i = 1, #FILTERS do
+    local f = FILTERS[i]
+    local b = filterButtons[i]
+    local on = (activeFilter == f.key)
+    b.label:SetText(("%s %d"):format(f.label, counts[f.key] or 0))
+    SetTexColor(b.bg, on and COL_PILL_ON_BG or COL_PILL_OFF_BG)
+    SetTexColor(b.border, on and f.borderCol or COL_BORDER_SUBTLE)
+    b.label:SetTextColor(on and f.rgb[1] or 0.66, on and f.rgb[2] or 0.70, on and f.rgb[3] or 0.76, 1)
+  end
+
+  local maxScroll = math.max(0, fCount - 1)
+  if scrollOffset > maxScroll then scrollOffset = maxScroll end
+  if scrollOffset < 0 then scrollOffset = 0 end
+
+  local maxListH = MAX_DRAWER_H - 96
+  local yOff = 0
+  local rendered = 0
+  local Chat = Helper.LootRollChat
+
+  if fCount == 0 then
+    for i = 1, #cardPool do cardPool[i]:Hide() end
+    emptyFS:SetText(counts.all == 0
+      and "No loot rolls recorded yet. Use /rtw rolls drawer test to preview."
+      or "No drops match this filter.")
+    emptyFS:Show()
+    drawer:SetSize(w, MIN_DRAWER_H)
+    statusFS:SetText("Right-click any drop for Auto-rule")
+    drawer:Show()
+    return
+  end
+
+  emptyFS:Hide()
+  for slot = 1, MAX_POOL_CARDS do
+    local rec = filtered[scrollOffset + slot]
+    if not rec then break end
+    local card = EnsureCard(slot)
+    card.rec = rec
+    local rollCount = Chat and Chat.CountParticipants and Chat.CountParticipants(rec) or #rec.rolls
+    local canExpand
+    if Chat and Chat.HasExpandableDetails then
+      canExpand = Chat.HasExpandableDetails(rec, rollCount)
+    else
+      canExpand = (not rec.allPassed) and (#rec.rolls > 1)
+    end
+    card.canExpand = canExpand
+    local isExp = canExpand and (expandedKeys[rec.key] == true)
+
+    local buckets, colorByKey, subline = GetDisplayData(rec)
+
+    local detailH = 0
+    if isExp then
+      local remainForDetail = math.max(60, maxListH - yOff - CARD_BASE_H - 4)
+      if slot > 1 and (yOff + CARD_BASE_H + 60) > maxListH then
+        break
+      end
+      detailH = LayoutDetailBreakdown(card, rec, innerW - 16, remainForDetail, buckets, colorByKey)
+      card.detailBox:SetHeight(detailH)
+      card.detailBox:Show()
+    else
+      card.detailBox:Hide()
+    end
+
+    local cardH = CARD_BASE_H + detailH
+    if slot > 1 and (yOff + cardH) > maxListH then
+      card.detailBox:Hide()
+      break
+    end
+
+    if card._yOff ~= yOff then
+      card._yOff = yOff
+      card:ClearAllPoints()
+      card:SetPoint("TOPLEFT", listArea, "TOPLEFT", 0, -yOff)
+      card:SetPoint("TOPRIGHT", listArea, "TOPRIGHT", 0, -yOff)
+    end
+    card:SetHeight(cardH)
+
+    local qr, qg, qb = 1, 1, 1
+    if Chat and Chat.ItemQualityRGB then
+      qr, qg, qb = Chat.ItemQualityRGB(rec.link, rec.quality)
+    end
+    if card.iconBorder.bg.SetColorTexture then
+      card.iconBorder.bg:SetColorTexture(qr, qg, qb, 0.85)
+    end
+    card.iconTex:SetTexture(ResolveIcon(rec))
+
+    local rule = (rec.itemID and Helper.LootRoll and Helper.LootRoll.GetAutoRule)
+      and Helper.LootRoll.GetAutoRule(rec.itemID) or nil
+    if rule == "greed" or rule == "pass" then
+      card.rulePill:Show()
+      if rule == "greed" then
+        card.rulePill.text:SetText("Auto-Greed")
+        card.rulePill.text:SetTextColor(0.97, 0.82, 0.38, 1)
+        SetTexColor(card.rulePill.bg, COL_RULE_GREED_BG)
+        SetTexColor(card.rulePill.border, COL_RULE_GREED_BD)
+      else
+        card.rulePill.text:SetText("Auto-Pass")
+        card.rulePill.text:SetTextColor(0.95, 0.44, 0.46, 1)
+        SetTexColor(card.rulePill.bg, COL_RULE_PASS_BG)
+        SetTexColor(card.rulePill.border, COL_RULE_PASS_BD)
+      end
+    else
+      card.rulePill:Hide()
+    end
+
+    local rightPad = (rule == "greed" or rule == "pass") and 96 or 24
+    if card._nameRightPad ~= rightPad then
+      card._nameRightPad = rightPad
+      card.nameFS:ClearAllPoints()
+      card.nameFS:SetPoint("TOPLEFT", card, "TOPLEFT", 48, -8)
+      card.nameFS:SetPoint("TOPRIGHT", card, "TOPRIGHT", -rightPad, -8)
+      card.nameFS:SetHeight(16)
+    end
+    card.nameFS:SetText(rec.name or "Item")
+    card.nameFS:SetTextColor(qr, qg, qb, 1)
+
+    card.subFS:SetText(subline)
+
+    if canExpand then
+      card.chevTex:Show()
+      if card.chevTex.SetRotation then
+        card.chevTex:SetRotation(isExp and 0 or (math.pi / 2))
+      end
+    else
+      card.chevTex:Hide()
+    end
+
+    local borderCol = rec.winnerIsMe and COL_BORDER_WIN
+      or (isExp and COL_BORDER_EXP or COL_BORDER_SUBTLE)
+    SetTexColor(card.border, borderCol)
+
+    card:Show()
+    rendered = rendered + 1
+    yOff = yOff + cardH + CARD_GAP
+  end
+
+  for i = rendered + 1, #cardPool do
+    cardPool[i]:Hide()
+  end
+
+  local contentH = math.max(60, yOff - (rendered > 0 and CARD_GAP or 0))
+  local drawerH = math.max(MIN_DRAWER_H, math.min(MAX_DRAWER_H, contentH + 96))
+  drawer:SetSize(w, drawerH)
+
+  local firstIdx = scrollOffset + 1
+  local lastIdx = math.min(fCount, scrollOffset + rendered)
+  if fCount > rendered then
+    statusFS:SetText(("Showing %d-%d of %d · wheel to scroll"):format(firstIdx, lastIdx, fCount))
+  else
+    statusFS:SetText(("Showing %d of %d · right-click card for Auto-rule"):format(rendered, fCount))
+  end
+
+  drawer:Show()
+end
+
+-- Lazy UI Construction ------------------------------------------------------------------------------------
+
+local function WireHandleScripts(btn)
+  btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  btn:RegisterForDrag("LeftButton")
+  btn:EnableMouse(true)
+
+  btn:SetScript("OnDragStart", function()
+    if not (Helper.Frames and Helper.Frames.CanChange and Helper.Frames.CanChange("lootRollDrawer")) then return end
+    if type(IsAltKeyDown) == "function" and IsAltKeyDown() then
+      dragMoved = true
+      anchor.moving = true
+      anchor:StartMoving()
+    end
+  end)
+
+  btn:SetScript("OnDragStop", function()
+    if anchor and anchor.moving then
+      anchor.moving = nil
+      anchor.suppressNextClick = true
+      anchor:StopMovingOrSizing()
+      local point, _, relPoint, x, y = anchor:GetPoint(1)
+      if point and Helper.Frames and Helper.Frames.Save then
+        Helper.Frames.Save("lootRollDrawer", point, relPoint, x, y)
+      end
+    end
+  end)
+
+  btn:SetScript("OnHide", function()
+    if anchor and anchor.moving then
+      anchor.moving = nil
+      pcall(anchor.StopMovingOrSizing, anchor)
+    end
+  end)
+
+  btn:SetScript("OnClick", function(self, button)
+    if anchor and anchor.suppressNextClick then
+      anchor.suppressNextClick = nil
+      dragMoved = false
+      return
+    end
+    if button == "RightButton" then
+      OpenHandleMenu(self)
+      return
+    end
+    if button == "LeftButton" then
+      Drawer.Toggle()
+    end
+  end)
+
+  btn:SetScript("OnEnter", function(self)
+    SetTexColor(self.border, COL_BORDER_PIN_ON)
+    if GameTooltip and type(GameTooltip.SetOwner) == "function" then
+      pcall(GameTooltip.SetOwner, GameTooltip, self, TooltipAnchorForEdge(Drawer.GetEdge()))
+      pcall(GameTooltip.SetText, GameTooltip, "Loot History Drawer", 1, 1, 1)
+      pcall(GameTooltip.AddLine, GameTooltip, "Left-click: expand or tuck drawer", 0.78, 0.84, 0.90)
+      pcall(GameTooltip.AddLine, GameTooltip, "Right-click: flip side, dock edge & options", 0.40, 0.78, 1.0)
+      pcall(GameTooltip.AddLine, GameTooltip, "Alt-drag: move handle", 0.60, 0.64, 0.68)
+      pcall(GameTooltip.Show, GameTooltip)
+    end
+  end)
+
+  btn:SetScript("OnLeave", function(self)
+    local hasUnread = tucked and unreadCount > 0
+    SetTexColor(self.border, hasUnread and COL_BORDER_ACCENT or COL_BORDER_DIM)
+    if GameTooltip and type(GameTooltip.Hide) == "function" then
+      if type(GameTooltip.IsOwned) ~= "function" or Read(GameTooltip.IsOwned, GameTooltip, self) == true then
+        pcall(GameTooltip.Hide, GameTooltip)
+      end
+    end
+  end)
+end
+
+local function EnsureUI()
+  if anchor then return anchor end
+  local W = Helper.Widgets
+  local edge = Drawer.GetEdge()
+  local w = ClampWidth(settings and settings.drawerWidth)
+  local def = EDGE_DEFAULTS[edge]
+
+  anchor = CreateFrame("Frame", "ReadyToWorkLootDrawer", UIParent)
+  anchor:SetFrameStrata("MEDIUM")
+  anchor:SetClampedToScreen(true)
+  anchor:SetSize((edge == "left" or edge == "right") and HANDLE_W or w, (edge == "left" or edge == "right") and HANDLE_H or BAR_H)
+
+  if Helper.MakeMovable then
+    Helper.MakeMovable(anchor, "lootRollDrawer", true, def[1], def[2], def[3], def[4])
+  else
+    anchor:SetPoint(def[1], UIParent, def[2], def[3], def[4])
+  end
+
+  local winBg = (W and W.colors.window) or { 0.055, 0.059, 0.068, 0.98 }
+  local hdrBg = (W and W.colors.header) or { 0.075, 0.080, 0.094, 0.98 }
+  local borderCol = (W and W.colors.borderStrong) or { 1, 1, 1, 0.16 }
+
+  -- Vertical side handle (for Left / Right edges)
+  sideHandle = CreateFrame("Button", nil, anchor)
+  sideHandle:SetAllPoints(anchor)
+  if W and W.Shadow then W.Shadow(sideHandle, 10, 0.40) end
+  sideHandle.bg, sideHandle.border = ApplySurface(sideHandle, "md", hdrBg, borderCol)
+
+  sideHandle.edgeStrip = sideHandle:CreateTexture(nil, "ARTWORK")
+  sideHandle.edgeStrip:SetPoint("TOPLEFT", sideHandle, "TOPLEFT", 0, -6)
+  sideHandle.edgeStrip:SetPoint("BOTTOMLEFT", sideHandle, "BOTTOMLEFT", 0, 6)
+  sideHandle.edgeStrip:SetWidth(3)
+  if sideHandle.edgeStrip.SetColorTexture then sideHandle.edgeStrip:SetColorTexture(0.20, 0.84, 0.58, 0.90) end
+
+  sideHandle.iconTex = sideHandle:CreateTexture(nil, "ARTWORK")
+  sideHandle.iconTex:SetSize(20, 20)
+  sideHandle.iconTex:SetPoint("TOP", sideHandle, "TOP", 0, -10)
+  sideHandle.iconTex:SetTexture(DICE_ICON)
+  if sideHandle.iconTex.SetTexCoord then sideHandle.iconTex:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
+
+  sideHandle.countFS = MakeFont(sideHandle, "heading")
+  sideHandle.countFS:SetSize(36, 16)
+  sideHandle.countFS:SetPoint("TOP", sideHandle.iconTex, "BOTTOM", 0, -6)
+  sideHandle.countFS:SetJustifyH("CENTER")
+  sideHandle.countFS:SetText("0")
+
+  sideHandle.subFS = MakeFont(sideHandle, "micro")
+  sideHandle.subFS:SetSize(36, 12)
+  sideHandle.subFS:SetPoint("TOP", sideHandle.countFS, "BOTTOM", 0, -2)
+  sideHandle.subFS:SetJustifyH("CENTER")
+  sideHandle.subFS:SetText("drops")
+
+  sideHandle.chevTex = MakeGlyph(sideHandle, "icon_chevron.png", 12, { 0.40, 0.78, 1.0, 1 })
+  sideHandle.chevTex:SetPoint("BOTTOM", sideHandle, "BOTTOM", 0, 12)
+  WireHandleScripts(sideHandle)
+
+  -- Horizontal header bar (for Top / Bottom edges)
+  edgeBar = CreateFrame("Button", nil, anchor)
+  edgeBar:SetAllPoints(anchor)
+  if W and W.Shadow then W.Shadow(edgeBar, 10, 0.40) end
+  edgeBar.bg, edgeBar.border = ApplySurface(edgeBar, "md", hdrBg, borderCol)
+
+  edgeBar.edgeStrip = edgeBar:CreateTexture(nil, "ARTWORK")
+  edgeBar.edgeStrip:SetPoint("TOPLEFT", edgeBar, "TOPLEFT", 8, 0)
+  edgeBar.edgeStrip:SetPoint("TOPRIGHT", edgeBar, "TOPRIGHT", -8, 0)
+  edgeBar.edgeStrip:SetHeight(2)
+  if edgeBar.edgeStrip.SetColorTexture then edgeBar.edgeStrip:SetColorTexture(0.20, 0.84, 0.58, 0.90) end
+
+  edgeBar.iconTex = edgeBar:CreateTexture(nil, "ARTWORK")
+  edgeBar.iconTex:SetSize(18, 18)
+  edgeBar.iconTex:SetPoint("LEFT", edgeBar, "LEFT", 10, 0)
+  edgeBar.iconTex:SetTexture(DICE_ICON)
+  if edgeBar.iconTex.SetTexCoord then edgeBar.iconTex:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
+
+  edgeBar.titleFS = MakeFont(edgeBar, "body")
+  edgeBar.titleFS:SetSize(84, 16)
+  edgeBar.titleFS:SetPoint("LEFT", edgeBar.iconTex, "RIGHT", 8, 0)
+  edgeBar.titleFS:SetJustifyH("LEFT")
+  edgeBar.titleFS:SetText("Loot History")
+
+  edgeBar.chevTex = MakeGlyph(edgeBar, "icon_chevron.png", 12, { 0.40, 0.78, 1.0, 1 })
+  edgeBar.chevTex:SetPoint("RIGHT", edgeBar, "RIGHT", -10, 0)
+
+  edgeBar.chevLbl = MakeFont(edgeBar, "small")
+  edgeBar.chevLbl:SetSize(48, 16)
+  edgeBar.chevLbl:SetPoint("RIGHT", edgeBar.chevTex, "LEFT", -4, 0)
+  edgeBar.chevLbl:SetJustifyH("RIGHT")
+  edgeBar.chevLbl:SetText("Expand")
+
+  edgeBar.summaryFS = MakeFont(edgeBar, "small")
+  edgeBar.summaryFS:SetHeight(16)
+  edgeBar.summaryFS:SetPoint("LEFT", edgeBar.titleFS, "RIGHT", 6, 0)
+  edgeBar.summaryFS:SetPoint("RIGHT", edgeBar.chevLbl, "LEFT", -8, 0)
+  edgeBar.summaryFS:SetJustifyH("LEFT")
+  if edgeBar.summaryFS.SetWordWrap then edgeBar.summaryFS:SetWordWrap(false) end
+  WireHandleScripts(edgeBar)
+
+  -- Expandable drawer panel (anchored outward from fixed anchor)
+  drawer = CreateFrame("Frame", "ReadyToWorkLootDrawerPanel", anchor)
+  drawer:SetFrameStrata("MEDIUM")
+  drawer:SetClampedToScreen(true)
+  drawer:EnableMouse(true)
+  drawer:SetSize(w, MIN_DRAWER_H)
+  if W and W.Shadow then W.Shadow(drawer, 14, 0.48) end
+  drawer.bg, drawer.border = ApplySurface(drawer, "lg", winBg, borderCol)
+
+  -- Header inside drawer
+  hdr = CreateFrame("Frame", nil, drawer)
+  hdr:SetPoint("TOPLEFT", drawer, "TOPLEFT", 0, 0)
+  hdr:SetPoint("TOPRIGHT", drawer, "TOPRIGHT", 0, 0)
+  hdr:SetHeight(34)
+  hdr:EnableMouse(true)
+  hdr:SetScript("OnMouseUp", function(self, button)
+    if button == "RightButton" then OpenHandleMenu(self) end
+  end)
+
+  tuckBtn = CreateFrame("Button", nil, hdr)
+  tuckBtn:SetSize(22, 22)
+  tuckBtn:SetPoint("RIGHT", hdr, "RIGHT", -8, 0)
+  tuckBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  tuckBtn.bg, tuckBtn.border = ApplySurface(tuckBtn, "pill", { 0.11, 0.13, 0.16, 0.95 }, { 1, 1, 1, 0.14 })
+  tuckBtn.chevTex = MakeGlyph(tuckBtn, "icon_chevron.png", 10, { 0.40, 0.78, 1.0, 1 })
+  tuckBtn.chevTex:SetPoint("CENTER", tuckBtn, "CENTER", 0, 0)
+  tuckBtn:SetScript("OnClick", function(self, button)
+    if button == "RightButton" then
+      OpenHandleMenu(self)
+    else
+      Drawer.SetTucked(true)
+    end
+  end)
+
+  pinBtn = CreateFrame("Button", nil, hdr)
+  pinBtn:SetSize(44, 22)
+  pinBtn:SetPoint("RIGHT", tuckBtn, "LEFT", -4, 0)
+  pinBtn:RegisterForClicks("LeftButtonUp")
+  pinBtn.bg, pinBtn.border = ApplySurface(pinBtn, "pill", { 0.11, 0.13, 0.16, 0.95 }, { 1, 1, 1, 0.14 })
+  pinBtn.label = MakeFont(pinBtn, "micro")
+  pinBtn.label:SetPoint("CENTER", pinBtn, "CENTER", 0, 0)
+  pinBtn.label:SetSize(40, 14)
+  pinBtn.label:SetJustifyH("CENTER")
+  pinBtn.label:SetText("Pin")
+  pinBtn:SetScript("OnClick", function()
+    Drawer.SetPinned(not (settings and settings.drawerPinned == true))
+  end)
+
+  runBtn = CreateFrame("Button", nil, hdr)
+  runBtn:SetHeight(24)
+  runBtn:SetPoint("LEFT", hdr, "LEFT", 10, 0)
+  runBtn:SetPoint("RIGHT", pinBtn, "LEFT", -6, 0)
+  runBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  runBtn.bg, runBtn.border = ApplySurface(runBtn, "pill", { 0.08, 0.09, 0.12, 0.90 }, { 1, 1, 1, 0.10 })
+  runBtn.chevTex = MakeGlyph(runBtn, "icon_chevron.png", 9, { 0.66, 0.72, 0.80, 1 })
+  runBtn.chevTex:SetPoint("RIGHT", runBtn, "RIGHT", -6, 0)
+  runBtn.label = MakeFont(runBtn, "small")
+  runBtn.label:SetHeight(16)
+  runBtn.label:SetPoint("LEFT", runBtn, "LEFT", 8, 0)
+  runBtn.label:SetPoint("RIGHT", runBtn.chevTex, "LEFT", -4, 0)
+  runBtn.label:SetJustifyH("LEFT")
+  if runBtn.label.SetWordWrap then runBtn.label:SetWordWrap(false) end
+  runBtn:SetScript("OnClick", function(self, button)
+    if button == "RightButton" then
+      OpenHandleMenu(self)
+    else
+      OpenRunMenu(self)
+    end
+  end)
+
+  -- Filter pill bar (All, Won, Need, Greed, Pass)
+  filterBar = CreateFrame("Frame", nil, drawer)
+  filterBar:SetPoint("TOPLEFT", drawer, "TOPLEFT", 10, -38)
+  filterBar:SetPoint("TOPRIGHT", drawer, "TOPRIGHT", -10, -38)
+  filterBar:SetHeight(24)
+
+  filterButtons = {}
+  for i = 1, #FILTERS do
+    local f = FILTERS[i]
+    local b = CreateFrame("Button", nil, filterBar)
+    b.filterKey = f.key
+    b:RegisterForClicks("LeftButtonUp")
+    b.bg, b.border = ApplySurface(b, "pill", { 0.08, 0.09, 0.11, 0.80 }, { 1, 1, 1, 0.10 })
+    b.label = MakeFont(b, "micro")
+    b.label:SetAllPoints(b)
+    b.label:SetJustifyH("CENTER")
+    b.label:SetText(f.label)
+    b:SetScript("OnClick", function()
+      Drawer.SetFilter(f.key)
+    end)
+    filterButtons[i] = b
+  end
+
+  -- Scrollable cards area
+  listArea = CreateFrame("Frame", nil, drawer)
+  listArea:SetPoint("TOPLEFT", drawer, "TOPLEFT", 10, -68)
+  listArea:SetPoint("BOTTOMRIGHT", drawer, "BOTTOMRIGHT", -10, 26)
+  listArea:EnableMouseWheel(true)
+  listArea:SetScript("OnMouseWheel", function(_, delta)
+    local d = tonumber(delta) or 0
+    if d == 0 then return end
+    scrollOffset = math.max(0, scrollOffset - (d > 0 and 1 or -1))
+    RenderAll()
+  end)
+
+  emptyFS = MakeFont(listArea, "small")
+  emptyFS:SetPoint("CENTER", listArea, "CENTER", 0, 0)
+  emptyFS:SetSize(280, 28)
+  emptyFS:SetJustifyH("CENTER")
+  emptyFS:SetTextColor(0.58, 0.62, 0.68, 1)
+  emptyFS:Hide()
+
+  -- Footer bar
+  footer = CreateFrame("Frame", nil, drawer)
+  footer:SetPoint("BOTTOMLEFT", drawer, "BOTTOMLEFT", 10, 4)
+  footer:SetPoint("BOTTOMRIGHT", drawer, "BOTTOMRIGHT", -10, 4)
+  footer:SetHeight(18)
+
+  hintFS = MakeFont(footer, "micro")
+  hintFS:SetSize(90, 14)
+  hintFS:SetPoint("RIGHT", footer, "RIGHT", 0, 0)
+  hintFS:SetJustifyH("RIGHT")
+  hintFS:SetTextColor(0.50, 0.56, 0.64, 1)
+  hintFS:SetText("Right-click tab")
+
+  statusFS = MakeFont(footer, "micro")
+  statusFS:SetHeight(14)
+  statusFS:SetPoint("LEFT", footer, "LEFT", 0, 0)
+  statusFS:SetPoint("RIGHT", hintFS, "LEFT", -6, 0)
+  statusFS:SetJustifyH("LEFT")
+  statusFS:SetTextColor(0.58, 0.62, 0.68, 1)
+  if statusFS.SetWordWrap then statusFS:SetWordWrap(false) end
+
+  drawer:Hide()
+  anchor:Hide()
+  return anchor
+end
+
+-- Public API ----------------------------------------------------------------------------------------------
+
+function Drawer.IsEnabled()
+  return settings ~= nil and settings.enabled == true and settings.historyDrawer == true
+end
+
+function Drawer.IsTucked()
+  return tucked == true
+end
+
+function Drawer.GetEdge()
+  return NormalizeEdge(settings and settings.drawerEdge)
+end
+
+function Drawer.GetWidth()
+  return ClampWidth(settings and settings.drawerWidth)
+end
+
+function Drawer.SetTucked(wantTucked)
+  local nextTucked = wantTucked == true
+  tucked = nextTucked
+  if not tucked then
+    unreadCount = 0
+  end
+  if Drawer.IsEnabled() or demoRecords then
+    EnsureUI()
+    anchor:Show()
+    RenderAll()
+  end
+end
+
+function Drawer.Toggle()
+  if not Drawer.IsEnabled() and not demoRecords then return end
+  Drawer.SetTucked(not tucked)
+end
+
+function Drawer.SetEdge(edge, keepPos)
+  local norm = NormalizeEdge(edge)
+  if settings then settings.drawerEdge = norm end
+  local def = EDGE_DEFAULTS[norm]
+  if Helper.Frames and Helper.Frames.SetDefault then
+    Helper.Frames.SetDefault("lootRollDrawer", def[1], def[2], def[3], def[4])
+  end
+  if not keepPos and Helper.db and type(Helper.db.positions) == "table" then
+    Helper.db.positions.lootRollDrawer = nil
+  end
+  if anchor then
+    ApplyEdgeGeometry()
+    if Helper.RestorePlacement then
+      Helper.RestorePlacement("lootRollDrawer")
+    else
+      anchor:ClearAllPoints()
+      anchor:SetPoint(def[1], UIParent, def[2], def[3], def[4])
+    end
+    RenderAll()
+  end
+  if Helper.RefreshSettings then Helper.RefreshSettings("lootRoll") end
+end
+
+function Drawer.FlipEdge()
+  local cur = Drawer.GetEdge()
+  Drawer.SetEdge(EDGE_FLIP[cur] or "right")
+end
+
+function Drawer.SetWidth(w)
+  local clamped = ClampWidth(w)
+  if settings then settings.drawerWidth = clamped end
+  if anchor then
+    RenderAll()
+  end
+  if Helper.RefreshSettings then Helper.RefreshSettings("lootRoll") end
+end
+
+function Drawer.SetFilter(filterKey)
+  for i = 1, #FILTERS do
+    if FILTERS[i].key == filterKey then
+      activeFilter = filterKey
+      scrollOffset = 0
+      if anchor then RenderAll() end
+      return true
+    end
+  end
+  return false
+end
+
+function Drawer.SelectRun(runKey)
+  selectedRun = runKey or "live"
+  scrollOffset = 0
+  displayCache = {}
+  if anchor then RenderAll() end
+end
+
+function Drawer.SetAutoExpand(on)
+  if settings then settings.drawerAutoExpand = (on ~= false) end
+  if Helper.RefreshSettings then Helper.RefreshSettings("lootRoll") end
+end
+
+function Drawer.SetPinned(on)
+  if settings then settings.drawerPinned = (on == true) end
+  if anchor then RenderAll() end
+  if Helper.RefreshSettings then Helper.RefreshSettings("lootRoll") end
+end
+
+function Drawer.ResetPosition()
+  local def = EDGE_DEFAULTS[Drawer.GetEdge()]
+  if Helper.Frames and Helper.Frames.SetDefault then
+    Helper.Frames.SetDefault("lootRollDrawer", def[1], def[2], def[3], def[4])
+  end
+  if Helper.Frames and Helper.Frames.Reset then
+    Helper.Frames.Reset("lootRollDrawer")
+  end
+  if anchor then RenderAll() end
+end
+
+function Drawer.Refresh()
+  if not (Drawer.IsEnabled() or demoRecords) then return end
+  if not anchor then EnsureUI() end
+  anchor:Show()
+  RenderAll()
+end
+
+function Drawer.OnLootEvent(isNewDrop)
+  if not Drawer.IsEnabled() then return end
+  displayCache = {}
+  if isNewDrop then
+    if demoRecords then
+      demoRecords = nil
+      if selectedRun == "demo" then selectedRun = "live" end
+    end
+    scrollOffset = 0
+    if tucked then
+      if settings.drawerAutoExpand ~= false then
+        tucked = false
+        unreadCount = 0
+      else
+        unreadCount = unreadCount + 1
+      end
+    end
+  end
+  if refreshPending then return end
+  refreshPending = true
+  local function flush()
+    refreshPending = false
+    if Drawer.IsEnabled() then
+      EnsureUI()
+      anchor:Show()
+      RenderAll()
+    end
+  end
+  if C_Timer and type(C_Timer.After) == "function" then
+    C_Timer.After(0, flush)
+  else
+    flush()
+  end
+end
+
+function Drawer.Apply(changed)
+  if not settings then return end
+  if not Drawer.IsEnabled() then
+    CloseActiveMenu()
+    if anchor then
+      drawer:Hide()
+      anchor:Hide()
+    end
+    if Helper.Frames and Helper.Frames.SetMovableActive then
+      Helper.Frames.SetMovableActive("lootRollDrawer", false)
+    end
+    return
+  end
+
+  EnsureUI()
+  if Helper.Frames and Helper.Frames.SetMovableActive then
+    Helper.Frames.SetMovableActive("lootRollDrawer", true)
+  end
+  if changed and changed.drawerEdge then
+    Drawer.SetEdge(settings.drawerEdge)
+    return
+  end
+  anchor:Show()
+  RenderAll()
+end
+
+function Drawer.AddDemoData()
+  local player = (Helper.PlayerFullName and Plain(Helper.PlayerFullName()))
+    or Read(UnitName, "player") or "You"
+
+  local function mkRaidRolls(needList, greedCount, passCount)
+    local list = {}
+    for i = 1, #needList do list[#list + 1] = needList[i] end
+    local classes = { "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST", "SHAMAN", "MAGE", "WARLOCK", "DRUID" }
+    for i = 1, greedCount do
+      list[#list + 1] = {
+        name = ("Raider %02d"):format(i),
+        choice = "greed",
+        roll = math.max(1, 95 - i * 4),
+        classFile = classes[((i - 1) % #classes) + 1],
+      }
+    end
+    for i = 1, passCount do
+      list[#list + 1] = {
+        name = ("Passer %02d"):format(i),
+        choice = "pass",
+        classFile = classes[((i + 2) % #classes) + 1],
+      }
+    end
+    return list
+  end
+
+  demoRecords = {
+    {
+      key = "demo:cruel_barb",
+      itemID = 5191,
+      link = "|cff0070dd|Hitem:5191::::::::60:::::::|h[Cruel Barb]|h|r",
+      name = "Cruel Barb",
+      icon = "Interface\\Icons\\INV_Sword_04",
+      quality = 3,
+      winner = "Tank Guy",
+      winnerIsMe = false,
+      winnerChoice = "need",
+      winnerRoll = 87,
+      myChoice = "need",
+      myRoll = 42,
+      resolved = true,
+      rolls = {
+        { name = "Tank Guy", choice = "need", roll = 87, classFile = "WARRIOR" },
+        { name = player, choice = "need", roll = 42, isMe = true },
+        { name = "Healer Pal", choice = "greed", roll = 91, classFile = "PALADIN" },
+        { name = "Mage Buddy", choice = "greed", roll = 18, classFile = "MAGE" },
+        { name = "Rogue Guy", choice = "pass", classFile = "ROGUE" },
+      },
+    },
+    {
+      key = "demo:elven_ring",
+      itemID = 18500,
+      link = "|cff0070dd|Hitem:18500::::::::60:::::::|h[Tarnished Elven Ring]|h|r",
+      name = "Tarnished Elven Ring",
+      icon = "Interface\\Icons\\INV_Jewelry_Ring_03",
+      quality = 3,
+      winner = player,
+      winnerIsMe = true,
+      winnerChoice = "need",
+      winnerRoll = 94,
+      myChoice = "need",
+      myRoll = 94,
+      resolved = true,
+      rolls = {
+        { name = player, choice = "need", roll = 94, isMe = true },
+        { name = "Aldrassil Bowman", choice = "need", roll = 68, classFile = "HUNTER" },
+        { name = "Brother Talmage", choice = "greed", roll = 55, classFile = "PRIEST" },
+        { name = "Paranoia Shadowarden", choice = "pass", classFile = "ROGUE" },
+      },
+    },
+    {
+      key = "demo:green_bracers",
+      itemID = 4794,
+      link = "|cff1eff00|Hitem:4794::::::::60:::::::|h[Green Bracers]|h|r",
+      name = "Green Bracers",
+      icon = "Interface\\Icons\\INV_Bracer_07",
+      quality = 2,
+      allPassed = true,
+      myChoice = "pass",
+      resolved = true,
+      rolls = {
+        { name = player, choice = "pass", isMe = true },
+        { name = "Tank Guy", choice = "pass", classFile = "WARRIOR" },
+        { name = "Healer Pal", choice = "pass", classFile = "PALADIN" },
+      },
+    },
+    {
+      key = "demo:volatile_robe",
+      itemID = 19145,
+      link = "|cffa335ee|Hitem:19145::::::::60:::::::|h[Robe of Volatile Power]|h|r",
+      name = "Robe of Volatile Power",
+      icon = "Interface\\Icons\\INV_Chest_Cloth_18",
+      quality = 4,
+      winner = "Frosty Mage",
+      winnerIsMe = false,
+      winnerChoice = "need",
+      winnerRoll = 96,
+      myChoice = "greed",
+      myRoll = 54,
+      resolved = true,
+      rolls = mkRaidRolls({
+        { name = "Frosty Mage", choice = "need", roll = 96, classFile = "MAGE" },
+        { name = "Arcane Scholar", choice = "need", roll = 84, classFile = "MAGE" },
+        { name = "Shadow Weaver", choice = "need", roll = 77, classFile = "WARLOCK" },
+        { name = "Holy Light", choice = "need", roll = 61, classFile = "PRIEST" },
+        { name = "Void Caller", choice = "need", roll = 48, classFile = "WARLOCK" },
+        { name = "Smite Priest", choice = "need", roll = 39, classFile = "PRIEST" },
+        { name = "Ember Mage", choice = "need", roll = 22, classFile = "MAGE" },
+        { name = player, choice = "greed", roll = 54, isMe = true },
+      }, 5, 7),
+    },
+    {
+      key = "demo:nelth_tear",
+      itemID = 19379,
+      link = "|cffa335ee|Hitem:19379::::::::60:::::::|h[Neltharion's Tear]|h|r",
+      name = "Neltharion's Tear",
+      icon = "Interface\\Icons\\INV_Stone_15",
+      quality = 4,
+      winner = "Thanerus Luminar",
+      winnerIsMe = false,
+      winnerChoice = "need",
+      winnerRoll = 99,
+      myChoice = "need",
+      myRoll = 71,
+      resolved = true,
+      rolls = mkRaidRolls({
+        { name = "Thanerus Luminar", choice = "need", roll = 99, classFile = "MAGE" },
+        { name = "Kaelen Ironhide", choice = "need", roll = 88, classFile = "WARLOCK" },
+        { name = "Lyra Starfall", choice = "need", roll = 83, classFile = "MAGE" },
+        { name = player, choice = "need", roll = 71, isMe = true },
+        { name = "Dorian Ashveil", choice = "need", roll = 65, classFile = "WARLOCK" },
+        { name = "Vespera Frost", choice = "need", roll = 52, classFile = "MAGE" },
+        { name = "Malakor Dread", choice = "need", roll = 41, classFile = "WARLOCK" },
+        { name = "Orin Spellbind", choice = "need", roll = 19, classFile = "MAGE" },
+      }, 12, 20),
+    },
+  }
+
+  selectedRun = "demo"
+  activeFilter = "all"
+  scrollOffset = 0
+  tucked = false
+  unreadCount = 0
+  displayCache = {}
+  EnsureUI()
+  if Helper.Frames and Helper.Frames.SetMovableActive then
+    Helper.Frames.SetMovableActive("lootRollDrawer", true)
+  end
+  anchor:Show()
+  RenderAll()
+  return demoRecords
+end
+
+function Drawer.ClearDemoData()
+  demoRecords = nil
+  displayCache = {}
+  if selectedRun == "demo" then selectedRun = "live" end
+  scrollOffset = 0
+  if Drawer.IsEnabled() and anchor then
+    RenderAll()
+  elseif anchor then
+    drawer:Hide()
+    anchor:Hide()
+  end
+end
+
+function Drawer.GetFrames()
+  return {
+    anchor = anchor,
+    sideHandle = sideHandle,
+    edgeBar = edgeBar,
+    drawer = drawer,
+    header = hdr,
+    runBtn = runBtn,
+    pinBtn = pinBtn,
+    tuckBtn = tuckBtn,
+    filterBar = filterBar,
+    filterButtons = filterButtons,
+    listArea = listArea,
+    cards = cardPool,
+    footer = footer,
+    statusFS = statusFS,
+    hintFS = hintFS,
+    emptyFS = emptyFS,
+  }
+end
+
+function Drawer.GetState()
+  return {
+    tucked = tucked,
+    edge = Drawer.GetEdge(),
+    width = Drawer.GetWidth(),
+    filter = activeFilter,
+    run = selectedRun,
+    scrollOffset = scrollOffset,
+    unreadCount = unreadCount,
+    dragMoved = dragMoved,
+  }
+end
+
+function Drawer.ResetForTests()
+  CloseActiveMenu()
+  tucked = true
+  activeFilter = "all"
+  selectedRun = "live"
+  scrollOffset = 0
+  unreadCount = 0
+  expandedKeys = {}
+  demoRecords = nil
+  refreshPending = false
+  dragMoved = false
+  lastGeomEdge = nil
+  lastGeomWidth = nil
+  displayCache = {}
+  if anchor then
+    drawer:Hide()
+    anchor:Hide()
+  end
+end
+
+-- Startup wiring ------------------------------------------------------------------------------------------
+
+Helper.Feature(function()
+  settings = Helper.db and Helper.db.lootRoll or nil
+  if type(settings) ~= "table" then return end
+
+  if not chatSubscribed and Helper.LootRollChat and Helper.LootRollChat.AddListener then
+    chatSubscribed = true
+    Helper.LootRollChat.AddListener(function(_, kind)
+      Drawer.OnLootEvent(kind == "resolved" or kind == "sample")
+    end)
+  end
+
+  if Drawer.IsEnabled() then
+    Drawer.Apply()
+  end
+end)

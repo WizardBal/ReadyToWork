@@ -14,6 +14,15 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.5.0",
+    newModule = false,
+    notes = {
+      "Loot rolls — Opt-in 4-Edge Dockable Auto-Columnar Loot History Drawer: enable under Settings > Loot rolls (off by default, zero idle overhead) for a fixed-pixel, zero-jump rail or header bar docked to Left, Right, Top, or Bottom. Right-click its handle/bar to flip sides, switch expand direction, toggle Auto-expand on loot or Pin open, or pick width/column density (360px 1-col / 420px 2-col / 540px 3-col). Includes a Live + 10-run switcher, 5 live-count filter pills (All, Won, Need, Greed, Pass), whole-card Left-click Auto-Columnar roll breakdowns, Shift+click chat linking, columnar hover tooltips, and Right-click card Auto-Greed/Pass quickdrop rules. Automatically silences loot rolls from chat while enabled and restores compact chat rolls when turned off (/rtw rolls drawer [on|off|toggle|left|right|top|bottom|flip|auto|pin|width|reset|test]).",
+      "Loot rolls — Auto-Columnar chat & hover overhaul: upgrades in-place expanded chat rolls to pixel-aligned 1-3 columns adapting to chat frame width, adds event-driven class coloring with 4-shade same-class tint shifts, summarizes > 6 passers cleanly, displays the native gold winner star plus a subtle emerald self dot next to You (yielding to the gold star when you win), fixes 5-man hover Pass alignment (Player Name left, Pass right) with no duplicate winner subtitle, and adds paired 2-column columnar raid hover tooltips for 20/40-man raids.",
+      "Gather tooltips — Non-red dungeon & raid corpse skinning: uses Forever 1.60.1's live SetUnitCursorTexture cursor probe alongside ErrorLine (41) and instance disambiguation so trained skinners see required skill levels on green, yellow, and gray dungeon & raid corpses even when Blizzard's secret tooltip text hides the skill line.",
+    },
+  },
+  {
     version = "2.4.2",
     newModule = false,
     notes = {

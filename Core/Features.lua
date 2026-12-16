@@ -561,11 +561,12 @@ Declare{
   aliases = { "rolls", "roll", "lootroll", "lootrolls", "rules", "auto rules", "Loot roll", "Accessible loot rolls", "Dungeon loot rolls" },
   command = "rolls",
   icon = "INV_Misc_Dice_01", group = "Bags & Vendors", section = true, perChar = true, position = "lootRoll",
-  frames = { lootRoll = "Loot roll window" },
+  frames = { lootRoll = "Loot roll window", lootRollDrawer = "Loot history drawer" },
+  frameFilter = function(key, db) return key ~= "lootRollDrawer" or db.historyDrawer == true end,
   description = "Modern loot roll cards anywhere with BoP auto-confirm, Auto-Greed/Pass rules, High-Contrast mode, and 10-run history.",
   rowTip = "Replaces Blizzard's group loot popups anywhere (dungeons, raids, open world) with clean, wide Need / Greed / Pass cards, automatic BoP roll confirmation, per-character Auto-Greed / Auto-Pass item rules, an in-window High-Contrast (Accessibility) toggle, and collapsible 10-run dungeon & raid roll history.",
-  defaults = { enabled = false, autoConfirm = true, reportChat = true, compactChat = true, compactChatScope = "general", compactChatHideLooted = true, autoRules = {}, highContrast = false, clickGrace = true, buttonSize = 48, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
-  prefs = { "enabled", "autoConfirm", "reportChat", "compactChat", "compactChatScope", "compactChatHideLooted", "autoRules", "highContrast", "clickGrace", "buttonSize", "maxVisible", "growDirection", "showTimerText", "keybinds" },
+  defaults = { enabled = false, autoConfirm = true, reportChat = true, compactChat = true, compactChatScope = "general", compactChatHideLooted = true, historyDrawer = false, drawerEdge = "left", drawerAutoExpand = true, drawerWidth = 420, drawerPinned = false, autoRules = {}, highContrast = false, clickGrace = true, buttonSize = 48, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
+  prefs = { "enabled", "autoConfirm", "reportChat", "compactChat", "compactChatScope", "compactChatHideLooted", "historyDrawer", "drawerEdge", "drawerAutoExpand", "drawerWidth", "drawerPinned", "autoRules", "highContrast", "clickGrace", "buttonSize", "maxVisible", "growDirection", "showTimerText", "keybinds" },
   status = function(db)
     local dungeon, runCount, total = LootRollStats(db)
     local ruleCount = LootRollRuleCount(db)
@@ -600,14 +601,16 @@ Declare{
       requires = MUTE_REQ, enabled = NotMuted,
       tip = "Prints one short chat line when an item on your Auto-roll rules list is automatically Greeded or Passed." },
     { type = "toggle", key = "compactChat", label = "Compact loot rolls in chat", cmd = "compact",
-      tip = "Replaces multi-line roll spam in chat with one summary line showing the winner's roll vs yours, plus a clickable [+ N rolls] link to expand or collapse everyone's rolls in place (and hover to preview). Run /rtw rolls compact test in town to try it." },
+      tip = "Used whenever the Dockable loot history drawer is off: replaces multi-line roll spam in chat with one summary line showing the winner's roll vs yours, plus a clickable [+ N] link to expand or collapse everyone's rolls in place (and hover to preview). When the drawer is on, loot rolls are silenced from chat and shown in the drawer instead." },
     { type = "choice", key = "compactChatScope", label = "Compact chat tabs", cmd = "compactscope", columns = 2,
       choices = { { "general", "General only" }, { "all", "All tabs" } },
-      when = function(db) return db.compactChat ~= false end,
-      tip = "General only compacts your main General chat tab while leaving any dedicated Loot tab untouched. All tabs compacts every chat window that displays Loot messages." },
+      when = function(db) return db.compactChat ~= false or db.historyDrawer == true end,
+      tip = "General only compacts (or silences when the drawer is on) your main General chat tab while leaving any dedicated Loot tab untouched. All tabs applies to every chat window that displays Loot messages." },
     { type = "toggle", key = "compactChatHideLooted", label = "Hide duplicate loot line after win", cmd = "compactloot",
-      when = function(db) return db.compactChat ~= false end,
-      tip = "Hides the immediate follow-up 'X receives loot: [Item]' line right after a compacted roll summary. Regular non-roll loot (cloth, coins, quest drops) is always shown." },
+      when = function(db) return db.compactChat ~= false or db.historyDrawer == true end,
+      tip = "Hides the immediate follow-up 'X receives loot: [Item]' line right after a won roll. Regular non-roll loot (cloth, coins, quest drops) is always shown." },
+    { type = "note", text = "Dockable loot history drawer is ON — loot rolls are hidden from chat and shown in the drawer instead. Turn the drawer off to use compact rolls in chat.",
+      when = function(db) return db.historyDrawer == true end },
     { type = "note", text = "Shift-click Auto (Always Greed) or Alt-click Auto (Always Pass) on any roll card, right-click Roll history, or click Manage auto-rules above." },
     { type = "slider", key = "maxVisible", label = "Visible roll cards", cmd = "max",
       min = 1, max = 6, step = 1,
@@ -650,6 +653,19 @@ Declare{
         if Helper.LootRoll and Helper.LootRoll.OpenHistoryManager then Helper.LootRoll.OpenHistoryManager()
         elseif Helper.Managers and Helper.Managers.OpenLootHistory then Helper.Managers.OpenLootHistory() end
       end },
+    { type = "toggle", key = "historyDrawer", label = "Dockable loot history drawer", cmd = "drawer", card = "lists",
+      tip = "Shows a compact collapsible loot history rail docked to any screen edge and silences loot rolls from chat (turn off to use compact expandable rolls with hover in chat). Right-click its tab to flip sides or change expand direction; left-click any drop card to expand Auto-Columnar rolls; right-click any drop card for Auto-Greed/Pass." },
+    { type = "choice", key = "drawerEdge", label = "Drawer dock edge", cmd = "drawer", card = "lists", columns = 4,
+      choices = { { "left", "Left" }, { "right", "Right" }, { "top", "Top" }, { "bottom", "Bottom" } },
+      when = function(db) return db.historyDrawer == true end,
+      tip = "Screen edge where the loot drawer handle docks and which direction it expands. You can also right-click the handle at any time to flip or switch edges." },
+    { type = "toggle", key = "drawerAutoExpand", label = "Auto-expand drawer on new loot", card = "lists",
+      when = function(db) return db.historyDrawer == true end,
+      tip = "Automatically slides the drawer open when a new loot roll resolves. Turn off to keep it tucked with a NEW badge on the handle." },
+    { type = "choice", key = "drawerWidth", label = "Drawer width & columns", card = "lists", columns = 3,
+      choices = { { 360, "Compact (1 col)" }, { 420, "Standard (2 cols)" }, { 540, "Wide (3 cols)" } },
+      when = function(db) return db.historyDrawer == true end,
+      tip = "Controls drawer panel width and Auto-Columnar density (1, 2, or 3 roll columns)." },
     { type = "custom", render = "lootRollRules", card = "lists", label = "Auto-roll rules",
       tip = "Per-character items set to Always Greed or Always Pass." },
     { type = "custom", render = "lootRollHistory", card = "lists", label = "Roll history",
@@ -657,6 +673,7 @@ Declare{
   },
   apply = function(changed)
     if Helper.LootRoll and Helper.LootRoll.Apply then Helper.LootRoll.Apply(changed) end
+    if Helper.LootRollDrawer and Helper.LootRollDrawer.Apply then Helper.LootRollDrawer.Apply(changed) end
   end,
 }
 

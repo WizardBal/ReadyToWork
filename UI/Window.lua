@@ -2695,7 +2695,19 @@ local function drawFeature(spec)
     if expanded then
       renderOptions(spec, spec.options, ctx, card, cardName)
       if cardName == "appearance" and spec.frames and (not spec.frameWhen or spec.frameWhen(db, ctx)) then
-        for key, frameTitle in pairs(spec.frames) do
+        local keys = {}
+        for key in pairs(spec.frames) do
+          if not spec.frameFilter or spec.frameFilter(key, db, ctx) then
+            keys[#keys + 1] = key
+          end
+        end
+        table.sort(keys, function(a, b)
+          if a == spec.position then return true end
+          if b == spec.position then return false end
+          return a < b
+        end)
+        for _, key in ipairs(keys) do
+          local frameTitle = spec.frames[key]
           card.actions[#card.actions + 1] = { label = "Move " .. frameTitle:lower(),
             tip = "Outlines the " .. frameTitle:lower() .. " so you can drag it, resize it with the mouse wheel, or right-click to reset it.",
             run = function() startMoveFrames(key) end }
