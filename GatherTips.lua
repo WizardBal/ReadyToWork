@@ -25,7 +25,7 @@ local COLORS = {
 }
 -- The game's corpse lines (GlobalStrings) -> the skill they stand for.
 local CORPSE_LINES = {
-  { "UNIT_SKINNABLE_LEATHER", "skin" }, { "UNIT_SKINNABLE_HERB", "herb" },
+  { "UNIT_SKINNABLE_LEATHER", "skin" }, { "UNIT_SKINNABLE", "skin" }, { "UNIT_SKINNABLE_HERB", "herb" },
   { "UNIT_SKINNABLE_ROCK", "mine" }, { "UNIT_SKINNABLE_BOLTS", "eng" },
 }
 -- Skinnable Classic/Forever worldboss (rank 3 -> "Level ?? ... (Boss)", UnitLevel == -1)
@@ -88,6 +88,7 @@ end
 local function CleanText(text)
   if type(text) ~= "string" then return nil end
   local clean = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
+  clean = clean:gsub("|T.-|t", ""):gsub("|A.-|a", "")
   return clean:match("^%s*(.-)%s*$")
 end
 
@@ -117,29 +118,38 @@ end
 
 local function IsRedRGB(r, g, b)
   return type(r) == "number" and type(g) == "number" and type(b) == "number"
-    and r >= 0.8 and g <= 0.35 and b <= 0.35
+    and r >= 0.72 and g <= 0.42 and b <= 0.42 and (r - g) >= 0.45 and (r - b) >= 0.45
 end
 
-local function GatherBandFromRGB(r, g, b)
+local function GatherBandFromRGB(r, g, b, allowGrey, allowGold)
   if type(r) ~= "number" or type(g) ~= "number" or type(b) ~= "number" then return nil end
-  if IsRedRGB(r, g, b) then return "red" end
-  if r >= 0.85 and g >= 0.40 and g <= 0.65 and b <= 0.35 then return "orange" end
-  if r >= 0.85 and g >= 0.92 and b <= 0.25 then return "yellow" end -- excludes gold (1, 0.82, 0)
-  if r <= 0.40 and g >= 0.60 and b <= 0.40 then return "green" end
+  if IsRedRGB(r, g, b) then return "red", false end
+  if r >= 0.85 and g >= 0.38 and g <= 0.78 and b <= 0.48 and (g - b) >= 0.20
+    and not (g >= 0.76 and b <= 0.15) then
+    return "orange", false
+  end
+  if r >= 0.85 and g >= 0.90 and b <= 0.35 and (r - b) >= 0.50 then return "yellow", false end
+  if allowGold and r >= 0.85 and g >= 0.75 and g < 0.90 and b <= 0.20 then return "yellow", true end
+  if r <= 0.48 and g >= 0.60 and b <= 0.48 and (g - r) >= 0.30 and (g - b) >= 0.30 then return "green", false end
+  if allowGrey and r >= 0.40 and r <= 0.75 and g >= 0.40 and g <= 0.75 and b >= 0.40 and b <= 0.75
+    and math.abs(r - g) <= 0.06 and math.abs(g - b) <= 0.06 then
+    return "grey", true
+  end
   return nil
 end
 
 local function LineRGB(line)
   if not (Readable(line) and type(line) == "table") then return nil end
   local col = Plain(line.leftColor)
-  if type(col) ~= "table" then return nil end
+  if type(col) ~= "table" and type(col) ~= "userdata" then return nil end
   if type(col.GetRGB) == "function" then
     local ok, cr, cg, cb = pcall(col.GetRGB, col)
     if ok then
       local r, g, b = Plain(cr), Plain(cg), Plain(cb)
       if type(r) == "number" and type(g) == "number" and type(b) == "number" then return r, g, b end
     end
-  else
+  end
+  if type(col) == "table" then
     local r, g, b = Plain(col.r), Plain(col.g), Plain(col.b)
     if type(r) == "number" and type(g) == "number" and type(b) == "number" then return r, g, b end
   end
@@ -157,6 +167,143 @@ local function IsRedLine(line, rawText)
     end
   end
   return false
+end
+
+local ReadTooltipLineColor, ReadTooltipLines, TooltipPrefix, TooltipLeftRegion
+
+local function LineBand(line, rawText, tooltip, lineIdx, allowGrey, allowGold)
+  local r, g, b = LineRGB(line)
+  if not r and tooltip and ReadTooltipLineColor then
+    local idx = Readable(line) and type(line) == "table" and Plain(line.lineIndex) or nil
+    local resolvedIdx = (type(idx) == "number" and idx > 0) and idx or lineIdx
+    if type(resolvedIdx) == "number" and resolvedIdx > 0 then
+      r, g, b = ReadTooltipLineColor(tooltip, resolvedIdx)
+    end
+  end
+  if r then
+    local band = GatherBandFromRGB(r, g, b, allowGrey, allowGold)
+    if band then return band end
+  end
+  if type(rawText) == "string" then
+    if rawText:find("^%s*|cnRED_FONT_COLOR:") or rawText:find("^%s*|cnWARNING_FONT_COLOR:") then return "red" end
+    if rawText:find("^%s*|cnORANGE_FONT_COLOR:") then return "orange" end
+    if rawText:find("^%s*|cnYELLOW_FONT_COLOR:") then return "yellow" end
+    if rawText:find("^%s*|cnGREEN_FONT_COLOR:") then return "green" end
+    if allowGrey and (rawText:find("^%s*|cnGRAY_FONT_COLOR:") or rawText:find("^%s*|cnDISABLED_FONT_COLOR:")) then
+      return "grey"
+    end
+    local rh, gh, bh = rawText:match("^%s*|c%x%x(%x%x)(%x%x)(%x%x)")
+    if rh and gh and bh then
+      local cr, cg, cb = tonumber(rh, 16), tonumber(gh, 16), tonumber(bh, 16)
+      if cr and cg and cb then
+        local band = GatherBandFromRGB(cr / 255, cg / 255, cb / 255, allowGrey, allowGold)
+        if band then return band end
+      end
+    end
+  end
+  return nil
+end
+
+local function EscapePattern(s)
+  return s:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")
+end
+
+local function MatchesObjectSkillLine(clean, kind, skillName)
+  if type(clean) ~= "string" or clean == "" then return false end
+  -- Never match generic "Locked" on chests (Blizzard colors it red even when pickable).
+  local candidates = {}
+  local baseName = SKILL_NAMES[kind]
+  if baseName then candidates[#candidates + 1] = baseName end
+  if type(skillName) == "string" and skillName ~= "" and skillName ~= baseName then
+    candidates[#candidates + 1] = skillName
+  end
+  local reqFmt = _G and Plain(_G.ITEM_REQ_SKILL)
+  for _, cand in ipairs(candidates) do
+    if clean == cand or clean == ("Requires " .. cand) then return true end
+    local esc = EscapePattern(cand)
+    if clean:find("^" .. esc .. "%s*%(") or clean:find("^Requires%s+" .. esc .. "%s*%(") then
+      return true
+    end
+    if type(reqFmt) == "string" and reqFmt:find("%%s") then
+      local ok, formatted = pcall(string.format, reqFmt, cand)
+      if ok and type(formatted) == "string" then
+        local cf = CleanText(formatted)
+        if cf and cf ~= "" and (clean == cf or clean:find("^" .. EscapePattern(cf) .. "%s*%(")) then
+          return true
+        end
+      end
+    end
+  end
+  if kind == "herb" then
+    local gHerb = _G and Plain(_G.UNIT_SKINNABLE_HERB)
+    if type(gHerb) == "string" and clean == CleanText(gHerb) then return true end
+  elseif kind == "mine" then
+    local gMine = _G and Plain(_G.UNIT_SKINNABLE_ROCK)
+    if type(gMine) == "string" and clean == CleanText(gMine) then return true end
+  end
+  return false
+end
+
+local function DetectObjectGatherBand(lines, tooltip, kind, skillName)
+  local function Scan(src)
+    if type(src) ~= "table" then return nil end
+    for i = 2, #src do
+      local line = src[i]
+      local rawText = Text(line)
+      local clean = rawText and CleanText(rawText) or nil
+      if clean and MatchesObjectSkillLine(clean, kind, skillName) then
+        local band = LineBand(line, rawText, tooltip, i, true, false)
+        if band then return band end
+      end
+    end
+  end
+  local band = Scan(lines)
+  if band then return band end
+  if tooltip and ReadTooltipLines then
+    local domLines = ReadTooltipLines(tooltip)
+    if domLines and domLines ~= lines then
+      return Scan(domLines)
+    end
+  end
+  return nil
+end
+
+local EXPLICIT_OBJECT_KINDS = {
+  { "herb", "herbs" },
+  { "mine", "ore" },
+  { "lock", "chests" },
+}
+
+local function DetectExplicitObjectRequirement(lines, tooltip)
+  local function Scan(src)
+    if type(src) ~= "table" then return nil end
+    for i = 2, #src do
+      local line = src[i]
+      local rawText = Text(line)
+      local clean = rawText and CleanText(rawText) or nil
+      if clean and clean ~= "" then
+        local numStr = clean:match("%(%s*(%d+)%s*%)")
+        local need = numStr and tonumber(numStr) or nil
+        if need and need > 0 then
+          for _, pair in ipairs(EXPLICIT_OBJECT_KINDS) do
+            if MatchesObjectSkillLine(clean, pair[1], nil) then
+              local band = LineBand(line, rawText, tooltip, i, true, false)
+              return pair[1], pair[2], need, band
+            end
+          end
+        end
+      end
+    end
+  end
+  local kind, settingKey, need, band = Scan(lines)
+  if kind then return kind, settingKey, need, band end
+  if tooltip and ReadTooltipLines then
+    local domLines = ReadTooltipLines(tooltip)
+    if domLines and domLines ~= lines then
+      return Scan(domLines)
+    end
+  end
+  return nil
 end
 
 local function HasSecretUnitName(lines)
@@ -245,6 +392,7 @@ local function MatchesCorpsePair(clean, pair)
   if not clean or clean == "" then return false end
   local wanted = _G and Plain(_G[pair[1]])
   if type(wanted) == "string" and clean == CleanText(wanted) then return true end
+  if pair[2] == "skin" and clean == "Skinnable" then return true end
   local reqFmt = _G and Plain(_G.ITEM_REQ_SKILL)
   local sname = SKILL_NAMES[pair[2]]
   if sname then
@@ -272,12 +420,65 @@ local function HasCorpseSkillLine(lines)
   return false
 end
 
-local ReadTooltipLineColor
+local WIDTH_PROBE_CANDIDATES = {
+  { "skin", "UNIT_SKINNABLE_LEATHER", "Skinnable" },
+  { "herb", "UNIT_SKINNABLE_HERB",    "Requires Herbalism" },
+  { "mine", "UNIT_SKINNABLE_ROCK",    "Requires Mining" },
+  { "eng",  "UNIT_SKINNABLE_BOLTS",   "Requires Engineering" },
+}
+
+local function IdentifySecretGatherKindByWidth(tooltip, lineIdx)
+  if not (tooltip and TooltipLeftRegion and TooltipPrefix and type(lineIdx) == "number" and lineIdx > 0) then
+    return nil
+  end
+  local region = TooltipLeftRegion(tooltip, TooltipPrefix(tooltip), lineIdx)
+  if not region or type(region.GetUnboundedStringWidthForText) ~= "function" then return nil end
+  local actualW = (type(region.GetUnboundedStringWidth) == "function" and Call(region.GetUnboundedStringWidth, region))
+    or (type(region.GetStringWidth) == "function" and Call(region.GetStringWidth, region))
+    or nil
+  if type(actualW) ~= "number" or actualW <= 0 then return nil end
+  local bestKind, bestDiff, secondDiff
+  for _, cand in ipairs(WIDTH_PROBE_CANDIDATES) do
+    local label = (_G and Plain(_G[cand[2]])) or cand[3]
+    if type(label) == "string" and label ~= "" then
+      local expectedW = Call(region.GetUnboundedStringWidthForText, region, label)
+      if type(expectedW) == "number" and expectedW > 0 then
+        local diff = math.abs(actualW - expectedW)
+        if not bestDiff or diff < bestDiff then
+          secondDiff = bestDiff
+          bestDiff = diff
+          bestKind = cand[1]
+        elseif not secondDiff or diff < secondDiff then
+          secondDiff = diff
+        end
+      end
+    end
+  end
+  if bestKind and bestDiff <= 1.5 and (not secondDiff or (secondDiff - bestDiff) >= 3.0) then
+    return bestKind
+  end
+  return nil
+end
+
 local function DetectSecretCorpseGather(lines, tooltip)
   if not HasSecretUnitName(lines) then return nil end
   local lineTypes = Enum and Enum.TooltipDataLineType
   local unitLevelType = lineTypes and lineTypes.UnitLevel or 47
   local unitDeadType = lineTypes and lineTypes.UnitDead or 49
+  local errorLineType = lineTypes and lineTypes.ErrorLine or 41
+  -- Pass 0: inside Forever 1.60.1 dungeons/raids, leftText/leftColor/fsColor are all secret and
+  -- Level/Corpse use type=0, while Blizzard tags red gather lines ("Skinnable" / "Requires ...")
+  -- with public TooltipDataLineType.ErrorLine (41).
+  for i = 2, #lines do
+    local line = lines[i]
+    if Readable(line) and type(line) == "table" and IsSecret(line.leftText)
+      and Plain(line.type) == errorLineType then
+      local idx = Plain(line.lineIndex)
+      local fsIdx = (type(idx) == "number" and idx > 0) and idx or i
+      local kind = IdentifySecretGatherKindByWidth(tooltip, fsIdx)
+      return "red", false, kind
+    end
+  end
   local hasDeadLine = false
   for _, line in ipairs(lines) do
     if Readable(line) and type(line) == "table" and Plain(line.type) == unitDeadType then
@@ -285,23 +486,55 @@ local function DetectSecretCorpseGather(lines, tooltip)
       break
     end
   end
-  local anchorType = hasDeadLine and unitDeadType or unitLevelType
-  local seenAnchor = false
+  local function CandidateRGB(line, i)
+    local r, g, b = LineRGB(line)
+    if not r and tooltip and ReadTooltipLineColor then
+      local lineIdx = Plain(line.lineIndex)
+      r, g, b = ReadTooltipLineColor(tooltip, type(lineIdx) == "number" and lineIdx > 0 and lineIdx or i)
+    end
+    return r, g, b
+  end
+  -- Pass 1: when UnitDead (49, "Corpse") is present, scan strictly after it so all 5 bands
+  -- (including QuestDifficultyColors yellow 1.0/0.82/0 and trivial grey 0.5/0.5/0.5) are matched
+  -- without ever touching pre-Corpse PvP/faction lines.
+  if hasDeadLine then
+    local seenDead = false
+    for i, line in ipairs(lines) do
+      local lineOk = Readable(line) and type(line) == "table"
+      local ltype = lineOk and Plain(line.type) or nil
+      if ltype == unitDeadType then
+        seenDead = true
+      elseif seenDead and lineOk and IsSecret(line.leftText)
+        and (ltype == 0 or ltype == 41 or ltype == 42 or ltype == 43) then
+        local r, g, b = CandidateRGB(line, i)
+        local band, isAmbiguous = GatherBandFromRGB(r, g, b, true, true)
+        if band then
+          local idx = Plain(line.lineIndex)
+          local fsIdx = (type(idx) == "number" and idx > 0) and idx or i
+          return band, isAmbiguous, IdentifySecretGatherKindByWidth(tooltip, fsIdx)
+        end
+      end
+    end
+  end
+  -- Pass 2: fallback after UnitLevel (47) (stopping before UnitDead when present) for tooltips
+  -- where "Skinnable" precedes "Corpse" or omits UnitDead. Never matches grey/gold here, and
+  -- rejects green before UnitDead so a secret green "PvP" line never false-triggers.
+  local seenLevel = false
   for i, line in ipairs(lines) do
     local lineOk = Readable(line) and type(line) == "table"
     local ltype = lineOk and Plain(line.type) or nil
-    if ltype == anchorType then
-      seenAnchor = true
-    elseif seenAnchor and lineOk and IsSecret(line.leftText)
+    if hasDeadLine and ltype == unitDeadType then
+      break
+    elseif ltype == unitLevelType then
+      seenLevel = true
+    elseif seenLevel and lineOk and IsSecret(line.leftText)
       and (ltype == 0 or ltype == 41 or ltype == 42 or ltype == 43) then
-      local r, g, b = LineRGB(line)
-      if not r and tooltip and ReadTooltipLineColor then
-        local lineIdx = Plain(line.lineIndex)
-        r, g, b = ReadTooltipLineColor(tooltip, type(lineIdx) == "number" and lineIdx > 0 and lineIdx or i)
-      end
-      local band = GatherBandFromRGB(r, g, b)
-      if band then
-        return band
+      local r, g, b = CandidateRGB(line, i)
+      local band = GatherBandFromRGB(r, g, b, false, false)
+      if band and not (hasDeadLine and band == "green") then
+        local idx = Plain(line.lineIndex)
+        local fsIdx = (type(idx) == "number" and idx > 0) and idx or i
+        return band, false, IdentifySecretGatherKindByWidth(tooltip, fsIdx)
       end
     end
   end
@@ -466,17 +699,21 @@ local function You(rank, bonus)
 end
 
 -- One tooltip line for a gathering need: a number, or a list (objects of one name with different locks).
-function Gather.Line(kind, need, rank, bonus, name)
+function Gather.Line(kind, need, rank, bonus, name, observedBand)
   if rank == nil then rank, bonus, name = Gather.Skill(kind) end
   name = name or SKILL_NAMES[kind]
   local low, high = need, need
   if type(need) == "table" then low, high = need[1], need[#need] end
+  local have = rank and rank + (bonus or 0)
   local color
-  if low == high then
+  if not have or have < low then
+    color = "red"
+  elseif type(observedBand) == "string" and COLORS[observedBand] then
+    color = observedBand
+  elseif low == high then
     color = Gather.Color(rank, bonus, low)
   else
-    local have = rank and rank + (bonus or 0)
-    color = (not have or have < low) and "red" or have < high and "orange" or Gather.Color(rank, bonus, high)
+    color = have < high and "orange" or Gather.Color(rank, bonus, high)
   end
   local needText = low == high and tostring(low) or ("%d-%d"):format(low, high)
   local text = ("%s %s · %s"):format(name, needText, You(rank, bonus))
@@ -576,24 +813,33 @@ local function FilterLine(text, color, isFishing)
 end
 
 -- The line a world object's tooltip gets, by its name (and ID, for chests).
-function Gather.ObjectLine(name, guid)
+function Gather.ObjectLine(name, guid, lines, tooltip)
   local data = Helper.GatherData
   if type(name) ~= "string" or not data then return nil end
   if data.herbs[name] then
     local ok, rank, bonus, sname = KindAllowed("herbs", "herb")
-    if ok then return FilterLine(Gather.Line("herb", data.herbs[name], rank, bonus, sname)) end
+    if ok then
+      local band = DetectObjectGatherBand(lines, tooltip, "herb", sname)
+      return FilterLine(Gather.Line("herb", data.herbs[name], rank, bonus, sname, band))
+    end
     return nil
   end
   if data.mine[name] then
     local ok, rank, bonus, sname = KindAllowed("ore", "mine")
-    if ok then return FilterLine(Gather.Line("mine", data.mine[name], rank, bonus, sname)) end
+    if ok then
+      local band = DetectObjectGatherBand(lines, tooltip, "mine", sname)
+      return FilterLine(Gather.Line("mine", data.mine[name], rank, bonus, sname, band))
+    end
     return nil
   end
   local id = ObjectID(guid)
   local lockNeed = (id and data.lockIDs[id]) or data.lock[name]
   if lockNeed then
     local ok, rank, bonus, sname = KindAllowed("chests", "lock")
-    if ok then return FilterLine(Gather.Line("lock", lockNeed, rank, bonus, sname)) end
+    if ok then
+      local band = DetectObjectGatherBand(lines, tooltip, "lock", sname)
+      return FilterLine(Gather.Line("lock", lockNeed, rank, bonus, sname, band))
+    end
     return nil
   end
   if data.pools[name] then
@@ -603,6 +849,13 @@ function Gather.ObjectLine(name, guid)
       return FilterLine(text, color, true)
     end
     return nil
+  end
+  local expKind, expKey, expNeed, expBand = DetectExplicitObjectRequirement(lines, tooltip)
+  if expKind and expNeed then
+    local ok, rank, bonus, sname = KindAllowed(expKey, expKind)
+    if ok then
+      return FilterLine(Gather.Line(expKind, expNeed, rank, bonus, sname, expBand))
+    end
   end
 end
 
@@ -624,51 +877,140 @@ local function ResolveCorpseNeed(lines, level, extra)
   return Gather.CorpseNeed(resolvedLevel), isSkull, playerLevel
 end
 
-local function FormatCorpseResult(kind, lines, level, extra, isRedHint, rank, bonus, name)
+local function FormatCorpseResult(kind, lines, level, extra, observedBand, rank, bonus, name)
+  if observedBand == true then
+    observedBand = "red"
+  elseif observedBand == false then
+    observedBand = nil
+  end
   local need, isSkull, playerLevel = ResolveCorpseNeed(lines, level, extra)
   if need then
-    return FilterLine(Gather.Line(kind, need, rank, bonus, name))
+    return FilterLine(Gather.Line(kind, need, rank, bonus, name, observedBand))
   end
   if isSkull and playerLevel and playerLevel > 0 then
     local minNeed = Gather.CorpseNeed(playerLevel + 10)
     if minNeed then
       if rank == nil then rank, bonus, name = Gather.Skill(kind) end
       local sname = name or SKILL_NAMES[kind]
-      local isRed = isRedHint or not rank or (rank + (bonus or 0) < minNeed)
-      local color = isRed and "red" or Gather.Color(rank, bonus, minNeed)
+      local color
+      if not rank or observedBand == "red" or (rank + (bonus or 0) < minNeed) then
+        color = "red"
+      elseif type(observedBand) == "string" and COLORS[observedBand] then
+        color = observedBand
+      else
+        color = Gather.Color(rank, bonus, minNeed)
+      end
       return FilterLine(("%s %d+ · %s"):format(sname, minNeed, You(rank, bonus)), color)
     end
   end
   if rank == nil then rank, bonus, name = Gather.Skill(kind) end
-  local unkColor = isRedHint and "red" or "grey"
+  local unkColor = (type(observedBand) == "string" and COLORS[observedBand]) and observedBand or "grey"
   return FilterLine(("%s: level unknown · %s"):format(name or SKILL_NAMES[kind], You(rank, bonus)), unkColor)
 end
 
 local SECRET_CORPSE_KINDS = { "skin", "mine", "herb", "eng" }
 
-local function FormatSecretCorpseLine(lines, level, extra, observedBand)
+local SKIN_ONLY = { skin = true }
+local SKIN_HERB = { skin = true, herb = true }
+local SKIN_ENG = { skin = true, eng = true }
+-- Verified Classic dungeon & raid instance mapIDs whose corpses cannot be mined/herbed/salvaged.
+-- MC (409), BRD (230), Maraudon (349), AQ20/40 (509, 531), and custom Forever instances stay unrestricted.
+local INSTANCE_CORPSE_KINDS = {
+  [33] = SKIN_ONLY, [34] = SKIN_ONLY, [36] = SKIN_ONLY, [47] = SKIN_ONLY, [48] = SKIN_ONLY,
+  [70] = SKIN_ONLY, [109] = SKIN_ONLY, [129] = SKIN_ONLY, [189] = SKIN_ONLY, [209] = SKIN_ONLY,
+  [229] = SKIN_ONLY, [249] = SKIN_ONLY, [289] = SKIN_ONLY, [309] = SKIN_ONLY, [329] = SKIN_ONLY,
+  [389] = SKIN_ONLY, [469] = SKIN_ONLY, [533] = SKIN_ONLY,
+  [43] = SKIN_HERB,
+  [429] = SKIN_HERB,
+  [90] = SKIN_ENG,
+}
+
+local function AllowedCorpseKindsForInstance()
+  if type(GetInstanceInfo) ~= "function" then return nil end
+  local ok, _, _, _, _, _, _, _, mapID = pcall(GetInstanceInfo)
+  if not ok then return nil end
+  mapID = Plain(mapID)
+  return type(mapID) == "number" and INSTANCE_CORPSE_KINDS[mapID] or nil
+end
+
+local function EntryMatchesBand(entry, need, band)
+  if Gather.Color(entry.rank, entry.bonus, need) == band then return true end
+  if entry.bonus and entry.bonus ~= 0 and Gather.Color(entry.rank + entry.bonus, 0, need) == band then
+    return true
+  end
+  local have = entry.rank + (entry.bonus or 0)
+  if band == "red" then return have < need end
+  if have < need then return false end
+  local base = need <= 1 and 5 or need
+  local delta = entry.rank - base
+  if band == "orange" then return delta >= 0 and delta < 45 end
+  if band == "yellow" then return delta >= 15 and delta < 85 end
+  if band == "green" then return delta >= 40 and delta < 125 end
+  if band == "grey" then return delta >= 75 end
+  return false
+end
+
+local function FormatSecretCorpseLine(lines, level, extra, observedBand, isAmbiguous, resolvedKind)
+  if type(resolvedKind) == "string" and SKILL_IDS[resolvedKind] then
+    local rank, bonus, name = Gather.Skill(resolvedKind)
+    if not rank then
+      if settings and settings.mode == "custom" and settings.corpses == true then
+        return FormatCorpseResult(resolvedKind, lines, level, extra, observedBand, nil, nil, nil)
+      end
+      return nil
+    end
+    return FormatCorpseResult(resolvedKind, lines, level, extra, observedBand, rank, bonus, name)
+  end
+  local allowedKinds = AllowedCorpseKindsForInstance()
   local learned = {}
+  local hasSkin = false
   for _, kind in ipairs(SECRET_CORPSE_KINDS) do
-    local rank, bonus, name = Gather.Skill(kind)
-    if rank then
-      learned[#learned + 1] = { kind = kind, rank = rank, bonus = bonus, name = name or SKILL_NAMES[kind] }
+    if not allowedKinds or allowedKinds[kind] then
+      local rank, bonus, name = Gather.Skill(kind)
+      if rank then
+        if kind == "skin" then hasSkin = true end
+        learned[#learned + 1] = { kind = kind, rank = rank, bonus = bonus, name = name or SKILL_NAMES[kind] }
+      end
     end
   end
-  if #learned == 0 then return nil end
   local need, isSkull, playerLevel = ResolveCorpseNeed(lines, level, extra)
-  local matched = learned
-  if #learned > 1 and need then
-    local byBand = {}
+  local byBand = {}
+  if need then
     for _, entry in ipairs(learned) do
-      if Gather.Color(entry.rank, entry.bonus, need) == observedBand then
+      if EntryMatchesBand(entry, need, observedBand) then
         byBand[#byBand + 1] = entry
       end
     end
-    if #byBand > 0 then matched = byBand end
   end
+  if isAmbiguous and (not need or #byBand == 0) then
+    return nil
+  end
+  if observedBand == "red" and not hasSkin and settings and settings.mode == "custom" and settings.corpses == true then
+    if #byBand == 0 then
+      return FormatCorpseResult("skin", lines, level, extra, "red", nil, nil, nil)
+    end
+    local parts = { SKILL_NAMES.skin .. " not learned" }
+    for _, entry in ipairs(byBand) do
+      local val = entry.bonus and entry.bonus ~= 0 and ("%d (%+d)"):format(entry.rank, entry.bonus) or tostring(entry.rank)
+      parts[#parts + 1] = entry.name .. " " .. val
+    end
+    local skillSummary = table.concat(parts, " / ")
+    if need then
+      return FilterLine(("Gather %d · %s"):format(need, skillSummary), observedBand)
+    end
+    if isSkull and playerLevel and playerLevel > 0 then
+      local minNeed = Gather.CorpseNeed(playerLevel + 10)
+      if minNeed then
+        return FilterLine(("Gather %d+ · %s"):format(minNeed, skillSummary), observedBand)
+      end
+    end
+    return FilterLine(("Gather: level unknown · %s"):format(skillSummary), observedBand)
+  end
+  if #learned == 0 then return nil end
+  local matched = (#learned > 1 and #byBand > 0) and byBand or learned
   if #matched == 1 then
     local entry = matched[1]
-    return FormatCorpseResult(entry.kind, lines, level, extra, observedBand == "red", entry.rank, entry.bonus, entry.name)
+    return FormatCorpseResult(entry.kind, lines, level, extra, observedBand, entry.rank, entry.bonus, entry.name)
   end
   local parts = {}
   for _, entry in ipairs(matched) do
@@ -693,7 +1035,8 @@ function Gather.CorpseLine(lines, level, extra)
   if not settings or type(lines) ~= "table" then return nil end
   local auto = settings.mode == "auto"
   if not auto and not settings.corpses then return nil end
-  for _, line in ipairs(lines) do
+  local tooltip = type(extra) == "table" and extra.tooltip or nil
+  for i, line in ipairs(lines) do
     local rawText = Text(line)
     local cleanText = rawText and CleanText(rawText) or nil
     if cleanText and cleanText ~= "" then
@@ -704,18 +1047,20 @@ function Gather.CorpseLine(lines, level, extra)
             rank, bonus, name = Gather.Skill(pair[2])
             if not rank then return nil end
           end
-          return FormatCorpseResult(pair[2], lines, level, extra, IsRedLine(line, rawText), rank, bonus, name)
+          local band = LineBand(line, rawText, tooltip, i, true, false)
+          if not band and IsRedLine(line, rawText) then band = "red" end
+          return FormatCorpseResult(pair[2], lines, level, extra, band, rank, bonus, name)
         end
       end
     end
   end
   if type(extra) == "table" and extra.isDeadNpc == true then
-    local observedBand = DetectSecretCorpseGather(lines, extra.tooltip)
+    local observedBand, isAmbiguous, resolvedKind = DetectSecretCorpseGather(lines, extra.tooltip)
     if observedBand then
-      return FormatSecretCorpseLine(lines, level, extra, observedBand)
+      return FormatSecretCorpseLine(lines, level, extra, observedBand, isAmbiguous, resolvedKind)
     end
     if IsSkinnableCreatureFallback(lines, extra) then
-      return FormatCorpseResult("skin", lines, level, extra, true, nil, nil, nil)
+      return FormatCorpseResult("skin", lines, level, extra, "red", nil, nil, nil)
     end
   end
 end
@@ -777,7 +1122,7 @@ end
 
 local WORDS = { herbs = "Herbs", ore = "Ore", corpses = "Corpses", chests = "Locked chests", fishing = "Fishing pools" }
 
-local function TooltipPrefix(tooltip)
+TooltipPrefix = function(tooltip)
   local prefix = tooltip and tooltip.GetName and Call(tooltip.GetName, tooltip)
   if type(prefix) == "string" and prefix ~= "" then return prefix end
   if tooltip == GameTooltip then return "GameTooltip" end
@@ -788,7 +1133,7 @@ local function TooltipLineCount(tooltip)
   return type(n) == "number" and n > 0 and math.min(n, 40) or 6
 end
 
-local function TooltipLeftRegion(tooltip, prefix, index)
+TooltipLeftRegion = function(tooltip, prefix, index)
   if type(index) ~= "number" or index <= 0 then return nil end
   local region = prefix and _G and _G[prefix .. "TextLeft" .. index] or nil
   if not region and tooltip and type(tooltip.GetLeftLine) == "function" then
@@ -810,7 +1155,7 @@ ReadTooltipLineColor = function(tooltip, index)
   end
 end
 
-local function ReadTooltipLines(tooltip)
+ReadTooltipLines = function(tooltip)
   local prefix = TooltipPrefix(tooltip)
   if not prefix and not (tooltip and type(tooltip.GetLeftLine) == "function") then return nil end
   local out = {}
@@ -856,7 +1201,7 @@ Helper.Feature(function()
     RefreshSkillCache()
     RefreshZoneCache()
   end)
-  for _, event in ipairs({ "SKILL_LINES_CHANGED", "CHAT_MSG_SKILL" }) do
+  for _, event in ipairs({ "SKILL_LINES_CHANGED", "CHAT_MSG_SKILL", "PROFESSION_EQUIPMENT_CHANGED" }) do
     Helper.On(event, RefreshSkillCache)
   end
   if Helper.OnUnit then
@@ -990,11 +1335,11 @@ Helper.Feature(function()
       name = Call(_G.GameTooltipTextLeft1.GetText, _G.GameTooltipTextLeft1)
     end
     if type(name) == "string" and name ~= "" then
-      local text, color = Gather.ObjectLine(name, guid)
+      local text, color = Gather.ObjectLine(name, guid, lines, tooltip)
       if not text then
         local cleanName = CleanText(name)
         if cleanName and cleanName ~= name and cleanName ~= "" then
-          text, color = Gather.ObjectLine(cleanName, guid)
+          text, color = Gather.ObjectLine(cleanName, guid, lines, tooltip)
         end
       end
       if text then
@@ -1064,7 +1409,7 @@ Helper.Feature(function()
       local left1 = _G and _G.GameTooltipTextLeft1
       local name = left1 and left1.GetText and Call(left1.GetText, left1) or nil
       if type(name) == "string" and name ~= "" and not (tooltip.GetUnit and Call(tooltip.GetUnit, tooltip) ~= nil) then
-        local text, color = Gather.ObjectLine(name, nil)
+        local text, color = Gather.ObjectLine(name, nil, nil, tooltip)
         if text and not HasLine(tooltip, text) then
           inShow = true
           Add(tooltip, text, color)
@@ -1129,6 +1474,19 @@ Helper.Feature(function()
         end
         return "nil"
       end
+      Helper.Print(("Gather probe settings: enabled=%s mode=%s showAll=%s corpses=%s"):format(
+        tostring(settings and settings.enabled),
+        tostring(settings and settings.mode),
+        tostring(settings and settings.showAll),
+        tostring(settings and settings.corpses)))
+      local skillParts = {}
+      for _, kind in ipairs(STATUS_ORDER) do
+        local r, b, n = Gather.Skill(kind)
+        if r then
+          skillParts[#skillParts + 1] = ("%s=%d%s"):format(n or kind, r, b and b ~= 0 and ("(%+d)"):format(b) or "")
+        end
+      end
+      Helper.Print("Gather probe skills: " .. (#skillParts > 0 and table.concat(skillParts, ", ") or "none"))
       Helper.Print(("Gather probe mouseover: exists=%s dead=%s corpse=%s lvl=%s eff=%s class=%s boss=%s name=%s type=%s"):format(
         DescribeCall(UnitExists, "mouseover"),
         DescribeCall(UnitIsDead, "mouseover"),
@@ -1167,11 +1525,11 @@ Helper.Feature(function()
               if lcol ~= nil then
                 if IsSecret(lcol) then
                   lrgb = "<secret>"
-                elseif type(lcol) == "table" then
+                elseif type(lcol) == "table" or type(lcol) == "userdata" then
                   if type(lcol.GetRGB) == "function" then
                     local cok, cr, cg, cb = pcall(lcol.GetRGB, lcol)
                     lrgb = cok and DescribeRGB(cr, cg, cb) or "<err>"
-                  else
+                  elseif type(lcol) == "table" then
                     lrgb = DescribeRGB(lcol.r, lcol.g, lcol.b)
                   end
                 end
@@ -1184,10 +1542,42 @@ Helper.Feature(function()
                 local fok, fr, fg, fb = pcall(region.GetTextColor, region)
                 frgb = fok and DescribeRGB(fr, fg, fb) or "<err>"
               end
-              Helper.Print(("  [%d] type=%s idx=%s text=%s leftColor=%s fsColor=%s"):format(
-                i, DescribeVal(line.type), DescribeVal(line.lineIndex), DescribeVal(line.leftText), lrgb, frgb))
+              local fw = region and DescribeCall(region.GetStringWidth, region) or "nil"
+              local fuw = region and DescribeCall(region.GetUnboundedStringWidth, region) or "nil"
+              Helper.Print(("  [%d] type=%s idx=%s text=%s leftColor=%s fsColor=%s w=%s uw=%s"):format(
+                i, DescribeVal(line.type), DescribeVal(line.lineIndex), DescribeVal(line.leftText), lrgb, frgb, fw, fuw))
             end
           end
+          local moDead = UnitExists and Call(UnitExists, "mouseover") == true and UnitIsDead and Call(UnitIsDead, "mouseover") == true
+          local moLevel = UnitLevel and Call(UnitLevel, "mouseover") or nil
+          local moClass = UnitClassification and Call(UnitClassification, "mouseover") or nil
+          local moBoss = moClass == "worldboss" or (UnitIsBossMob and Call(UnitIsBossMob, "mouseover") == true)
+          local secBand, secAmb, secKind = DetectSecretCorpseGather(dlines, GameTooltip)
+          local resText, resColor = Gather.CorpseLine(dlines, moLevel, {
+            isBoss = moBoss,
+            isSkull = moLevel == -1,
+            playerLevel = UnitLevel and Call(UnitLevel, "player") or nil,
+            maxPlayerLevel = GetMaxPlayerLevel and Call(GetMaxPlayerLevel) or nil,
+            isDeadNpc = moDead,
+            creatureType = UnitCreatureType and Call(UnitCreatureType, "mouseover") or nil,
+            unitName = UnitName and Call(UnitName, "mouseover") or nil,
+            tooltip = GameTooltip,
+          })
+          local objName = dlines[1] and Text(dlines[1]) or nil
+          local objGuid = Plain(rawData.guid)
+          local objText, objColor
+          if type(objName) == "string" and objName ~= "" then
+            objText, objColor = Gather.ObjectLine(objName, objGuid, dlines, GameTooltip)
+            if not objText then
+              local cleanObj = CleanText(objName)
+              if cleanObj and cleanObj ~= objName and cleanObj ~= "" then
+                objText, objColor = Gather.ObjectLine(cleanObj, objGuid, dlines, GameTooltip)
+              end
+            end
+          end
+          Helper.Print(("Gather probe eval: secretBand=%s(amb=%s kind=%s) result=%s color=%s objResult=%s objColor=%s"):format(
+            tostring(secBand), tostring(secAmb), tostring(secKind), DescribeVal(resText), tostring(resColor),
+            DescribeVal(objText), tostring(objColor)))
         end
       end
     elseif word == "on" or word == "off" or word == "" then

@@ -1,5 +1,18 @@
 # ReadyToWork Changelog
 
+## 2.4.2 (2026-12-15): Compact expandable loot roll chat, Gather tooltip color & raid corpse fixes, and Flight path shorthand
+- **Loot rolls — Compact expandable chat rolls (`LootRollChat.lua`, `LootRoll.lua`, `Core/Features.lua`, `ReadyToWork.toc`):**
+  - Compacts multi-line `CHAT_MSG_LOOT` group roll spam via taint-safe `ChatFrameUtil.AddMessageEventFilter` into 1 summary line showing the winner's roll vs. your roll, preserving native Loot chat color, timestamps, and scrollback.
+  - Adds clickable `|Haddon:ReadyToWork:roll:<id>|h` links via `EventRegistry` (`SetItemRef` + `ChatFrame.OnHyperlinkEnter`/`Leave`) that expand and collapse grouped Need / Greed / DE / Tmog / Pass rolls in place via `TransformMessages` (skipping secret chat lines in `historyBuffer`) alongside an instant hover tooltip preview.
+  - Smart badge rules: `[+ N rolls]` counts actual non-pass rolls (`2+`), `[+ Details]` shows for `1` roll plus passes, and `All passed` / solo no-spam wins stay clean with no expand link.
+  - Includes `lineID` multi-tab deduplication, **Compact chat tabs** (`General` default vs. `All`), single-use immediate duplicate `"Winner receives loot"` hiding (`compactChatHideLooted`, on by default, never swallowing cloth/coins/quest drops), simultaneous identical-item tracking via `|HlootHistory:<id>|h`, late `LOOT_ROLL_LOST_ROLL` in-place updates, and `/rtw rolls compact [on|off|test]`, `compactscope general|all`, `compactloot [on|off]`.
+- **Gather tooltips — Blizzard color sync & dungeon/raid corpse fixes (`GatherTips.lua`, `GatherData.lua`):**
+  - Syncs herb, ore, locked chest (explicit `Lockpicking` lines only), and corpse skill bands directly with Blizzard's live difficulty colors (`red` / `orange` / `yellow` / `green` / `grey` across Forever's extended yellow/green windows) and fixes 5-band non-red skinning.
+  - Adds Forever `1.60.1` secret-text dungeon/raid corpse `ErrorLine (41)` detection (e.g., Dire Maul & Onyxia) with FontString pixel-width disambiguation (`Skinnable` vs. `Requires Mining` / `Herbalism` / `Engineering`) and Classic instance map filtering so skinnable beasts never show Mining in **Custom selection** mode.
+  - Adds Forever starter nodes (`Stunted Silverleaf = 1`, `Wilted Peacebloom = 1`, `Poor Copper Vein = 1`), `PROFESSION_EQUIPMENT_CHANGED` refresh, and upgraded `/rtw gather probe` diagnostics.
+- **Flight timer — Colloquial flight path shorthand (`FlightTimes.lua`, `FlightTimer.lua`, `UI/Managers.lua`):**
+  - Maps all 69 WoW Forever `1.60.1` TaxiNodes to colloquial player shorthand (e.g., `Ironforge` instead of `Ironforge, Dun Morogh`, keeping zone qualifiers only where duplicate or multi-hub names require disambiguation) across party ETA messages, timer bar titles, and **Manage routes** labels while preserving non-English locales and zero hot-path allocation.
+
 ## 2.4.1 (2026-12-15): Level 61+ & Raid Boss skinning tooltips
 - **Gather tooltips (`GatherTips.lua`, `UI/Managers.lua`):**
   - Resolves exact Skinning skill requirements on level `61` (`305`), level `62` including **The Beast** in UBRS (`310`), and level `63` / `??` Raid Boss (`315`) corpses across Forever raids (**Barrow Deeps**, **Hyjal Summit**, **Onyxia's Lair**) and high-level zones, plus minimum `(playerLevel + 10) * 5+` estimates on `??` corpses below level cap.

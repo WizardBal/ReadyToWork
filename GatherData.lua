@@ -24,7 +24,9 @@ Helper.GatherData = {
 		["Shadowmoon Tuber"] = 1,
 		["Silverleaf"] = 1,
 		["Skeletal Sea Turtle"] = 1,
+		["Stunted Silverleaf"] = 1,
 		["Violet Tragan"] = 1,
+		["Wilted Peacebloom"] = 1,
 		["Earthroot"] = 15,
 		["Mageroyal"] = 50,
 		["Briarthorn"] = 70,
@@ -54,6 +56,7 @@ Helper.GatherData = {
 	},
 	mine = {
 		["Copper Vein"] = 1,
+		["Poor Copper Vein"] = 1,
 		["Incendicite Mineral Vein"] = 65,
 		["Tin Vein"] = 65,
 		["Lesser Bloodstone Deposit"] = 75,

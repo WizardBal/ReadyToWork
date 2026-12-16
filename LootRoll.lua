@@ -4344,6 +4344,38 @@ Helper.Feature(function()
       Helper.Print("Loot roll auto-roll chat reports " .. (settings.reportChat ~= false and "on." or "off."))
       return
     end
+    if first == "compact" then
+      local sub = (second or ""):lower()
+      if sub == "test" or sub == "preview" then
+        if Helper.LootRollChat and Helper.LootRollChat.PrintSample then
+          Helper.LootRollChat.PrintSample()
+        end
+        return
+      end
+      if sub == "on" then settings.compactChat = true
+      elseif sub == "off" then settings.compactChat = false
+      else settings.compactChat = (settings.compactChat == false) end
+      Helper.Print("Compact loot rolls in chat " .. (settings.compactChat ~= false and "on." or "off."))
+      return
+    end
+    if first == "compactscope" then
+      local sub = (second or ""):lower()
+      if sub == "general" or sub == "all" then
+        settings.compactChatScope = sub
+        Helper.Print("Compact loot rolls chat scope: " .. (sub == "all" and "all tabs." or "General tab only."))
+      else
+        Helper.Print("Use /rtw rolls compactscope general or /rtw rolls compactscope all.")
+      end
+      return
+    end
+    if first == "compactloot" then
+      local sub = (second or ""):lower()
+      if sub == "on" then settings.compactChatHideLooted = true
+      elseif sub == "off" then settings.compactChatHideLooted = false
+      else settings.compactChatHideLooted = (settings.compactChatHideLooted == false) end
+      Helper.Print("Hide duplicate loot line after win " .. (settings.compactChatHideLooted ~= false and "on." or "off."))
+      return
+    end
     if first == "greed" or first == "pass" or first == "clearrule" then
       local rawArg = (typedSecond and typedSecond ~= "") and typedSecond or second
       local id = ItemIDOf(rawArg) or tonumber(second)
@@ -4497,7 +4529,7 @@ Helper.Feature(function()
   Helper.commands.lootroll = command
   Helper.commands.lootrolls = command
   Helper.help[#Helper.help + 1] =
-    "/rtw rolls [on|off|test|manage|confirm|chat|greed|pass|clearrule|rules|contrast|grace|size <24-96>|max <1-6>|grow up|down|timer|keybinds|bind|clear|reset] - loot roll window"
+    "/rtw rolls [on|off|test|manage|confirm|chat|compact [on|off|test]|greed|pass|clearrule|rules|contrast|grace|size <24-96>|max <1-6>|grow up|down|timer|keybinds|bind|clear|reset] - loot roll window"
 
   if settings.enabled then
     SyncInstanceState(true)

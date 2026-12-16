@@ -564,8 +564,8 @@ Declare{
   frames = { lootRoll = "Loot roll window" },
   description = "Modern loot roll cards anywhere with BoP auto-confirm, Auto-Greed/Pass rules, High-Contrast mode, and 10-run history.",
   rowTip = "Replaces Blizzard's group loot popups anywhere (dungeons, raids, open world) with clean, wide Need / Greed / Pass cards, automatic BoP roll confirmation, per-character Auto-Greed / Auto-Pass item rules, an in-window High-Contrast (Accessibility) toggle, and collapsible 10-run dungeon & raid roll history.",
-  defaults = { enabled = false, autoConfirm = true, reportChat = true, autoRules = {}, highContrast = false, clickGrace = true, buttonSize = 48, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
-  prefs = { "enabled", "autoConfirm", "reportChat", "autoRules", "highContrast", "clickGrace", "buttonSize", "maxVisible", "growDirection", "showTimerText", "keybinds" },
+  defaults = { enabled = false, autoConfirm = true, reportChat = true, compactChat = true, compactChatScope = "general", compactChatHideLooted = true, autoRules = {}, highContrast = false, clickGrace = true, buttonSize = 48, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
+  prefs = { "enabled", "autoConfirm", "reportChat", "compactChat", "compactChatScope", "compactChatHideLooted", "autoRules", "highContrast", "clickGrace", "buttonSize", "maxVisible", "growDirection", "showTimerText", "keybinds" },
   status = function(db)
     local dungeon, runCount, total = LootRollStats(db)
     local ruleCount = LootRollRuleCount(db)
@@ -599,6 +599,15 @@ Declare{
     { type = "toggle", key = "reportChat", label = "Report auto-rolls in chat", cmd = "chat",
       requires = MUTE_REQ, enabled = NotMuted,
       tip = "Prints one short chat line when an item on your Auto-roll rules list is automatically Greeded or Passed." },
+    { type = "toggle", key = "compactChat", label = "Compact loot rolls in chat", cmd = "compact",
+      tip = "Replaces multi-line roll spam in chat with one summary line showing the winner's roll vs yours, plus a clickable [+ N rolls] link to expand or collapse everyone's rolls in place (and hover to preview). Run /rtw rolls compact test in town to try it." },
+    { type = "choice", key = "compactChatScope", label = "Compact chat tabs", cmd = "compactscope", columns = 2,
+      choices = { { "general", "General only" }, { "all", "All tabs" } },
+      when = function(db) return db.compactChat ~= false end,
+      tip = "General only compacts your main General chat tab while leaving any dedicated Loot tab untouched. All tabs compacts every chat window that displays Loot messages." },
+    { type = "toggle", key = "compactChatHideLooted", label = "Hide duplicate loot line after win", cmd = "compactloot",
+      when = function(db) return db.compactChat ~= false end,
+      tip = "Hides the immediate follow-up 'X receives loot: [Item]' line right after a compacted roll summary. Regular non-roll loot (cloth, coins, quest drops) is always shown." },
     { type = "note", text = "Shift-click Auto (Always Greed) or Alt-click Auto (Always Pass) on any roll card, right-click Roll history, or click Manage auto-rules above." },
     { type = "slider", key = "maxVisible", label = "Visible roll cards", cmd = "max",
       min = 1, max = 6, step = 1,

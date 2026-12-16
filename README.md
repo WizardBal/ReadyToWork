@@ -1,6 +1,6 @@
 # ReadyToWork
 
-Quality-of-life helpers for **World of Warcraft: Forever** (`v2.4.1`).
+Quality-of-life helpers for **World of Warcraft: Forever** (`v2.4.2`).
 
 Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over automatically, and `/bh`, `/balhelper`, `/minifan`, and `/mmfan` still work alongside `/rtw` and `/readytowork`.
 
@@ -95,14 +95,14 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 - **Commands:** `/rtw train [on|off|all|chat]`.
 
 ### Gather tooltips (`/rtw gather`)
-- Adds required skill vs. your current skill (with gear/racial/enchant bonuses) to tooltips of herbs, ore veins, locked chests, fishing pools, and skinnable/gatherable corpses (including level 61 -> 305, level 62 / The Beast -> 310, and level 63 / ?? Raid Boss -> 315) — **red-only by default** (only shown when your skill is too low, plus a compact sure-catch target on fishable pools below guaranteed catch), with a **Show all skill levels** toggle (`all on|off`) if you also want orange / yellow / green / gray skill-up bands.
-- **Auto (trained skills)** mode (default) shows tooltips only for your character's trained skills; switch to **Custom selection** to toggle **Herbs**, **Ore**, **Corpses**, **Locked chests**, and **Fishing pools** individually.
+- Adds required skill vs. your current skill (with gear/racial/enchant bonuses, live `PROFESSION_EQUIPMENT_CHANGED` updates, and Forever starter nodes `Stunted Silverleaf`, `Wilted Peacebloom`, and `Poor Copper Vein`) to tooltips of herbs, ore veins, locked chests, fishing pools, and skinnable/gatherable corpses (including level 61 -> 305, level 62 / The Beast -> 310, and level 63 / ?? Raid Boss -> 315) — **red-only by default** (only shown when your skill is too low, plus a compact sure-catch target on fishable pools below guaranteed catch), with a **Show all skill levels** toggle (`all on|off`) syncing directly with Blizzard's live difficulty colors across Forever's orange / yellow / green / gray windows.
+- Detects Forever `1.60.1` secret-text dungeon & raid corpse gather lines (e.g., Dire Maul & Onyxia) while accurately distinguishing Skinning from Mining, Herbalism, and Engineering. **Auto (trained skills)** mode (default) shows tooltips only for your character's trained skills; switch to **Custom selection** to toggle **Herbs**, **Ore**, **Corpses**, **Locked chests**, and **Fishing pools** individually.
 - **Commands:** `/rtw gather [on|off|auto|custom|all [on|off]|red [on|off]|herbs on|off|ore on|off|corpses on|off|chests on|off|fishing on|off|probe]`.
 
 ### Flight timer (`/rtw flight`)
 - Displays a countdown bar while on a flight path, using your own timed flights first, then ForeverDungeonJournal / InFlight Classic Era estimates (`FlightTimes.lua`), then continent-pace distance estimates, adjusting for the Frequent Flier perk.
 - Tracks gossip flights such as Moonglade Druid routes and shows **Stopping early** cleanly when you press Request Stop on a multi-hop flight without overwriting saved route times.
-- Includes an **ETA button** to post your remaining time to party, raid, or instance chat, adds known/estimated flight times to flight-map tooltips, separates base vs. +20% Legacy Talent speed and faction buckets, lets you browse/reset individual routes in **Manage routes**, and lets Settings **Preview timer** toggle to **Hide preview** (dismissing automatically when Settings closes).
+- Includes an **ETA button** to post your remaining time to party, raid, or instance chat using colloquial shorthand across all 69 WoW Forever flight paths (e.g., `Ironforge` instead of `Ironforge, Dun Morogh`, keeping zone disambiguation only where needed), adds known/estimated flight times to flight-map tooltips, separates base vs. +20% Legacy Talent speed and faction buckets, lets you browse/reset individual routes in **Manage routes**, and lets Settings **Preview timer** toggle to **Hide preview** (dismissing automatically when Settings closes).
 - **Commands:** `/rtw flight [on|off|test|reset|forget|party [on|off]]`.
 
 ### Minimap buttons (`/rtw fan`, `/minifan`, `/rtw minimap`)
@@ -113,8 +113,9 @@ Formerly **BalHelper** and **Minimap Fan** — your settings for both carry over
 - Modern Obsidian loot roll helper (**off by default**, per-character under **Bags & Vendors**, works anywhere — dungeons, raids, and open world) replacing Blizzard's group loot popups with wide, movable cards featuring centered **Need | Greed | Pass** buttons separated by clear dividers, a `0.6s` accidental-click guard, countdown timers, queue order numbers (`#1`, `#2`, `#3` and `1 of N`), and an in-card **Contrast / Modern** toggle for **High-Contrast (Accessibility)** styling (`24–96px` button sizing).
 - **BoP auto-confirm & Auto-Greed/Pass rules:** automatically accepts Blizzard's Bind on Pickup roll confirmation popups (`autoConfirm`), and lets you save per-character **Auto-Greed** or **Auto-Pass** rules for repeat drops via `Shift-click` / `Alt-click` on a card's **Auto** pill, right-clicking Roll History rows, or the searchable, paginated **Manage auto-rules** window in the top stats strip (`+ From bags`, `+ From history`, drag-and-drop, 2-click **Clear all**, and Undo).
 - **Queued keybinds & unrestricted rolls:** Need, Greed, and Pass buttons are always enabled and clickable (ReadyToWork never blocks or grays out Need rolls). Set Need, Greed, and Pass keybinds directly under **Settings > Loot rolls** (or **Options > Keybindings > ReadyToWork**). Card `#1` is highlighted as the active keybind target and displays your bound keys right on its buttons; pressing a keybind always rolls on item `#1` (working in combat and in **Preview rolls** mode) and advances item `#2` into `#1` as soon as `#1` completes.
+- **Compact expandable roll chat:** when **Loot rolls** is enabled, **Compact loot rolls in chat** (on by default) collapses multi-line roll spam into 1 summary line showing the winner's roll vs. yours, with a clickable `[+ N rolls]` / `[- Hide]` toggle that expands and collapses every roll in place inside Blizzard's chat frame plus an instant hover tooltip preview (`All passed` and solo wins stay clean with no expand link). Preserves timestamps, scrollback, and native Loot color, supports **General** vs. **All** tab scope, and optionally hides the immediate duplicate post-win `"receives loot"` line.
 - Records a **10-run dungeon & raid roll history** (surviving `/reload` and corpse runs) with a searchable, paginated **Loot roll history** viewer, and includes a **Preview rolls** button in Settings so you can tune button size (`24–96px`), toggle High-Contrast mode, test keybinds, and drag the window into place in town.
-- **Commands:** `/rtw rolls [on|off|test|manage|confirm|chat|greed|pass|clearrule|rules|contrast|grace|size <24-96>|max <1-6>|grow up|down|timer [on|off]|keybinds [on|off]|bind <need|greed|pass> [<key>|clear]|clear|reset|status]`.
+- **Commands:** `/rtw rolls [on|off|test|manage|confirm|chat|compact [on|off|test]|compactscope general|all|compactloot [on|off]|greed|pass|clearrule|rules|contrast|grace|size <24-96>|max <1-6>|grow up|down|timer [on|off]|keybinds [on|off]|bind <need|greed|pass> [<key>|clear]|clear|reset|status]`.
 
 ---
 

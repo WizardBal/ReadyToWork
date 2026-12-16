@@ -1589,6 +1589,7 @@ local flightRoutesMgr = Manager.Create({
       rows[#rows + 1] = {
         key = eKey,
         label = entry.label or eKey,
+        fullLabel = entry.fullLabel,
         sortName = Strip(entry.label or eKey),
         icon = "Interface\\Icons\\Ability_Mount_Gryphon_01",
         source = isLearned and "learned" or "bundled",
@@ -1598,7 +1599,7 @@ local flightRoutesMgr = Manager.Create({
         speedTag = entry.speedTag or "Base",
         meta = meta,
         metaColor = isLearned and { 0.32, 0.92, 0.68, 1 } or { 0.72, 0.78, 0.86, 1 },
-        search = (tostring(entry.label or "") .. " " .. tostring(entry.faction or "") .. " " .. tostring(eKey) .. " " .. tostring(entry.speedTag or "")):lower(),
+        search = (tostring(entry.label or "") .. " " .. tostring(entry.fullLabel or "") .. " " .. tostring(entry.faction or "") .. " " .. tostring(eKey) .. " " .. tostring(entry.speedTag or "")):lower(),
         actions = acts,
       }
     end
@@ -1628,6 +1629,9 @@ local flightRoutesMgr = Manager.Create({
   end,
   onTooltip = function(tip, rec)
     tip:SetText(rec.label or "Flight route", 1, 1, 1)
+    if rec.fullLabel and rec.fullLabel ~= rec.label then
+      tip:AddLine(rec.fullLabel, 0.78, 0.84, 0.92)
+    end
     tip:AddLine(("Estimated time (%s): %s"):format(rec.speedTag, FormatClock(rec.seconds)), 0.32, 0.92, 0.68)
     tip:AddLine(("Base time: %s  ·  Faction: %s"):format(FormatClock(rec.baseSeconds), tostring(rec.faction)), 0.76, 0.82, 0.90)
     tip:AddLine("Key: " .. tostring(rec.key), 0.56, 0.62, 0.70)

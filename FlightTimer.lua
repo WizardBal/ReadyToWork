@@ -75,6 +75,126 @@ local function NodeName(index)
   return type(name) == "string" and name ~= "" and name or nil
 end
 
+local indexedNodes
+local shortByID, fullByID, shortByExact, shortByLower = {}, {}, {}, {}
+
+local function EnsureNodeIndex()
+  local nodes = Helper.FlightTimes and Helper.FlightTimes.nodes
+  if nodes == indexedNodes then
+    return
+  end
+  indexedNodes = nodes
+  shortByID, fullByID, shortByExact, shortByLower = {}, {}, {}, {}
+  if type(nodes) ~= "table" then
+    return
+  end
+  for id, entry in pairs(nodes) do
+    if type(entry) == "table" then
+      local full, short = entry[1], entry[2]
+      if type(short) == "string" and short ~= "" then
+        if type(id) == "number" then
+          shortByID[id] = short
+          if type(full) == "string" and full ~= "" then
+            fullByID[id] = full
+          end
+        end
+        if type(full) == "string" and full ~= "" then
+          shortByExact[full] = short
+          shortByLower[full:lower()] = short
+        end
+      end
+    end
+  end
+end
+
+local function IsEnglishLocale()
+  local loc = Call(GetLocale)
+  return loc == nil or loc == "enUS" or loc == "enGB"
+end
+
+local function TrimCheap(text)
+  if text == "" then return "" end
+  if text:byte(1) > 32 and text:byte(#text) > 32 then return text end
+  return text:match("^%s*(.-)%s*$") or ""
+end
+
+local function StripZone(text)
+  local comma = text:find(",", 1, true)
+  if comma then
+    local head = TrimCheap(text:sub(1, comma - 1))
+    if head ~= "" then return head end
+  end
+  local fcomma = text:find("\239\188\140", 1, true)
+  if fcomma then
+    local head = TrimCheap(text:sub(1, fcomma - 1))
+    if head ~= "" then return head end
+  end
+  return text
+end
+
+function Flight.ShortName(name, nodeID)
+  name = Plain(name)
+  nodeID = Plain(nodeID)
+  local hasName = type(name) == "string" and name ~= ""
+  if hasName then
+    name = TrimCheap(name)
+    hasName = name ~= ""
+  end
+  local id = type(nodeID) == "number" and nodeID or nil
+  EnsureNodeIndex()
+  if IsEnglishLocale() then
+    if id and shortByID[id] then
+      return shortByID[id]
+    end
+    if hasName then
+      local exact = shortByExact[name]
+      if exact then return exact end
+      local lower = shortByLower[name:lower()]
+      if lower then return lower end
+      return StripZone(name)
+    end
+    return nil
+  end
+  if hasName then
+    return StripZone(name)
+  end
+  if id and shortByID[id] then
+    return shortByID[id]
+  end
+  return nil
+end
+
+local function FormatEndpoint(raw)
+  EnsureNodeIndex()
+  if type(raw) == "number" or (type(raw) == "string" and raw:match("^%d+$")) then
+    local id = tonumber(raw)
+    local short = id and shortByID[id]
+    local full = id and fullByID[id]
+    if short then
+      return short, full or short
+    end
+    local fallback = "Node " .. tostring(raw)
+    return fallback, fallback
+  end
+  if type(raw) == "string" and raw ~= "" then
+    local short = Flight.ShortName(raw) or raw
+    return short, raw
+  end
+  local text = tostring(raw or "")
+  return text, text
+end
+
+local function FormatRouteKeyBody(body)
+  local inner = body:match("^gossip:(.+)$") or body
+  local fromRaw, toRaw = inner:match("^(.-)>(.+)$")
+  if fromRaw and toRaw then
+    local fs, ff = FormatEndpoint(fromRaw)
+    local ts, tf = FormatEndpoint(toRaw)
+    return fs .. " -> " .. ts, ff .. " -> " .. tf
+  end
+  return body:gsub(">", " -> "), nil
+end
+
 -- The flight map's names for where you are and for the picked destination.
 local function RouteEndpoints(slot)
   local from, originSlot
@@ -502,10 +622,11 @@ function Flight.Routes()
     if type(baseSec) == "number" and baseSec > 0 then
       seenLearned[key] = true
       local faction, body = key:match("^([^:]+):(.+)$")
-      local label = (body or key):gsub(">", " -> ")
+      local label, fullLabel = FormatRouteKeyBody(body or key)
       learned[#learned + 1] = {
         key = key,
         label = label,
+        fullLabel = fullLabel,
         faction = faction or "Shared",
         seconds = math.floor(baseSec * factor + 0.5),
         baseSeconds = math.floor(baseSec + 0.5),
@@ -524,10 +645,11 @@ function Flight.Routes()
         end
       end
       if not flatMatch then
-        local label = (body or key):gsub(">", " -> ")
+        local label, fullLabel = FormatRouteKeyBody(body or key)
         learned[#learned + 1] = {
           key = key,
           label = label,
+          fullLabel = fullLabel,
           faction = faction or "Shared",
           seconds = math.floor(sec + 0.5),
           baseSeconds = math.floor(sec + 0.5),
@@ -552,9 +674,12 @@ function Flight.Routes()
                   local bkey = ("%s:%s>%s"):format(tostring(faction), tostring(fromID), tostring(toID))
                   if not seenBundled[bkey] and type(baseSec) == "number" and baseSec > 0 then
                     seenBundled[bkey] = true
+                    local fs, ff = FormatEndpoint(fromID)
+                    local ts, tf = FormatEndpoint(toID)
                     bundled[#bundled + 1] = {
                       key = bkey,
-                      label = ("Node %s -> Node %s"):format(tostring(fromID), tostring(toID)),
+                      label = fs .. " -> " .. ts,
+                      fullLabel = ff .. " -> " .. tf,
                       faction = faction,
                       seconds = math.floor(baseSec * factor + 0.5),
                       baseSeconds = math.floor(baseSec + 0.5),
@@ -574,9 +699,11 @@ function Flight.Routes()
         if type(routes) == "table" then
           for routeKey, baseSec in pairs(routes) do
             if type(baseSec) == "number" and baseSec > 0 then
+              local label, fullLabel = FormatRouteKeyBody(routeKey)
               bundled[#bundled + 1] = {
                 key = faction .. ":gossip:" .. routeKey,
-                label = routeKey:gsub(">", " -> "),
+                label = label,
+                fullLabel = fullLabel,
                 faction = faction,
                 seconds = math.floor(baseSec * factor + 0.5),
                 baseSeconds = math.floor(baseSec + 0.5),
@@ -685,8 +812,9 @@ end
 -- What the timer should read `elapsed` seconds into a flight.
 -- Returns the title, the time text and how full the bar is (nil: no bar).
 function Flight.Describe(current, elapsed)
+  local dest = Flight.ShortName(current.to, current.route and current.route.destID)
   local title = current.stoppingEarly and "Stopping early"
-    or (current.to and ("To " .. current.to) or "In flight")
+    or (dest and ("To " .. dest) or "In flight")
   if not current.expected then
     -- Nothing to count down from yet: show how long it has been.
     local learning = not current.partial and (current.to or (current.route and current.route.key))
@@ -736,7 +864,8 @@ function Flight.EtaMessage(current, elapsed)
   if current.stoppingEarly then
     return ("Stopping early: landing at the next stop (in the air %s)."):format(Flight.Duration(elapsed))
   end
-  local where = current.to and ("Flying to " .. current.to) or "On a flight"
+  local dest = Flight.ShortName(current.to, current.route and current.route.destID)
+  local where = dest and ("Flying to " .. dest) or "On a flight"
   if not current.expected then
     if current.midway then
       return where .. ": landing time unknown."
@@ -1133,7 +1262,7 @@ Helper.Feature(function()
         CancelPreviewTimer()
         display.sample = true
         display.Total:SetText("Time spent flying: " .. Flight.TotalClock(settings.totalSeconds or 0))
-        display.Title:SetText("To " .. SAMPLE.to)
+        display.Title:SetText("To " .. (Flight.ShortName(SAMPLE.to) or SAMPLE.to))
         display.Time:SetText(Helper.Clock(SAMPLE.expected))
         display.Bar:Show()
         display.Bar:SetValue(0.4)

@@ -14,6 +14,15 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.4.2",
+    newModule = false,
+    notes = {
+      "Loot rolls — Compact expandable chat rolls: collapses multi-line group loot roll spam into 1 summary line (winner's roll vs. yours) with an in-place [+ N rolls] / [- Hide] toggle and hover tooltip preview (All passed and solo wins stay clean with no expand link), preserving timestamps, scrollback, and native Loot color, with tab scope (General vs. All) and optional duplicate post-win loot line hiding (/rtw rolls compact [on|off|test]).",
+      "Gather tooltips — Blizzard color sync & dungeon/raid corpse fixes: syncs herb, ore, locked chest, and corpse skill bands with Blizzard's live difficulty colors across Forever's extended yellow/green windows, fixes 5-band non-red skinning, detects secret-text dungeon & raid corpse gather lines (ErrorLine 41, e.g. Dire Maul & Onyxia) while accurately distinguishing Skinning from Mining/Herbalism/Engineering and hiding unlearned/irrelevant professions cleanly, plus Forever starter nodes (Stunted Silverleaf, Wilted Peacebloom, Poor Copper Vein) and profession-equipment updates.",
+      "Flight timer — Colloquial flight path shorthand: formats all 69 WoW Forever flight paths into natural player shorthand (e.g. Ironforge instead of Ironforge, Dun Morogh, keeping zone names only where duplicate or multi-hub routes need disambiguation) across party ETA messages, timer bar titles, and route labels.",
+    },
+  },
+  {
     version = "2.4.1",
     newModule = false,
     notes = {
