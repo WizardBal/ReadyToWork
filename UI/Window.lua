@@ -2057,7 +2057,8 @@ editors.lootRollHistory = function(_, option, _, card)
   else
     header.title:SetText("No dungeon or raid rolls recorded yet")
   end
-  local canClear = #runs > 0 or dungeon ~= nil
+  local worldItems = type(history.world) == "table" and history.world or {}
+  local canClear = #runs > 0 or dungeon ~= nil or #worldItems > 0
   header.clear:SetEnabled(canClear)
   header.clear:SetAlpha(canClear and 1 or 0.42)
   header.clear:SetScript("OnClick", function()
@@ -2065,7 +2066,7 @@ editors.lootRollHistory = function(_, option, _, card)
     if Helper.LootRoll and Helper.LootRoll.ClearHistory then
       Helper.LootRoll.ClearHistory()
     elseif Helper.db and Helper.db.lootRoll then
-      Helper.db.lootRoll.history = { items = {}, runs = {} }
+      Helper.db.lootRoll.history = { items = {}, runs = {}, world = {} }
     end
     draw()
   end)
@@ -2428,14 +2429,17 @@ local function statChips(spec, db, ctx, raw)
   local chips = raw.chips or raw
   local noteText = raw.note
   local action = type(raw.action) == "table" and raw.action or nil
+  local toggleSpec = type(raw.toggle) == "table" and raw.toggle or nil
+  local hasRightControls = action ~= nil or toggleSpec ~= nil
+  local gap = 8
   local chipX, rowY = 0, y
   local hasStripRow = false
   if #chips > 0 then
     hasStripRow = true
     local pills = {}
-    local gap = 8
-    local minChipW = action and 92 or 112
-    local equalW = (not action and #chips <= 4) and math.floor((CW - (#chips - 1) * gap) / #chips) or nil
+    local minChipW = (toggleSpec and action) and 74 or (hasRightControls and 92 or 112)
+    local chipPad = (toggleSpec and action) and 18 or 26
+    local equalW = (not hasRightControls and #chips <= 4) and math.floor((CW - (#chips - 1) * gap) / #chips) or nil
     local equalFits = equalW ~= nil
     for i, entry in ipairs(chips) do
       local pill = widget("statChip", function()
@@ -2443,13 +2447,13 @@ local function statChips(spec, db, ctx, raw)
         frame:EnableMouse(false)
         frame.bg, frame.border = W.Surface(frame, "md", { .064, .070, .084, 1 }, W.colors.border)
         frame.k = W.Font(frame, "micro")
-        frame.k:SetPoint("TOPLEFT", 12, -7)
-        frame.k:SetPoint("TOPRIGHT", -10, -7)
+        frame.k:SetPoint("TOPLEFT", 10, -7)
+        frame.k:SetPoint("TOPRIGHT", -8, -7)
         if frame.k.SetWordWrap then frame.k:SetWordWrap(false) end
         frame.k:SetTextColor(unpack(W.colors.dim))
         frame.v = W.Font(frame, "body")
-        frame.v:SetPoint("TOPLEFT", 12, -21)
-        frame.v:SetPoint("TOPRIGHT", -10, -21)
+        frame.v:SetPoint("TOPLEFT", 10, -21)
+        frame.v:SetPoint("TOPRIGHT", -8, -21)
         if frame.v.SetWordWrap then frame.v:SetWordWrap(false) end
         return frame
       end, X, y, 120, 44)
@@ -2460,7 +2464,7 @@ local function statChips(spec, db, ctx, raw)
       pill.v:SetTextColor(unpack(CHIP_TONES[entry.tone] or W.colors.text))
       local kW = MeasureTextWidth(pill.k, #kText * 6)
       local vW = MeasureTextWidth(pill.v, #vText * 7)
-      local need = math.max(minChipW, math.ceil(math.max(kW, vW)) + 26)
+      local need = math.max(minChipW, math.ceil(math.max(kW, vW)) + chipPad)
       if equalW and need > equalW then equalFits = false end
       pills[i] = { frame = pill, width = math.min(CW, need) }
     end
@@ -2489,45 +2493,140 @@ local function statChips(spec, db, ctx, raw)
       y = rowY + 50
     end
   end
-  if action then
-    local btn = widget("statAction", function()
-      local b = W.Button(content, "", "primary")
-      b:SetScript("OnClick", function(self) if self.run then self.run() end end)
-      b:SetScript("OnEnter", function(self)
-        if not self.tip then return end
-        GameTooltip:SetOwner(self, "ANCHOR_TOP")
-        GameTooltip:SetText(self.text, 1, 1, 1)
-        GameTooltip:AddLine(self.tip, nil, nil, nil, true)
-        GameTooltip:Show()
-      end)
-      b:SetScript("OnLeave", function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
-      return b
-    end, X, rowY, 160, 44)
-    btn.text = tostring(action.label or "")
-    btn.tip = action.tip
-    btn.run = action.run
-    btn.label:SetText(btn.text)
-    W.Style(btn, action.style or "primary")
-    btn:SetFrameLevel(content:GetFrameLevel() + 2)
-    btn:SetEnabled(action.enabled ~= false)
-    btn:SetAlpha(action.enabled == false and .42 or 1)
-    local labelW = MeasureTextWidth(btn.label, #btn.text * 7)
-    local minActW = math.max(148, math.ceil(labelW) + 28)
-    local actY = rowY
-    local actX, actW
-    if hasStripRow and chipX > 0 and chipX + minActW <= CW then
-      local avail = CW - chipX
-      actW = math.min(avail, math.max(minActW, math.min(230, avail)))
-      actX = X + CW - actW
-    else
-      if hasStripRow and chipX > 0 then actY = rowY + 50 end
-      actW = math.min(CW, math.max(minActW, 180))
-      actX = X
+  if hasRightControls then
+    local togBtn, togW = nil, 0
+    if toggleSpec then
+      togBtn = widget("statToggle", function()
+        local b = CreateFrame("Button", nil, content)
+        b.bg, b.border = W.Surface(b, "md", { .075, .084, .100, 1 }, W.colors.border)
+        W.Highlight(b, "md")
+        b.k = W.Font(b, "micro")
+        b.k:SetPoint("TOPLEFT", 10, -7)
+        b.k:SetPoint("TOPRIGHT", -48, -7)
+        b.k:SetHeight(12)
+        b.k:SetJustifyH("LEFT")
+        if b.k.SetWordWrap then b.k:SetWordWrap(false) end
+        b.k:SetTextColor(unpack(W.colors.dim))
+        b.state = W.Font(b, "small")
+        b.state:SetPoint("TOPLEFT", 10, -22)
+        b.state:SetPoint("TOPRIGHT", -48, -22)
+        b.state:SetHeight(16)
+        b.state:SetJustifyH("LEFT")
+        if b.state.SetWordWrap then b.state:SetWordWrap(false) end
+        b.setSwitch, b.rail, b.knob, b.switchBorder = W.Switch(b)
+        b.rail:SetPoint("RIGHT", -10, 0)
+        b:SetScript("OnClick", function(self) if self.run then self.run() end end)
+        b:SetScript("OnEnter", function(self)
+          if not self.tip then return end
+          GameTooltip:SetOwner(self, "ANCHOR_TOP")
+          GameTooltip:SetText(self.text, 1, 1, 1)
+          GameTooltip:AddLine(self.tip, nil, nil, nil, true)
+          GameTooltip:Show()
+        end)
+        b:SetScript("OnLeave", function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
+        return b
+      end, X, rowY, 136, 44)
+      local togKey = toggleSpec.key
+      local togLabel = tostring(toggleSpec.label or "")
+      local checked = togKey and (db[togKey] == true) or (toggleSpec.get and toggleSpec.get(db) == true) or false
+      togBtn.text = togLabel
+      togBtn.tip = toggleSpec.tip
+      togBtn.k:SetText(togLabel)
+      togBtn.state:SetText(checked and "On" or "Off")
+      togBtn.state:SetTextColor(unpack(checked and W.colors.on or W.colors.muted))
+      togBtn.setSwitch(checked)
+      if checked then
+        W.SetColor(togBtn.bg, unpack(W.colors.accentBg))
+        if togBtn.border then W.SetColor(togBtn.border, unpack(W.colors.accentBorder)) end
+      else
+        W.SetColor(togBtn.bg, .075, .084, .100, 1)
+        if togBtn.border then W.SetColor(togBtn.border, unpack(W.colors.border)) end
+      end
+      togBtn:SetFrameLevel(content:GetFrameLevel() + 2)
+      togBtn.run = function()
+        edit(togLabel, function()
+          if togKey then
+            db[togKey] = (db[togKey] ~= true)
+            if spec.apply then spec.apply({ [togKey] = true }) end
+          elseif toggleSpec.set then
+            toggleSpec.set(db, not checked)
+          end
+        end, spec.key)
+        draw()
+      end
+      local togTextW = MeasureTextWidth(togBtn.k, #togLabel * 6)
+      togW = math.max(134, math.min(176, math.ceil(togTextW) + 62))
     end
-    btn:ClearAllPoints()
-    btn:SetPoint("TOPLEFT", content, "TOPLEFT", actX, -actY)
-    btn:SetSize(actW, 44)
-    y = actY + 50
+
+    local actBtn, actW = nil, 0
+    if action then
+      actBtn = widget("statAction", function()
+        local b = W.Button(content, "", "primary")
+        b:SetScript("OnClick", function(self) if self.run then self.run() end end)
+        b:SetScript("OnEnter", function(self)
+          if not self.tip then return end
+          GameTooltip:SetOwner(self, "ANCHOR_TOP")
+          GameTooltip:SetText(self.text, 1, 1, 1)
+          GameTooltip:AddLine(self.tip, nil, nil, nil, true)
+          GameTooltip:Show()
+        end)
+        b:SetScript("OnLeave", function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
+        return b
+      end, X, rowY, 160, 44)
+      actBtn.text = tostring(action.label or "")
+      actBtn.tip = action.tip
+      actBtn.run = action.run
+      actBtn.label:SetText(actBtn.text)
+      W.Style(actBtn, action.style or "primary")
+      actBtn:SetFrameLevel(content:GetFrameLevel() + 2)
+      actBtn:SetEnabled(action.enabled ~= false)
+      actBtn:SetAlpha(action.enabled == false and .42 or 1)
+      local labelW = MeasureTextWidth(actBtn.label, #actBtn.text * 6.5)
+      local minActW = math.max(140, math.ceil(labelW) + 24)
+      actW = toggleSpec and math.min(184, minActW) or math.max(148, minActW)
+    end
+
+    local totalCtrlW = togW + ((togBtn and actBtn) and gap or 0) + actW
+    local ctrlY = rowY
+    local startX
+    if hasStripRow and chipX > 0 and chipX + totalCtrlW <= CW then
+      local avail = CW - chipX
+      if actBtn and not togBtn then
+        actW = math.min(avail, math.max(actW, math.min(230, avail)))
+        totalCtrlW = actW
+      end
+      startX = X + CW - totalCtrlW
+    else
+      if hasStripRow and chipX > 0 then ctrlY = rowY + 50 end
+      if togBtn and actBtn then
+        local maxPair = CW
+        if togW + gap + actW > maxPair then
+          togW = math.max(118, math.floor((maxPair - gap) * 0.44))
+          actW = math.max(120, maxPair - gap - togW)
+        end
+        startX = X
+      elseif actBtn then
+        actW = math.min(CW, math.max(actW, 180))
+        startX = X
+      else
+        togW = math.min(CW, togW)
+        startX = X
+      end
+    end
+
+    local cx = startX
+    if togBtn then
+      togBtn:ClearAllPoints()
+      togBtn:SetPoint("TOPLEFT", content, "TOPLEFT", cx, -ctrlY)
+      togBtn:SetSize(togW, 44)
+      cx = cx + togW + gap
+    end
+    if actBtn then
+      actBtn:ClearAllPoints()
+      actBtn:SetPoint("TOPLEFT", content, "TOPLEFT", cx, -ctrlY)
+      actBtn:SetSize(actW, 44)
+    end
+    y = ctrlY + 50
   end
   if type(noteText) == "string" and noteText ~= "" then
     note(noteText)

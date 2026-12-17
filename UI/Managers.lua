@@ -231,9 +231,15 @@ if Helper.MaxSpells then Helper.MaxSpells.OpenManager = Managers.OpenSpellRanks 
 local function LootRunsList()
   local lr = Helper.LootRoll
   local history = (lr and lr.History and lr.History()) or (Helper.db and Helper.db.lootRoll and Helper.db.lootRoll.history) or {}
-  local runs = (lr and lr.Runs and lr.Runs()) or (type(history.runs) == "table" and history.runs) or {}
+  local srcRuns = (lr and lr.Runs and lr.Runs()) or (type(history.runs) == "table" and history.runs) or {}
+  local runs = {}
+  for i = 1, #srcRuns do runs[i] = srcRuns[i] end
   if #runs == 0 and type(history.items) == "table" and #history.items > 0 then
-    runs = { { id = history.runId or "current", dungeon = history.dungeon or "Dungeon", startedAt = history.startedAt, items = history.items } }
+    runs[1] = { id = history.runId or "current", dungeon = history.dungeon or "Dungeon", startedAt = history.startedAt, items = history.items }
+  end
+  local worldItems = (lr and lr.WorldHistory and lr.WorldHistory()) or (type(history.world) == "table" and history.world) or nil
+  if type(worldItems) == "table" and #worldItems > 0 then
+    runs[#runs + 1] = { id = "world", dungeon = "World Loot", isWorld = true, items = worldItems }
   end
   return runs
 end
@@ -357,10 +363,13 @@ local lootHistoryMgr = Manager.Create({
 
             local rule = (item.itemID and lr and lr.GetAutoRule) and lr.GetAutoRule(item.itemID) or nil
             local ruleLbl = (rule == "greed" and "Greed") or (rule == "pass" and "Pass") or "Rule"
+            local locLabel = (run.isWorld and type(item.zone) == "string" and item.zone ~= "")
+              and ("World Loot · " .. item.zone)
+              or dungeon
             local labelText = display
             if (item.count or 1) > 1 then labelText = labelText .. " x" .. tostring(item.count) end
-            if not mgr.state.runIdx and #runs > 1 then
-              labelText = labelText .. "  |cff7f8a98" .. dungeon .. "|r"
+            if (not mgr.state.runIdx and #runs > 1) or (run.isWorld and type(item.zone) == "string" and item.zone ~= "") then
+              labelText = labelText .. "  |cff7f8a98" .. locLabel .. "|r"
             end
 
             local rec = {
@@ -369,7 +378,7 @@ local lootHistoryMgr = Manager.Create({
               name = item.name or plain,
               label = labelText,
               icon = item.icon or ItemIcon(item.itemID),
-              dungeon = dungeon,
+              dungeon = locLabel,
               rolls = item.rolls,
               winner = item.winner,
               winnerIsMe = won,
@@ -378,7 +387,7 @@ local lootHistoryMgr = Manager.Create({
               rule = rule,
               meta = outcome,
               metaColor = metaColor,
-              search = (plain .. " " .. dungeon .. " " .. tostring(item.winner or "") .. " " .. table.concat(rollers, " ") .. " " .. tostring(item.itemID or "")):lower(),
+              search = (plain .. " " .. locLabel .. " " .. tostring(item.winner or "") .. " " .. table.concat(rollers, " ") .. " " .. tostring(item.itemID or "")):lower(),
             }
             if item.itemID and lr and lr.SetAutoRule then
               rec.actions = {
@@ -397,16 +406,25 @@ local lootHistoryMgr = Manager.Create({
       end
     end
 
+    local dungeonRunCount, hasWorld = 0, false
+    for _, run in ipairs(runs) do
+      if type(run) == "table" then
+        if run.isWorld then hasWorld = true else dungeonRunCount = dungeonRunCount + 1 end
+      end
+    end
+
     return {
       title = ("Loot roll history (%d %s)"):format(#items, #items == 1 and "roll" or "rolls"),
-      subtitle = ("Showing %d of 10 saved dungeon/raid runs. Right-click any item to cycle Auto-Greed / Auto-Pass."):format(#runs),
+      subtitle = hasWorld
+        and ("Showing %d of 10 dungeon/raid runs + World Loot. Right-click any item to cycle Auto-Greed / Auto-Pass."):format(dungeonRunCount)
+        or ("Showing %d of 10 saved dungeon/raid runs. Right-click any item to cycle Auto-Greed / Auto-Pass."):format(dungeonRunCount),
       items = items,
       counts = { all = #items, won = wonCount, need = needCount, auto = autoCount },
       showClear = true,
       canClear = #runs > 0,
       clearLabel = "Clear history",
       emptyText = #runs == 0
-        and "No dungeon or raid loot rolls recorded yet."
+        and "No dungeon, raid, or world loot rolls recorded yet."
         or "No loot rolls match this filter or search.",
     }
   end,

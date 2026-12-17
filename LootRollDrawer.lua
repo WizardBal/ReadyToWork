@@ -23,6 +23,15 @@ local MIN_DRAWER_H, MAX_DRAWER_H = 176, 440
 local CARD_BASE_H = 50
 local CARD_GAP = 6
 local MAX_POOL_CARDS = 8
+local TOAST_MAX = 3
+local TOAST_HOLD_SEC = 5.0
+local TOAST_NEED_HOLD_SEC = 7.0
+local TOAST_FADE_SEC = 0.6
+local TOAST_REST_ALPHA = 0.80
+local TOAST_HOVER_ALPHA = 0.96
+local TOAST_W = 292
+local TOAST_H = 48
+local TOAST_GAP = 5
 local DETAIL_ROW_H = 16
 local DETAIL_HDR_H = 16
 local PASS_SUMMARY_THRESHOLD = 6
@@ -67,12 +76,42 @@ local COL_RULE_PASS_BG = { 0.28, 0.09, 0.11, 0.90 }
 local COL_RULE_PASS_BD = { 0.95, 0.44, 0.46, 0.55 }
 local COL_CARD_BG_FALLBACK = { 0.094, 0.101, 0.118, 0.98 }
 local COL_CARD_HOVER_FALLBACK = { 0.13, 0.14, 0.17, 1 }
+local COL_TOAST_BG = { 0.055, 0.062, 0.076, 0.82 }
+local COL_TOAST_BORDER = { 1, 1, 1, 0.16 }
+local COL_TOAST_WIN_ACCENT = { 0.22, 0.88, 0.62, 0.95 }
+local COL_TOAST_NEED_ACCENT = { 0.36, 0.72, 1.00, 0.88 }
+local COL_TOAST_GREED_ACCENT = { 0.97, 0.82, 0.38, 0.88 }
+local COL_TOAST_PASS_ACCENT = { 0.56, 0.60, 0.68, 0.65 }
+local COL_TOAST_NEED_ALERT_ACCENT = { 1.00, 0.44, 0.18, 0.98 }
+local COL_TOAST_NEED_ALERT_BORDER = { 1.00, 0.46, 0.20, 0.78 }
+local COL_TOAST_NEED_PILL_BG = { 0.34, 0.11, 0.06, 0.94 }
+local COL_TOAST_NEED_PILL_BD = { 1.00, 0.46, 0.20, 0.80 }
+
+local CARD_HINTS = {
+  { "|cff7d8ca0Click|r |cff66c8ffExpand|r", "|cff7d8ca0R-Click|r |cff66c8ffRule|r" },
+  { "|cff7d8ca0Shift|r |cff66c8ffLink|r",   "|cff7d8ca0Icon|r |cff66c8ffItem|r" },
+}
+local CARD_HINTS_COMPACT = {
+  { "|cff7d8ca0Shift|r |cff66c8ffLink|r",   "|cff7d8ca0R-Click|r |cff66c8ffRule|r" },
+  { "|cff7d8ca0Icon|r |cff66c8ffItem|r",    " " },
+}
+local TOAST_HINTS = {
+  { "|cff7d8ca0Click|r |cff66c8ffDrawer|r", "|cff7d8ca0R-Click|r |cff66c8ffRule|r" },
+  { "|cff7d8ca0M-Click|r |cff66c8ffHide|r", "|cff7d8ca0Shift|r |cff66c8ffLink|r" },
+}
 
 local settings
-local anchor, sideHandle, edgeBar, drawer
+local anchor, sideHandle, edgeBar, drawer, toastStack
 local hdr, runBtn, pinBtn, tuckBtn, filterBar, listArea, emptyFS, footer, statusFS, hintFS
 local filterButtons = {}
 local cardPool = {}
+local toastPool = {}
+local ghostToasts = {}
+local toastHoverCount = 0
+local activeMenuOwnerIsToast = false
+local toastPreviewActive = false
+local toastSeq = 0
+local pendingToastRec = nil
 local activeMenu
 local tucked = true
 local activeFilter = "all"
@@ -88,6 +127,8 @@ local lastGeomEdge, lastGeomWidth
 local scratchCounts = { all = 0, won = 0, need = 0, greed = 0, pass = 0 }
 local scratchFiltered = {}
 local displayCache = {}
+local ClearGhostToasts, RenderGhostToasts, PushGhostToast, AnchorToastStack
+local EnsureUI, RenderAll
 
 -- Secret-safe & Forever-safe helpers ----------------------------------------------------------------------
 
@@ -236,11 +277,28 @@ local function EnsureMenuUtil()
   return MenuUtil and type(MenuUtil.CreateContextMenu) == "function"
 end
 
+local function NormalizeOnLootMode(mode)
+  if mode == "toast" or mode == "expand" or mode == "badge" then
+    return mode
+  end
+  return nil
+end
+
+local function GetOnLootMode()
+  if settings then
+    local explicit = NormalizeOnLootMode(settings.drawerOnLoot)
+    if explicit then return explicit end
+    if settings.drawerAutoExpand == false then return "badge" end
+  end
+  return "toast"
+end
+
 local function CloseActiveMenu()
   if activeMenu and type(activeMenu.Close) == "function" then
     pcall(activeMenu.Close, activeMenu)
   end
   activeMenu = nil
+  activeMenuOwnerIsToast = false
 end
 
 -- Record normalization, merging & filtering ---------------------------------------------------------------
@@ -277,6 +335,11 @@ local function NormalizeRecord(raw, keyPrefix, idx)
     or (raw.rollID and ("roll:" .. tostring(raw.rollID)))
     or (keyPrefix .. ":" .. tostring(idx) .. ":" .. tostring(itemID or name))
 
+  local winner = Plain(raw.winner)
+  local allPassed = Plain(raw.allPassed) == true
+  local resolved = (raw.resolved == true) or allPassed or (type(winner) == "string" and winner ~= "")
+  local clockAt = tonumber(Plain(raw.clockAt)) or tonumber(Plain(raw.resolvedAt)) or tonumber(Plain(raw.createdAt)) or 0
+
   return {
     key = key,
     id = raw.id,
@@ -288,23 +351,47 @@ local function NormalizeRecord(raw, keyPrefix, idx)
     icon = Plain(raw.icon) or Plain(raw.texture),
     quality = tonumber(Plain(raw.quality)),
     rolls = rolls,
-    winner = Plain(raw.winner),
+    winner = winner,
     winnerIsMe = Plain(raw.winnerIsMe) == true,
     winnerChoice = Plain(raw.winnerChoice),
     winnerRoll = tonumber(Plain(raw.winnerRoll)),
     myChoice = Plain(raw.myChoice),
     myRoll = tonumber(Plain(raw.myRoll)),
-    allPassed = Plain(raw.allPassed) == true,
-    resolved = raw.resolved ~= false,
-    at = tonumber(Plain(raw.resolvedAt)) or tonumber(Plain(raw.at)) or 0,
+    allPassed = allPassed,
+    resolved = resolved,
+    isWorld = Plain(raw.isWorld) == true,
+    inDungeon = raw.inDungeon == true,
+    zone = Plain(raw.zone),
+    clockAt = clockAt,
+    at = tonumber(Plain(raw.resolvedAt)) or tonumber(Plain(raw.at)) or clockAt,
   }
 end
 
+local function CountNumericRolls(list)
+  local n = 0
+  for i = 1, #(list or {}) do
+    if type(list[i].roll) == "number" and list[i].roll > 0 then n = n + 1 end
+  end
+  return n
+end
+
 local function SameDrop(a, b)
+  if a.itemID and b.itemID and a.itemID ~= b.itemID then return false end
   if a.rollID and b.rollID and a.rollID == b.rollID then return true end
   if a.lhID and b.lhID and a.lhID == b.lhID then return true end
   if a.itemID and b.itemID and a.itemID == b.itemID then
-    if a.at > 0 and b.at > 0 and math.abs(a.at - b.at) <= 5 then
+    if a.resolved and b.resolved and a.allPassed == b.allPassed
+        and a.winner == b.winner and a.winnerRoll == b.winnerRoll and a.winnerChoice == b.winnerChoice then
+      if (a.clockAt or 0) == 0 or (b.clockAt or 0) == 0 or math.abs(a.clockAt - b.clockAt) <= 180 then
+        return true
+      end
+    end
+    if a.rollID and b.rollID and a.rollID ~= b.rollID then return false end
+    if a.lhID and b.lhID and a.lhID ~= b.lhID then return false end
+    if a.clockAt > 0 and b.clockAt > 0 and math.abs(a.clockAt - b.clockAt) <= 180 then
+      return true
+    end
+    if a.at > 0 and b.at > 0 and math.abs(a.at - b.at) <= 15 then
       return true
     end
   end
@@ -312,24 +399,112 @@ local function SameDrop(a, b)
 end
 
 local function MergeDrop(dst, src)
+  if not dst.rollID and src.rollID then dst.rollID = src.rollID end
+  if not dst.lhID and src.lhID then dst.lhID = src.lhID end
+  if (dst.clockAt or 0) == 0 and (src.clockAt or 0) > 0 then dst.clockAt = src.clockAt end
   if not dst.link and src.link then dst.link = src.link end
   if not dst.icon and src.icon then dst.icon = src.icon end
   if not dst.quality and src.quality then dst.quality = src.quality end
+  if src.resolved and not dst.resolved then dst.resolved = true end
   if not dst.winner and src.winner then dst.winner = src.winner end
   if src.winnerIsMe then dst.winnerIsMe = true end
   if not dst.winnerChoice and src.winnerChoice then dst.winnerChoice = src.winnerChoice end
   if not dst.winnerRoll and src.winnerRoll then dst.winnerRoll = src.winnerRoll end
   if not dst.myChoice and src.myChoice then dst.myChoice = src.myChoice end
   if not dst.myRoll and src.myRoll then dst.myRoll = src.myRoll end
+  if not dst.zone and src.zone then dst.zone = src.zone end
+  if src.isWorld then dst.isWorld = true end
+  if src.inDungeon then dst.inDungeon = true end
   if src.allPassed and #dst.rolls == 0 then dst.allPassed = true end
-  if #src.rolls > #dst.rolls then
+  if #src.rolls > #dst.rolls or (#src.rolls == #dst.rolls and CountNumericRolls(src.rolls) > CountNumericRolls(dst.rolls)) then
     dst.rolls = src.rolls
   end
+end
+
+local function IsInTrackedInstance()
+  if Helper.LootRoll and type(Helper.LootRoll.InDungeon) == "function" then
+    local ok, res = pcall(Helper.LootRoll.InDungeon)
+    if ok then return res == true end
+  end
+  if type(IsInInstance) == "function" then
+    local ok, inInst, instType = pcall(IsInInstance)
+    if ok and Plain(inInst) == true then
+      local t = Plain(instType)
+      return t == "party" or t == "raid"
+    end
+  end
+  return false
+end
+
+local function SortMergedRecords(list)
+  if #list <= 1 then return list end
+  for i = 1, #list do list[i]._ord = i end
+  table.sort(list, function(a, b)
+    local ca, cb = a.clockAt or 0, b.clockAt or 0
+    if ca > 0 and cb > 0 and ca ~= cb then
+      return ca > cb
+    end
+    local aa, ab = a.at or 0, b.at or 0
+    if aa > 0 and ab > 0 and aa ~= ab then
+      return aa > ab
+    end
+    return (a._ord or 0) < (b._ord or 0)
+  end)
+  for i = 1, #list do list[i]._ord = nil end
+  return list
+end
+
+local function InsertOrMerge(merged, rec)
+  for k = 1, #merged do
+    if SameDrop(merged[k], rec) then
+      MergeDrop(merged[k], rec)
+      return merged[k]
+    end
+  end
+  merged[#merged + 1] = rec
+  return rec
+end
+
+local function BuildWorldRecords()
+  local merged = {}
+  local Chat = Helper.LootRollChat
+  if Chat and type(Chat.RecentRecords) == "function" then
+    local recent = Chat.RecentRecords()
+    if type(recent) == "table" then
+      for i = #recent, 1, -1 do
+        local raw = recent[i]
+        if raw and raw.inDungeon ~= true and (raw.resolved or #(raw.rolls or {}) > 0) then
+          local rec = NormalizeRecord(raw, "chat", i)
+          if rec then
+            rec.isWorld = true
+            InsertOrMerge(merged, rec)
+          end
+        end
+      end
+    end
+  end
+
+  local worldList = Helper.LootRoll and type(Helper.LootRoll.WorldHistory) == "function" and Helper.LootRoll.WorldHistory() or nil
+  if type(worldList) == "table" then
+    for i = #worldList, 1, -1 do
+      local rec = NormalizeRecord(worldList[i], "world", i)
+      if rec then
+        rec.isWorld = true
+        InsertOrMerge(merged, rec)
+      end
+    end
+  end
+
+  return SortMergedRecords(merged)
 end
 
 local function BuildRunRecords()
   if selectedRun == "demo" and type(demoRecords) == "table" then
     return demoRecords
+  end
+
+  if selectedRun == "world" then
+    return BuildWorldRecords()
   end
 
   if selectedRun ~= "live" and Helper.LootRoll and type(Helper.LootRoll.Runs) == "function" then
@@ -348,6 +523,10 @@ local function BuildRunRecords()
     selectedRun = "live"
   end
 
+  if not IsInTrackedInstance() then
+    return BuildWorldRecords()
+  end
+
   local merged = {}
   local Chat = Helper.LootRollChat
   if Chat and type(Chat.RecentRecords) == "function" then
@@ -355,9 +534,9 @@ local function BuildRunRecords()
     if type(recent) == "table" then
       for i = #recent, 1, -1 do
         local raw = recent[i]
-        if raw and raw.resolved then
+        if raw and raw.inDungeon ~= false and (raw.resolved or #(raw.rolls or {}) > 0) then
           local rec = NormalizeRecord(raw, "chat", i)
-          if rec then merged[#merged + 1] = rec end
+          if rec then InsertOrMerge(merged, rec) end
         end
       end
     end
@@ -368,25 +547,12 @@ local function BuildRunRecords()
     if hist and type(hist.items) == "table" then
       for i = #hist.items, 1, -1 do
         local rec = NormalizeRecord(hist.items[i], "hist", i)
-        if rec then
-          local matched
-          for k = 1, #merged do
-            if SameDrop(merged[k], rec) then
-              matched = merged[k]
-              break
-            end
-          end
-          if matched then
-            MergeDrop(matched, rec)
-          else
-            merged[#merged + 1] = rec
-          end
-        end
+        if rec then InsertOrMerge(merged, rec) end
       end
     end
   end
 
-  return merged
+  return SortMergedRecords(merged)
 end
 
 local function MatchesFilter(rec, filter)
@@ -421,6 +587,9 @@ local function ActiveRunTitle(totalCount)
   if selectedRun == "demo" then
     return ("Preview (%d)"):format(totalCount)
   end
+  if selectedRun == "world" then
+    return ("World Loot (%d)"):format(totalCount)
+  end
   if selectedRun ~= "live" and Helper.LootRoll and type(Helper.LootRoll.Runs) == "function" then
     local runs = Helper.LootRoll.Runs()
     for i = 1, #runs do
@@ -429,11 +598,14 @@ local function ActiveRunTitle(totalCount)
       end
     end
   end
-  local hist = Helper.LootRoll and type(Helper.LootRoll.History) == "function" and Helper.LootRoll.History() or nil
-  if hist and type(hist.dungeon) == "string" and hist.dungeon ~= "" then
-    return ("%s · Live (%d)"):format(hist.dungeon, totalCount)
+  if IsInTrackedInstance() then
+    local hist = Helper.LootRoll and type(Helper.LootRoll.History) == "function" and Helper.LootRoll.History() or nil
+    if hist and type(hist.dungeon) == "string" and hist.dungeon ~= "" then
+      return ("%s · Live (%d)"):format(hist.dungeon, totalCount)
+    end
+    return ("Live Session (%d)"):format(totalCount)
   end
-  return ("Live Session (%d)"):format(totalCount)
+  return ("World Loot · Live (%d)"):format(totalCount)
 end
 
 -- Context Menus (Handle/Bar dock menu, Run switcher menu, Card Auto-rule menu) ----------------------------
@@ -469,10 +641,20 @@ local function OpenHandleMenu(owner)
     end)
 
     root:CreateDivider()
-    root:CreateCheckbox("Auto-expand on loot", function()
-      return not settings or settings.drawerAutoExpand ~= false
-    end, function()
-      Drawer.SetAutoExpand(settings and settings.drawerAutoExpand == false)
+    local curMode = GetOnLootMode()
+    local modeChoices = {
+      { "toast",  "On loot: Ghost toast" },
+      { "expand", "On loot: Full drawer" },
+      { "badge",  "On loot: Badge only" },
+    }
+    for i = 1, #modeChoices do
+      local mKey, mLbl = modeChoices[i][1], modeChoices[i][2]
+      root:CreateRadio(mLbl, function() return curMode == mKey end, function()
+        Drawer.SetOnLootMode(mKey)
+      end)
+    end
+    root:CreateButton("Preview ghost toast", function()
+      Drawer.TestGhostToast()
     end)
     root:CreateCheckbox("Pin open", function()
       return settings and settings.drawerPinned == true
@@ -539,6 +721,11 @@ local function OpenRunMenu(owner)
       demoRecords = nil
       Drawer.SelectRun("live")
     end)
+    local worldCount = #BuildWorldRecords()
+    root:CreateRadio(("World Loot (%d)"):format(worldCount), function() return selectedRun == "world" end, function()
+      demoRecords = nil
+      Drawer.SelectRun("world")
+    end)
     if demoRecords then
       root:CreateRadio("Preview Samples", function() return selectedRun == "demo" end, function()
         Drawer.SelectRun("demo")
@@ -574,15 +761,19 @@ local function OpenRunMenu(owner)
   end)
 end
 
-local function OpenCardMenu(owner, rec)
+local function OpenCardMenu(owner, rec, fromToast)
   if not (rec and EnsureMenuUtil()) then return end
   CloseActiveMenu()
+  activeMenuOwnerIsToast = (fromToast == true)
   local curRule = (rec.itemID and Helper.LootRoll and Helper.LootRoll.GetAutoRule)
     and Helper.LootRoll.GetAutoRule(rec.itemID) or nil
   activeMenu = MenuUtil.CreateContextMenu(owner or drawer or UIParent, function(_, root)
     if root.AddMenuReleasedCallback then
       root:AddMenuReleasedCallback(function(released)
-        if released == activeMenu then activeMenu = nil end
+        if released == activeMenu then
+          activeMenu = nil
+          activeMenuOwnerIsToast = false
+        end
       end)
     end
     if root.SetMinimumWidth then root:SetMinimumWidth(190) end
@@ -758,25 +949,59 @@ local function LayoutDetailBreakdown(card, rec, innerDetailW, maxDetailH, bucket
   return math.min(maxDetailH, math.max(22, ry + 4))
 end
 
+local function OtherNeeders(rec)
+  local out, seen = {}, {}
+  if type(rec) ~= "table" then return out end
+  local rolls = rec.rolls
+  if type(rolls) == "table" then
+    for i = 1, #rolls do
+      local r = rolls[i]
+      if type(r) == "table" and r.choice == "need" and r.isMe ~= true and type(r.name) == "string" and r.name ~= "" then
+        local low = r.name:lower()
+        if not seen[low] then
+          seen[low] = true
+          out[#out + 1] = r.name
+        end
+      end
+    end
+  end
+  if not rec.winnerIsMe and rec.winnerChoice == "need" and type(rec.winner) == "string" and rec.winner ~= "" then
+    local low = rec.winner:lower()
+    if not seen[low] then
+      seen[low] = true
+      out[#out + 1] = rec.winner
+    end
+  end
+  return out
+end
+
+local function IsNeedAlertRec(rec)
+  if type(rec) ~= "table" or rec.winnerIsMe == true then return false end
+  if rec.winnerChoice == "need" or rec.needAlert == true then return true end
+  return #OtherNeeders(rec) > 0
+end
+
 local function FormatCardSubline(rec, buckets, colorByKey)
   local Chat = Helper.LootRollChat
+  local hasZone = rec.isWorld and type(rec.zone) == "string" and rec.zone ~= ""
+  local needers = OtherNeeders(rec)
   if not Chat then
-    if rec.allPassed then return "All passed" end
-    if rec.winnerIsMe then return "You won" end
-    return rec.winner or "Resolved"
+    local base = rec.allPassed and "All passed"
+      or (rec.winnerIsMe and "You won")
+      or (not rec.resolved and (#needers > 0 and ("Need: " .. needers[1]) or "Rolling..."))
+      or (rec.winner or "Rolling...")
+    return hasZone and (base .. " · " .. rec.zone) or base
   end
   local C = Chat.Constants
+  local zoneTail = hasZone and (" %s·|r %s%s|r"):format(C.SEP_COLOR, C.MUTED_COLOR, rec.zone) or ""
   buckets = buckets or Chat.BuildGroupedRolls(rec)
   colorByKey = colorByKey or Chat.AssignRollColors(rec, buckets)
   local rollCount = Chat.CountParticipants(rec)
   if rec.allPassed and rollCount == 0 then
-    return C.MUTED_COLOR .. "All passed|r"
+    return C.MUTED_COLOR .. "All passed|r" .. zoneTail
   elseif rec.winnerIsMe then
-    return "|cff5ee89cYou won|r" .. Chat.FormatParen(rec.winnerChoice or rec.myChoice, rec.winnerRoll or rec.myRoll, true)
+    return "|cff5ee89cYou won|r" .. Chat.FormatParen(rec.winnerChoice or rec.myChoice, rec.winnerRoll or rec.myRoll, true) .. zoneTail
   end
-  local winnerName = (type(rec.winner) == "string" and rec.winner ~= "") and rec.winner or "Unknown"
-  local wCol = Chat.ColorForRoll(colorByKey, winnerName, false)
-  local paren = Chat.FormatParen(rec.winnerChoice, rec.winnerRoll, true)
   local myPart = ""
   if rec.myChoice or (type(rec.myRoll) == "number" and rec.myRoll > 0) then
     local myCol = Chat.ColorForRoll(colorByKey, "You", true)
@@ -796,15 +1021,30 @@ local function FormatCardSubline(rec, buckets, colorByKey)
       end
     end
   end
-  return ("%s%s|r%s%s"):format(wCol, winnerName, paren, myPart)
+  if not rec.resolved or type(rec.winner) ~= "string" or rec.winner == "" then
+    if #needers > 0 then
+      local nCol = Chat.ColorForRoll(colorByKey, needers[1], false)
+      local whoTxt = (#needers == 1)
+        and ("%s%s|r"):format(nCol, needers[1])
+        or ("%s%s|r %s+%d|r"):format(nCol, needers[1], C.MUTED_COLOR, #needers - 1)
+      return ("|cffff8844Need:|r %s%s%s"):format(whoTxt, myPart, zoneTail)
+    end
+    return ("|cff88a2bcRolling...|r%s%s"):format(myPart, zoneTail)
+  end
+  local winnerName = rec.winner
+  local wCol = Chat.ColorForRoll(colorByKey, winnerName, false)
+  local paren = Chat.FormatParen(rec.winnerChoice, rec.winnerRoll, true)
+  return ("%s%s|r%s%s%s"):format(wCol, winnerName, paren, myPart, zoneTail)
 end
 
 local function GetDisplayData(rec)
   local key = rec.key
   local n = #rec.rolls
+  local needN = #OtherNeeders(rec)
   local cached = key and displayCache[key] or nil
-  if cached and cached.n == n and cached.winner == rec.winner and cached.wRoll == rec.winnerRoll
-      and cached.myChoice == rec.myChoice and cached.myRoll == rec.myRoll and cached.allPassed == rec.allPassed then
+  if cached and cached.n == n and cached.needN == needN and cached.winner == rec.winner and cached.wRoll == rec.winnerRoll
+      and cached.myChoice == rec.myChoice and cached.myRoll == rec.myRoll
+      and cached.allPassed == rec.allPassed and cached.resolved == rec.resolved and cached.zone == rec.zone then
     return cached.buckets, cached.colorByKey, cached.subline
   end
   local Chat = Helper.LootRollChat
@@ -817,17 +1057,64 @@ local function GetDisplayData(rec)
   if key then
     displayCache[key] = {
       n = n,
+      needN = needN,
       winner = rec.winner,
       wRoll = rec.winnerRoll,
       myChoice = rec.myChoice,
       myRoll = rec.myRoll,
       allPassed = rec.allPassed,
+      resolved = rec.resolved,
+      zone = rec.zone,
       buckets = buckets,
       colorByKey = colorByKey,
       subline = subline,
     }
   end
   return buckets, colorByKey, subline
+end
+
+local function ShowItemTooltip(owner, rec, tipAnchor)
+  if not (owner and rec and GameTooltip and type(GameTooltip.SetOwner) == "function") then return end
+  pcall(GameTooltip.SetOwner, GameTooltip, owner, tipAnchor or "ANCHOR_RIGHT")
+  if type(GameTooltip.ClearLines) == "function" then
+    pcall(GameTooltip.ClearLines, GameTooltip)
+  end
+  local loaded = false
+  local payload
+  if type(rec.link) == "string" and rec.link ~= "" then
+    payload = rec.link:match("|H(item:[^|]+)|h") or (rec.link:find("item:%d+", 1) and rec.link) or nil
+  end
+  if payload and type(GameTooltip.SetHyperlink) == "function" then
+    local ok = pcall(GameTooltip.SetHyperlink, GameTooltip, payload)
+    if ok then
+      local n = type(GameTooltip.NumLines) == "function" and (tonumber(Read(GameTooltip.NumLines, GameTooltip)) or 0) or 1
+      loaded = n > 0
+    end
+  end
+  if not loaded and type(rec.itemID) == "number" and rec.itemID > 0 and type(GameTooltip.SetItemByID) == "function" then
+    local ok = pcall(GameTooltip.SetItemByID, GameTooltip, rec.itemID)
+    if ok then
+      local n = type(GameTooltip.NumLines) == "function" and (tonumber(Read(GameTooltip.NumLines, GameTooltip)) or 0) or 1
+      loaded = n > 0
+    end
+  end
+  if not loaded then
+    local qr, qg, qb = 1, 1, 1
+    if Helper.LootRollChat and Helper.LootRollChat.ItemQualityRGB then
+      qr, qg, qb = Helper.LootRollChat.ItemQualityRGB(rec.link, rec.quality)
+    end
+    pcall(GameTooltip.SetText, GameTooltip, rec.name or "Item", qr, qg, qb)
+  end
+  if type(GameTooltip.Show) == "function" then
+    pcall(GameTooltip.Show, GameTooltip)
+  end
+end
+
+local function HideItemTooltip(owner)
+  if not (owner and GameTooltip and type(GameTooltip.Hide) == "function") then return end
+  if type(GameTooltip.IsOwned) ~= "function" or Read(GameTooltip.IsOwned, GameTooltip, owner) == true then
+    pcall(GameTooltip.Hide, GameTooltip)
+  end
 end
 
 local function EnsureCard(idx)
@@ -841,9 +1128,12 @@ local function EnsureCard(idx)
   local bdCol = (W and W.colors.border) or { 1, 1, 1, 0.10 }
   card.bg, card.border = ApplySurface(card, "md", bgCol, bdCol)
 
-  card.iconBorder = CreateFrame("Frame", nil, card)
+  card.iconBorder = CreateFrame("Button", nil, card)
   card.iconBorder:SetSize(32, 32)
   card.iconBorder:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -9)
+  card.iconBorder:SetFrameLevel((card:GetFrameLevel() or 0) + 1)
+  card.iconBorder:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  card.iconBorder:EnableMouse(true)
   card.iconBorder.bg = card.iconBorder:CreateTexture(nil, "BACKGROUND")
   card.iconBorder.bg:SetAllPoints()
   if card.iconBorder.bg.SetColorTexture then card.iconBorder.bg:SetColorTexture(0.22, 0.26, 0.32, 1) end
@@ -852,6 +1142,21 @@ local function EnsureCard(idx)
   card.iconTex:SetSize(30, 30)
   card.iconTex:SetPoint("CENTER", card.iconBorder, "CENTER", 0, 0)
   if card.iconTex.SetTexCoord then card.iconTex:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
+
+  card.iconBorder:SetScript("OnEnter", function(self)
+    local W2 = Helper.Widgets
+    SetTexColor(card.bg, (W2 and W2.colors.cardHover) or COL_CARD_HOVER_FALLBACK)
+    ShowItemTooltip(self, card.rec, TooltipAnchorForEdge(Drawer.GetEdge()))
+  end)
+  card.iconBorder:SetScript("OnLeave", function(self)
+    local W2 = Helper.Widgets
+    SetTexColor(card.bg, (W2 and W2.colors.card) or COL_CARD_BG_FALLBACK)
+    HideItemTooltip(self)
+  end)
+  card.iconBorder:SetScript("OnClick", function(_, button)
+    local fn = card:GetScript("OnClick")
+    if fn then fn(card, button) end
+  end)
 
   card.chevTex = MakeGlyph(card, "icon_chevron.png", 10, { 0.40, 0.78, 1.0, 0.9 })
   card.chevTex:SetPoint("TOPRIGHT", card, "TOPRIGHT", -8, -19)
@@ -916,7 +1221,7 @@ local function EnsureCard(idx)
         self.rec,
         self,
         TooltipAnchorForEdge(Drawer.GetEdge()),
-        "Click to expand · Shift-click link · Right-click auto-rule"
+        self.canExpand and CARD_HINTS or CARD_HINTS_COMPACT
       )
     end
   end)
@@ -1028,6 +1333,7 @@ local function ApplyEdgeGeometry()
   else
     drawer:SetPoint("BOTTOM", anchor, "TOP", 0, 6)
   end
+  if AnchorToastStack then AnchorToastStack(edge) end
 
   local innerW = w - 20
   local pillW = math.floor((innerW - 16) / 5)
@@ -1048,7 +1354,7 @@ local function ApplyEdgeGeometry()
   end
 end
 
-local function RenderAll()
+RenderAll = function()
   if not (anchor and drawer) then return end
   local all = BuildRunRecords()
   local counts = scratchCounts
@@ -1311,7 +1617,7 @@ local function WireHandleScripts(btn)
   end)
 end
 
-local function EnsureUI()
+EnsureUI = function()
   if anchor then return anchor end
   local W = Helper.Widgets
   local edge = Drawer.GetEdge()
@@ -1546,6 +1852,468 @@ local function EnsureUI()
   return anchor
 end
 
+-- Ghost Peek Toast notifications (translucent, hover-to-pause, auto-fade, zero idle OnUpdate) ------------
+
+AnchorToastStack = function(edge)
+  if not (toastStack and anchor) then return end
+  toastStack:ClearAllPoints()
+  if edge == "left" then
+    toastStack:SetPoint("LEFT", anchor, "RIGHT", 6, 0)
+  elseif edge == "right" then
+    toastStack:SetPoint("RIGHT", anchor, "LEFT", -6, 0)
+  elseif edge == "top" then
+    toastStack:SetPoint("TOP", anchor, "BOTTOM", 0, -6)
+  else
+    toastStack:SetPoint("BOTTOM", anchor, "TOP", 0, 6)
+  end
+end
+
+local function EnsureToastUI()
+  if toastStack then return toastStack end
+  EnsureUI()
+  toastStack = CreateFrame("Frame", "ReadyToWorkLootRollToastStack", anchor)
+  toastStack:SetFrameStrata("MEDIUM")
+  toastStack:SetFrameLevel(anchor:GetFrameLevel() + 1)
+  toastStack:EnableMouse(false)
+  toastStack:SetSize(TOAST_W, TOAST_H)
+  AnchorToastStack(Drawer.GetEdge())
+  toastStack:Hide()
+  return toastStack
+end
+
+local function AccentColorForRec(rec)
+  if rec.winnerIsMe then return COL_TOAST_WIN_ACCENT end
+  if rec.allPassed then return COL_TOAST_PASS_ACCENT end
+  if rec.winnerChoice == "greed" then return COL_TOAST_GREED_ACCENT end
+  return COL_TOAST_NEED_ACCENT
+end
+
+local function EnsureToastCard(idx)
+  local card = toastPool[idx]
+  if card then return card end
+  EnsureToastUI()
+  card = CreateFrame("Button", nil, toastStack)
+  card:SetSize(TOAST_W, TOAST_H)
+  card:RegisterForClicks("LeftButtonUp", "RightButtonUp", "MiddleButtonUp")
+  card:EnableMouse(true)
+  card.bg, card.border = ApplySurface(card, "md", COL_TOAST_BG, COL_TOAST_BORDER)
+
+  card.accentBar = card:CreateTexture(nil, "ARTWORK")
+  card.accentBar:SetPoint("TOPLEFT", card, "TOPLEFT", 1, -5)
+  card.accentBar:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", 1, 5)
+  card.accentBar:SetWidth(3)
+  if card.accentBar.SetColorTexture then
+    card.accentBar:SetColorTexture(0.22, 0.88, 0.62, 0.95)
+  end
+
+  card.iconBorder = CreateFrame("Button", nil, card)
+  card.iconBorder:SetSize(30, 30)
+  card.iconBorder:SetPoint("LEFT", card, "LEFT", 9, 0)
+  card.iconBorder:SetFrameLevel((card:GetFrameLevel() or 0) + 1)
+  card.iconBorder:RegisterForClicks("LeftButtonUp", "RightButtonUp", "MiddleButtonUp")
+  card.iconBorder:EnableMouse(true)
+  card.iconBorder.bg = card.iconBorder:CreateTexture(nil, "BACKGROUND")
+  card.iconBorder.bg:SetAllPoints()
+  if card.iconBorder.bg.SetColorTexture then card.iconBorder.bg:SetColorTexture(0.24, 0.66, 1.0, 0.85) end
+
+  card.iconTex = card.iconBorder:CreateTexture(nil, "ARTWORK")
+  card.iconTex:SetSize(26, 26)
+  card.iconTex:SetPoint("CENTER", card.iconBorder, "CENTER", 0, 0)
+  if card.iconTex.SetTexCoord then card.iconTex:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
+
+  card.iconBorder:SetScript("OnEnter", function(self)
+    if not self._hovered then
+      self._hovered = true
+      toastHoverCount = toastHoverCount + 1
+    end
+    card:SetAlpha(TOAST_HOVER_ALPHA)
+    local entry = card._toastEntry
+    local hold = (entry and entry.holdSec) or TOAST_HOLD_SEC
+    if entry and entry.elapsed > hold then
+      entry.elapsed = hold
+    end
+    ShowItemTooltip(self, card.rec, TooltipAnchorForEdge(Drawer.GetEdge()))
+  end)
+  card.iconBorder:SetScript("OnLeave", function(self)
+    if self._hovered then
+      self._hovered = nil
+      toastHoverCount = math.max(0, toastHoverCount - 1)
+    end
+    if not card._hovered then
+      card:SetAlpha(TOAST_REST_ALPHA)
+    end
+    HideItemTooltip(self)
+  end)
+  card.iconBorder:SetScript("OnHide", function(self)
+    if self._hovered then
+      self._hovered = nil
+      toastHoverCount = math.max(0, toastHoverCount - 1)
+    end
+  end)
+  card.iconBorder:SetScript("OnClick", function(_, button)
+    local fn = card:GetScript("OnClick")
+    if fn then fn(card, button) end
+  end)
+
+  card.nameFS = MakeFont(card, "small")
+  card.nameFS:SetPoint("TOPLEFT", card, "TOPLEFT", 46, -7)
+  card.nameFS:SetPoint("TOPRIGHT", card, "TOPRIGHT", -10, -7)
+  card.nameFS:SetHeight(15)
+  card.nameFS:SetJustifyH("LEFT")
+  if card.nameFS.SetWordWrap then card.nameFS:SetWordWrap(false) end
+
+  card.needPill = CreateFrame("Frame", nil, card)
+  card.needPill:SetSize(54, 15)
+  card.needPill:SetPoint("TOPRIGHT", card, "TOPRIGHT", -8, -7)
+  card.needPill.bg, card.needPill.border = ApplySurface(card.needPill, "pill", COL_TOAST_NEED_PILL_BG, COL_TOAST_NEED_PILL_BD)
+  card.needPill.text = MakeFont(card.needPill, "micro")
+  card.needPill.text:SetAllPoints(card.needPill)
+  card.needPill.text:SetJustifyH("CENTER")
+  card.needPill.text:SetTextColor(1.0, 0.59, 0.35, 1)
+  card.needPill.text:SetText("NEED")
+  card.needPill:Hide()
+
+  card.subFS = MakeFont(card, "micro")
+  card.subFS:SetPoint("TOPLEFT", card, "TOPLEFT", 46, -24)
+  card.subFS:SetPoint("TOPRIGHT", card, "TOPRIGHT", -10, -24)
+  card.subFS:SetHeight(14)
+  card.subFS:SetJustifyH("LEFT")
+  if card.subFS.SetWordWrap then card.subFS:SetWordWrap(false) end
+
+  card.fadeBar = card:CreateTexture(nil, "ARTWORK")
+  card.fadeBar:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", 6, 2)
+  card.fadeBar:SetSize(TOAST_W - 12, 2)
+  if card.fadeBar.SetColorTexture then
+    card.fadeBar:SetColorTexture(0.22, 0.88, 0.62, 0.72)
+  end
+
+  card:SetScript("OnEnter", function(self)
+    if not self._hovered then
+      self._hovered = true
+      toastHoverCount = toastHoverCount + 1
+    end
+    self:SetAlpha(TOAST_HOVER_ALPHA)
+    local entry = self._toastEntry
+    local hold = (entry and entry.holdSec) or TOAST_HOLD_SEC
+    if entry and entry.elapsed > hold then
+      entry.elapsed = hold
+    end
+    if self.rec and Helper.LootRollChat and Helper.LootRollChat.PopulateHoverTooltip then
+      Helper.LootRollChat.PopulateHoverTooltip(
+        self.rec,
+        self,
+        TooltipAnchorForEdge(Drawer.GetEdge()),
+        TOAST_HINTS
+      )
+    end
+  end)
+
+  card:SetScript("OnLeave", function(self)
+    if self._hovered then
+      self._hovered = nil
+      toastHoverCount = math.max(0, toastHoverCount - 1)
+    end
+    self:SetAlpha(TOAST_REST_ALPHA)
+    if Helper.LootRollChat and Helper.LootRollChat.HideHoverTooltip then
+      Helper.LootRollChat.HideHoverTooltip(self)
+    end
+  end)
+
+  card:SetScript("OnHide", function(self)
+    if self._hovered then
+      self._hovered = nil
+      toastHoverCount = math.max(0, toastHoverCount - 1)
+    end
+  end)
+
+  card:SetScript("OnClick", function(self, button)
+    local rec = self.rec
+    if not rec then return end
+    if button == "MiddleButton" then
+      if self._hovered then
+        self._hovered = nil
+        toastHoverCount = math.max(0, toastHoverCount - 1)
+      end
+      if self.iconBorder and self.iconBorder._hovered then
+        self.iconBorder._hovered = nil
+        toastHoverCount = math.max(0, toastHoverCount - 1)
+      end
+      if Helper.LootRollChat and Helper.LootRollChat.HideHoverTooltip then
+        Helper.LootRollChat.HideHoverTooltip(self)
+      end
+      if self.iconBorder then HideItemTooltip(self.iconBorder) end
+      for i = #ghostToasts, 1, -1 do
+        if ghostToasts[i] == self._toastEntry then
+          table.remove(ghostToasts, i)
+          break
+        end
+      end
+      if #ghostToasts == 0 then
+        ClearGhostToasts()
+      else
+        RenderGhostToasts()
+      end
+      return
+    end
+    if button == "RightButton" then
+      OpenCardMenu(self, rec, true)
+      return
+    end
+    if button == "LeftButton" then
+      if type(IsShiftKeyDown) == "function" and IsShiftKeyDown() and type(rec.link) == "string" and rec.link ~= "" then
+        InsertChatLink(rec.link)
+        return
+      end
+      local Chat = Helper.LootRollChat
+      local canExp
+      if Chat and Chat.CountParticipants and Chat.HasExpandableDetails then
+        canExp = Chat.HasExpandableDetails(rec, Chat.CountParticipants(rec)) == true
+      else
+        canExp = (not rec.allPassed) and (#(rec.rolls or {}) > 1)
+      end
+      ClearGhostToasts()
+      activeFilter = "all"
+      scrollOffset = 0
+      if canExp then
+        expandedKeys[rec.key] = true
+        local all = BuildRunRecords()
+        for i = 1, #all do
+          if SameDrop(all[i], rec) then
+            expandedKeys[all[i].key] = true
+            break
+          end
+        end
+      end
+      Drawer.SetTucked(false)
+    end
+  end)
+
+  card:Hide()
+  toastPool[idx] = card
+  return card
+end
+
+ClearGhostToasts = function()
+  for i = #ghostToasts, 1, -1 do ghostToasts[i] = nil end
+  toastHoverCount = 0
+  toastPreviewActive = false
+  if activeMenuOwnerIsToast then CloseActiveMenu() end
+  for i = 1, #toastPool do
+    if Helper.LootRollChat and Helper.LootRollChat.HideHoverTooltip then
+      Helper.LootRollChat.HideHoverTooltip(toastPool[i])
+    end
+    if toastPool[i].iconBorder then
+      HideItemTooltip(toastPool[i].iconBorder)
+      toastPool[i].iconBorder._hovered = nil
+    end
+    toastPool[i].rec = nil
+    toastPool[i]._toastEntry = nil
+    toastPool[i]._hovered = nil
+    toastPool[i]:Hide()
+  end
+  if toastStack then
+    toastStack:SetScript("OnUpdate", nil)
+    toastStack:Hide()
+  end
+  if anchor and not Drawer.IsEnabled() and not demoRecords then
+    anchor:Hide()
+  end
+end
+
+local function OnToastUpdate(_, dt)
+  if not tucked or (not Drawer.IsEnabled() and not toastPreviewActive) or #ghostToasts == 0 then
+    ClearGhostToasts()
+    return
+  end
+  local step = math.min(0.1, math.max(0, tonumber(dt) or 0))
+  local paused = (toastHoverCount > 0) or (activeMenu ~= nil and activeMenuOwnerIsToast)
+  if paused then
+    for i = 1, #ghostToasts do
+      local card = toastPool[i]
+      if card and card:IsShown() then
+        card:SetAlpha(card._hovered and TOAST_HOVER_ALPHA or TOAST_REST_ALPHA)
+      end
+    end
+    return
+  end
+  local removed = false
+  local maxBarW = TOAST_W - 12
+  for i = #ghostToasts, 1, -1 do
+    local entry = ghostToasts[i]
+    local hold = entry.holdSec or TOAST_HOLD_SEC
+    entry.elapsed = entry.elapsed + step
+    if entry.elapsed >= (hold + TOAST_FADE_SEC) then
+      table.remove(ghostToasts, i)
+      removed = true
+    else
+      local card = toastPool[i]
+      if card and card:IsShown() then
+        if entry.elapsed <= hold then
+          card:SetAlpha(TOAST_REST_ALPHA)
+          local frac = 1 - (entry.elapsed / hold)
+          local bw = math.max(1, math.floor(maxBarW * frac + 0.5))
+          card.fadeBar:SetWidth(bw)
+          card.fadeBar:Show()
+        else
+          local fadeFrac = 1 - ((entry.elapsed - hold) / TOAST_FADE_SEC)
+          card:SetAlpha(math.max(0, TOAST_REST_ALPHA * fadeFrac))
+          card.fadeBar:Hide()
+        end
+      end
+    end
+  end
+  if removed then
+    if #ghostToasts == 0 then
+      ClearGhostToasts()
+    else
+      RenderGhostToasts()
+    end
+  end
+end
+
+RenderGhostToasts = function()
+  local count = #ghostToasts
+  if count == 0 then
+    ClearGhostToasts()
+    return
+  end
+  EnsureToastUI()
+  local edge = Drawer.GetEdge()
+  local stackH = count * TOAST_H + (count - 1) * TOAST_GAP
+  toastStack:SetSize(TOAST_W, stackH)
+  AnchorToastStack(edge)
+
+  local Chat = Helper.LootRollChat
+  local maxBarW = TOAST_W - 12
+  for i = 1, count do
+    local entry = ghostToasts[i]
+    local rec = entry.rec
+    local card = EnsureToastCard(i)
+    card.rec = rec
+    card._toastEntry = entry
+
+    card:ClearAllPoints()
+    if edge == "bottom" then
+      card:SetPoint("BOTTOMLEFT", toastStack, "BOTTOMLEFT", 0, (i - 1) * (TOAST_H + TOAST_GAP))
+    else
+      card:SetPoint("TOPLEFT", toastStack, "TOPLEFT", 0, -((i - 1) * (TOAST_H + TOAST_GAP)))
+    end
+
+    local qr, qg, qb = 1, 1, 1
+    if Chat and Chat.ItemQualityRGB then
+      qr, qg, qb = Chat.ItemQualityRGB(rec.link, rec.quality)
+    end
+    if card.iconBorder.bg.SetColorTexture then
+      card.iconBorder.bg:SetColorTexture(qr, qg, qb, 0.85)
+    end
+    card.iconTex:SetTexture(ResolveIcon(rec))
+    card.nameFS:SetText(rec.name or "Item")
+    card.nameFS:SetTextColor(qr, qg, qb, 1)
+
+    local _, _, subline = GetDisplayData(rec)
+    card.subFS:SetText(subline or "")
+
+    local isNeed = IsNeedAlertRec(rec)
+    local needers = isNeed and OtherNeeders(rec) or nil
+    local hold = isNeed and TOAST_NEED_HOLD_SEC or TOAST_HOLD_SEC
+    entry.holdSec = hold
+
+    local nameRight = isNeed and -66 or -10
+    if card._nameRight ~= nameRight then
+      card._nameRight = nameRight
+      card.nameFS:ClearAllPoints()
+      card.nameFS:SetPoint("TOPLEFT", card, "TOPLEFT", 46, -7)
+      card.nameFS:SetPoint("TOPRIGHT", card, "TOPRIGHT", nameRight, -7)
+      card.nameFS:SetHeight(15)
+    end
+    if isNeed then
+      card.needPill.text:SetText((needers and #needers > 1) and ("NEED x" .. #needers) or "NEED")
+      card.needPill:Show()
+    else
+      card.needPill:Hide()
+    end
+
+    local acc = isNeed and COL_TOAST_NEED_ALERT_ACCENT or AccentColorForRec(rec)
+    if card.accentBar.SetColorTexture then
+      card.accentBar:SetColorTexture(acc[1], acc[2], acc[3], acc[4] or 1)
+    end
+    if card.fadeBar.SetColorTexture then
+      card.fadeBar:SetColorTexture(acc[1], acc[2], acc[3], isNeed and 0.80 or 0.65)
+    end
+    local bdCol = isNeed and COL_TOAST_NEED_ALERT_BORDER or (rec.winnerIsMe and COL_BORDER_WIN or COL_TOAST_BORDER)
+    SetTexColor(card.border, bdCol)
+
+    if entry.elapsed <= hold then
+      local frac = 1 - (entry.elapsed / hold)
+      card.fadeBar:SetWidth(math.max(1, math.floor(maxBarW * frac + 0.5)))
+      card.fadeBar:Show()
+      card:SetAlpha(card._hovered and TOAST_HOVER_ALPHA or TOAST_REST_ALPHA)
+    else
+      local fadeFrac = 1 - ((entry.elapsed - hold) / TOAST_FADE_SEC)
+      card.fadeBar:Hide()
+      card:SetAlpha(card._hovered and TOAST_HOVER_ALPHA or math.max(0, TOAST_REST_ALPHA * fadeFrac))
+    end
+    card:Show()
+  end
+
+  for i = count + 1, #toastPool do
+    toastPool[i].rec = nil
+    toastPool[i]._toastEntry = nil
+    toastPool[i]._hovered = nil
+    toastPool[i]:Hide()
+  end
+
+  toastStack:Show()
+  toastStack:SetScript("OnUpdate", OnToastUpdate)
+end
+
+PushGhostToast = function(rawRec, forceShow)
+  if type(rawRec) ~= "table" then return false end
+  if not forceShow then
+    if not Drawer.IsEnabled() or not tucked or GetOnLootMode() ~= "toast" then return false end
+  end
+  EnsureUI()
+  EnsureToastUI()
+  anchor:Show()
+  toastSeq = toastSeq + 1
+  local norm = NormalizeRecord(rawRec, "toast", toastSeq)
+  if not norm then return false end
+
+  local existingIdx
+  for i = 1, #ghostToasts do
+    local ex = ghostToasts[i]
+    if SameDrop(ex.rec, norm)
+        or (ex.rec.itemID and norm.itemID and ex.rec.itemID == norm.itemID and ex.elapsed <= 3.0) then
+      existingIdx = i
+      break
+    end
+  end
+
+  if existingIdx then
+    local ex = table.remove(ghostToasts, existingIdx)
+    MergeDrop(ex.rec, norm)
+    if norm.zone and not ex.rec.zone then ex.rec.zone = norm.zone end
+    if norm.isWorld then ex.rec.isWorld = true end
+    if norm.resolved then ex.rec.needAlert = nil end
+    displayCache[ex.rec.key] = nil
+    ex.elapsed = 0
+    ex.holdSec = IsNeedAlertRec(ex.rec) and TOAST_NEED_HOLD_SEC or TOAST_HOLD_SEC
+    table.insert(ghostToasts, 1, ex)
+  else
+    table.insert(ghostToasts, 1, {
+      rec = norm,
+      elapsed = 0,
+      holdSec = IsNeedAlertRec(norm) and TOAST_NEED_HOLD_SEC or TOAST_HOLD_SEC,
+    })
+    while #ghostToasts > TOAST_MAX do
+      table.remove(ghostToasts)
+    end
+  end
+
+  RenderGhostToasts()
+  return true
+end
+
 -- Public API ----------------------------------------------------------------------------------------------
 
 function Drawer.IsEnabled()
@@ -1569,6 +2337,7 @@ function Drawer.SetTucked(wantTucked)
   tucked = nextTucked
   if not tucked then
     unreadCount = 0
+    ClearGhostToasts()
   end
   if Drawer.IsEnabled() or demoRecords then
     EnsureUI()
@@ -1601,6 +2370,7 @@ function Drawer.SetEdge(edge, keepPos)
       anchor:SetPoint(def[1], UIParent, def[2], def[3], def[4])
     end
     RenderAll()
+    if #ghostToasts > 0 then RenderGhostToasts() end
   end
   if Helper.RefreshSettings then Helper.RefreshSettings("lootRoll") end
 end
@@ -1638,9 +2408,30 @@ function Drawer.SelectRun(runKey)
   if anchor then RenderAll() end
 end
 
-function Drawer.SetAutoExpand(on)
-  if settings then settings.drawerAutoExpand = (on ~= false) end
+function Drawer.GetOnLootMode()
+  return GetOnLootMode()
+end
+
+function Drawer.SetOnLootMode(mode)
+  local norm = NormalizeOnLootMode(mode) or "toast"
+  if settings then
+    settings.drawerOnLoot = norm
+    settings.drawerAutoExpand = (norm == "expand")
+  end
+  if norm ~= "toast" then
+    ClearGhostToasts()
+  end
   if Helper.RefreshSettings then Helper.RefreshSettings("lootRoll") end
+end
+
+function Drawer.SetAutoExpand(on)
+  if type(on) == "string" then
+    Drawer.SetOnLootMode(on)
+  elseif on == false then
+    Drawer.SetOnLootMode("badge")
+  else
+    Drawer.SetOnLootMode("expand")
+  end
 end
 
 function Drawer.SetPinned(on)
@@ -1667,7 +2458,7 @@ function Drawer.Refresh()
   RenderAll()
 end
 
-function Drawer.OnLootEvent(isNewDrop)
+function Drawer.OnLootEvent(isNewDrop, rawRec)
   if not Drawer.IsEnabled() then return end
   displayCache = {}
   if isNewDrop then
@@ -1677,9 +2468,18 @@ function Drawer.OnLootEvent(isNewDrop)
     end
     scrollOffset = 0
     if tucked then
-      if settings.drawerAutoExpand ~= false then
+      local mode = GetOnLootMode()
+      if mode == "expand" then
         tucked = false
         unreadCount = 0
+        ClearGhostToasts()
+      elseif mode == "toast" then
+        unreadCount = unreadCount + 1
+        if type(rawRec) == "table" then
+          PushGhostToast(rawRec)
+        else
+          pendingToastRec = true
+        end
       else
         unreadCount = unreadCount + 1
       end
@@ -1689,10 +2489,16 @@ function Drawer.OnLootEvent(isNewDrop)
   refreshPending = true
   local function flush()
     refreshPending = false
+    local wantFallbackToast = pendingToastRec
+    pendingToastRec = nil
     if Drawer.IsEnabled() then
       EnsureUI()
       anchor:Show()
       RenderAll()
+      if wantFallbackToast and tucked and GetOnLootMode() == "toast" then
+        local latest = BuildRunRecords()[1]
+        if latest then PushGhostToast(latest) end
+      end
     end
   end
   if C_Timer and type(C_Timer.After) == "function" then
@@ -1702,9 +2508,92 @@ function Drawer.OnLootEvent(isNewDrop)
   end
 end
 
+function Drawer.OnNeedAlert(rawRec, neederName)
+  if not Drawer.IsEnabled() or type(rawRec) ~= "table" then return end
+  if type(neederName) == "string" and Helper.LootRollChat and Helper.LootRollChat.SamePlayer then
+    local me = (Helper.PlayerFullName and Plain(Helper.PlayerFullName())) or Read(UnitName, "player")
+    if me and Helper.LootRollChat.SamePlayer(neederName, me) then return end
+  end
+  displayCache = {}
+  local itemID = rawRec.itemID or (type(rawRec.link) == "string" and tonumber(rawRec.link:match("item:(%d+)")))
+  local cardOpen = Helper.LootRoll and type(Helper.LootRoll.HasPendingVisibleRoll) == "function"
+    and Helper.LootRoll.HasPendingVisibleRoll(itemID, rawRec.rollID) == true
+  if tucked then
+    if not cardOpen and GetOnLootMode() == "toast" then
+      PushGhostToast(rawRec)
+    end
+  else
+    Drawer.OnLootEvent(false)
+  end
+end
+
+function Drawer.PushGhostToast(rec)
+  return PushGhostToast(rec, false)
+end
+
+function Drawer.DismissGhostToasts()
+  ClearGhostToasts()
+end
+
+function Drawer.TestGhostToast()
+  tucked = true
+  EnsureUI()
+  if Helper.Frames and Helper.Frames.SetMovableActive and Drawer.IsEnabled() then
+    Helper.Frames.SetMovableActive("lootRollDrawer", true)
+  end
+  ClearGhostToasts()
+  toastPreviewActive = true
+  anchor:Show()
+  RenderAll()
+  local player = (Helper.PlayerFullName and Plain(Helper.PlayerFullName()))
+    or Read(UnitName, "player") or "You"
+  PushGhostToast({
+    key = "toastdemo:cruel_barb",
+    itemID = 5191,
+    link = "|cff0070dd|Hitem:5191::::::::60:::::::|h[Cruel Barb]|h|r",
+    name = "Cruel Barb",
+    icon = "Interface\\Icons\\INV_Sword_04",
+    quality = 3,
+    winner = "Tank Guy",
+    winnerIsMe = false,
+    winnerChoice = "need",
+    winnerRoll = 87,
+    myChoice = "need",
+    myRoll = 42,
+    resolved = true,
+    rolls = {
+      { name = "Tank Guy", choice = "need", roll = 87, classFile = "WARRIOR" },
+      { name = player, choice = "need", roll = 42, isMe = true },
+      { name = "Healer Pal", choice = "greed", roll = 91, classFile = "PALADIN" },
+    },
+  }, true)
+  PushGhostToast({
+    key = "toastdemo:elven_ring",
+    itemID = 18500,
+    link = "|cff0070dd|Hitem:18500::::::::60:::::::|h[Tarnished Elven Ring]|h|r",
+    name = "Tarnished Elven Ring",
+    icon = "Interface\\Icons\\INV_Jewelry_Ring_03",
+    quality = 3,
+    winner = player,
+    winnerIsMe = true,
+    winnerChoice = "need",
+    winnerRoll = 94,
+    myChoice = "need",
+    myRoll = 94,
+    resolved = true,
+    rolls = {
+      { name = player, choice = "need", roll = 94, isMe = true },
+      { name = "Aldrassil Bowman", choice = "need", roll = 68, classFile = "HUNTER" },
+      { name = "Brother Talmage", choice = "greed", roll = 55, classFile = "PRIEST" },
+    },
+  }, true)
+  return #ghostToasts
+end
+
 function Drawer.Apply(changed)
   if not settings then return end
   if not Drawer.IsEnabled() then
+    ClearGhostToasts()
     CloseActiveMenu()
     if anchor then
       drawer:Hide()
@@ -1900,6 +2789,8 @@ function Drawer.GetFrames()
     sideHandle = sideHandle,
     edgeBar = edgeBar,
     drawer = drawer,
+    toastStack = toastStack,
+    toasts = toastPool,
     header = hdr,
     runBtn = runBtn,
     pinBtn = pinBtn,
@@ -1920,21 +2811,26 @@ function Drawer.GetState()
     tucked = tucked,
     edge = Drawer.GetEdge(),
     width = Drawer.GetWidth(),
+    onLootMode = GetOnLootMode(),
     filter = activeFilter,
     run = selectedRun,
     scrollOffset = scrollOffset,
     unreadCount = unreadCount,
+    ghostToastCount = #ghostToasts,
+    toastOnUpdateActive = (toastStack ~= nil and toastStack:GetScript("OnUpdate") ~= nil),
     dragMoved = dragMoved,
   }
 end
 
 function Drawer.ResetForTests()
+  ClearGhostToasts()
   CloseActiveMenu()
   tucked = true
   activeFilter = "all"
   selectedRun = "live"
   scrollOffset = 0
   unreadCount = 0
+  pendingToastRec = nil
   expandedKeys = {}
   demoRecords = nil
   refreshPending = false
@@ -1950,15 +2846,45 @@ end
 
 -- Startup wiring ------------------------------------------------------------------------------------------
 
+local zoneSubscribed = false
+
 Helper.Feature(function()
   settings = Helper.db and Helper.db.lootRoll or nil
   if type(settings) ~= "table" then return end
 
   if not chatSubscribed and Helper.LootRollChat and Helper.LootRollChat.AddListener then
     chatSubscribed = true
-    Helper.LootRollChat.AddListener(function(_, kind)
-      Drawer.OnLootEvent(kind == "resolved" or kind == "sample")
+    Helper.LootRollChat.AddListener(function(rec, kind, extra)
+      if kind == "need" then
+        Drawer.OnNeedAlert(rec, extra)
+        return
+      end
+      if kind == "updated" and #ghostToasts > 0 and type(rec) == "table" then
+        local norm = NormalizeRecord(rec, "toast", toastSeq + 1)
+        if norm then
+          for i = 1, #ghostToasts do
+            local ex = ghostToasts[i]
+            if SameDrop(ex.rec, norm) or (ex.rec.itemID and norm.itemID and ex.rec.itemID == norm.itemID) then
+              MergeDrop(ex.rec, norm)
+              displayCache[ex.rec.key] = nil
+              RenderGhostToasts()
+              break
+            end
+          end
+        end
+      end
+      Drawer.OnLootEvent(kind == "resolved" or kind == "sample", rec)
     end)
+  end
+
+  if not zoneSubscribed and Helper.On then
+    zoneSubscribed = true
+    local function onZoneChange()
+      displayCache = {}
+      if Drawer.IsEnabled() then Drawer.Refresh() end
+    end
+    Helper.On("ZONE_CHANGED_NEW_AREA", onZoneChange)
+    Helper.On("PLAYER_ENTERING_WORLD", onZoneChange)
   end
 
   if Drawer.IsEnabled() then

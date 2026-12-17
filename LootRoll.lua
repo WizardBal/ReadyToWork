@@ -17,6 +17,7 @@ local CLICK_GRACE_SEC = 0.6
 local OUTSIDE_GRACE = 15 * 60
 local MAX_HISTORY_RUNS = 10
 local MAX_HISTORY_ITEMS = 200
+local MAX_WORLD_HISTORY_ITEMS = 50
 local CARD_GAP = 10
 local runSeq = 0
 
@@ -518,11 +519,86 @@ local function EnsureBlizzardHooks()
   end
 end
 
--- History management (scoped strictly to dungeons & raids) ------------------------------------------------
+-- History management (10 dungeon/raid runs + 50-roll World Loot history) ----------------------------------
 
-local function NotifyDrawer(isNewDrop)
+local SHORT_ZONE_NAMES = {
+  ["Eastern Plaguelands"] = "EPL",
+  ["Western Plaguelands"] = "WPL",
+  ["Stranglethorn Vale"] = "STV",
+  ["Hillsbrad Foothills"] = "Hillsbrad",
+  ["Alterac Mountains"] = "Alterac",
+  ["Arathi Highlands"] = "Arathi",
+  ["Blasted Lands"] = "Blasted Lands",
+  ["Burning Steppes"] = "Steppes",
+  ["Searing Gorge"] = "Searing Gorge",
+  ["Swamp of Sorrows"] = "SoS",
+  ["Deadwind Pass"] = "Deadwind",
+  ["Redridge Mountains"] = "Redridge",
+  ["Elwynn Forest"] = "Elwynn",
+  ["Stonetalon Mountains"] = "Stonetalon",
+  ["Thousand Needles"] = "1K Needles",
+  ["Dustwallow Marsh"] = "Dustwallow",
+  ["Un'Goro Crater"] = "Un'Goro",
+  ["The Barrens"] = "Barrens",
+  ["The Hinterlands"] = "Hinterlands",
+  ["Silverpine Forest"] = "Silverpine",
+  ["Tirisfal Glades"] = "Tirisfal",
+  ["Blackrock Mountain"] = "BRM",
+  ["Mount Hyjal"] = "Hyjal",
+  ["Caverns of Time"] = "CoT",
+  ["Alterac Valley"] = "AV",
+  ["Warsong Gulch"] = "WSG",
+  ["Arathi Basin"] = "AB",
+  ["Stormwind City"] = "Stormwind",
+  ["Thunder Bluff"] = "Thunder Bluff",
+  ["Mulgore"] = "Mulgore",
+  ["Durotar"] = "Durotar",
+  ["Dun Morogh"] = "Dun Morogh",
+  ["Loch Modan"] = "Loch Modan",
+  ["Wetlands"] = "Wetlands",
+  ["Duskwood"] = "Duskwood",
+  ["Westfall"] = "Westfall",
+  ["Badlands"] = "Badlands",
+  ["Teldrassil"] = "Teldrassil",
+  ["Darkshore"] = "Darkshore",
+  ["Ashenvale"] = "Ashenvale",
+  ["Felwood"] = "Felwood",
+  ["Moonglade"] = "Moonglade",
+  ["Winterspring"] = "Winterspring",
+  ["Azshara"] = "Azshara",
+  ["Desolace"] = "Desolace",
+  ["Feralas"] = "Feralas",
+  ["Tanaris"] = "Tanaris",
+  ["Silithus"] = "Silithus",
+}
+
+local function ShortZoneName(rawZone)
+  local z = Plain(rawZone)
+  if type(z) ~= "string" then return nil end
+  z = z:gsub("^%s+", ""):gsub("%s+$", "")
+  if z == "" then return nil end
+  return SHORT_ZONE_NAMES[z] or z
+end
+
+local function CurrentShortZone()
+  local z = Read(GetRealZoneText)
+  if type(z) ~= "string" or z == "" then
+    z = Read(_G.GetZoneText)
+  end
+  return ShortZoneName(z)
+end
+
+local RecordActiveVote
+
+local function NotifyDrawer(isNewDrop, entry)
   if Helper.LootRollDrawer and Helper.LootRollDrawer.OnLootEvent then
-    Helper.LootRollDrawer.OnLootEvent(isNewDrop == true)
+    Helper.LootRollDrawer.OnLootEvent(isNewDrop == true, entry)
+  end
+end
+
+local function NotifyDrawerNeed(entry, who)
+  if Helper.LootRollDrawer and Helper.LootRollDrawer.OnNeedAlert then
+    Helper.LootRollDrawer.OnNeedAlert(entry, who)
   end
 end
 
@@ -548,6 +624,7 @@ local function EnsureHistoryTable()
   local h = settings.history
   if type(h.items) ~= "table" then h.items = {} end
   if type(h.runs) ~= "table" then h.runs = {} end
+  if type(h.world) ~= "table" then h.world = {} end
   if #h.runs == 0 and type(h.dungeon) == "string" and h.dungeon ~= "" and #h.items > 0 then
     local id = h.runId or (tostring(h.startedAt or Now()) .. "-0")
     h.runId = id
@@ -593,12 +670,14 @@ local function ResetHistoryForInstance(instanceName, mapID)
   if not settings then return nil end
   local prev = EnsureHistoryTable()
   local runs = prev and type(prev.runs) == "table" and prev.runs or {}
+  local world = prev and type(prev.world) == "table" and prev.world or {}
   settings.history = {
     dungeon = instanceName,
     mapID = mapID or 0,
     startedAt = Now(),
     items = {},
     runs = runs,
+    world = world,
   }
   CoalesceSettingsRefresh()
   return settings.history
@@ -624,7 +703,45 @@ end
 
 local function RecordHistoryStart(roll)
   local inTracked, instanceName, mapID = InTrackedInstance()
-  if not inTracked then return nil end
+  if not inTracked then
+    local h = EnsureHistoryTable()
+    if not h then return nil end
+    local world = h.world
+    for i = #world, 1, -1 do
+      local existing = world[i]
+      if existing.rollID == roll.rollID then
+        existing.link = roll.link or existing.link
+        existing.name = roll.name or existing.name
+        existing.icon = roll.texture or existing.icon
+        existing.quality = roll.quality or existing.quality
+        existing.count = roll.count or existing.count
+        existing.bop = roll.bop
+        existing.zone = existing.zone or CurrentShortZone()
+        return existing
+      end
+    end
+    local entry = {
+      rollID = roll.rollID,
+      itemID = roll.itemID or ItemIDOf(roll.link),
+      link = roll.link,
+      name = roll.name,
+      icon = roll.texture,
+      quality = roll.quality,
+      count = roll.count,
+      bop = roll.bop == true,
+      at = Now(),
+      clockAt = Clock(),
+      isWorld = true,
+      zone = CurrentShortZone(),
+      rolls = {},
+    }
+    world[#world + 1] = entry
+    while #world > MAX_WORLD_HISTORY_ITEMS do
+      table.remove(world, 1)
+    end
+    CoalesceSettingsRefresh()
+    return entry
+  end
   local h = EnsureInstanceHistory(instanceName, mapID)
   if not h then return nil end
   for i = #h.items, 1, -1 do
@@ -649,6 +766,7 @@ local function RecordHistoryStart(roll)
     count = roll.count,
     bop = roll.bop == true,
     at = Now(),
+    clockAt = Clock(),
     rolls = {},
   }
   h.items[#h.items + 1] = entry
@@ -663,17 +781,20 @@ end
 local function FindHistoryByRollID(rollID)
   local h = EnsureHistoryTable()
   if not h then return nil end
-  for i = #h.items, 1, -1 do
-    if h.items[i].rollID == rollID then return h.items[i] end
+  local first, second = h.items, h.world
+  if not InTrackedInstance() then
+    first, second = h.world, h.items
+  end
+  for i = #first, 1, -1 do
+    if first[i].rollID == rollID then return first[i] end
+  end
+  for i = #second, 1, -1 do
+    if second[i].rollID == rollID then return second[i] end
   end
 end
 
-local function FindHistoryForChat(link, preferUnresolved, lootHistoryID)
-  local h = EnsureHistoryTable()
-  if not h or #h.items == 0 then return nil end
-  local key = Helper.ItemLinkKey and Helper.ItemLinkKey(link) or nil
-  local id = ItemIDOf(link)
-  if not key and not id then return nil end
+local function FindHistoryInList(list, key, id, preferUnresolved, lootHistoryID, allowLootUpgrade)
+  if type(list) ~= "table" or #list == 0 then return nil end
   local function matches(entry)
     if key and entry.link and Helper.ItemLinkKey and Helper.ItemLinkKey(entry.link) == key then
       return true
@@ -681,14 +802,14 @@ local function FindHistoryForChat(link, preferUnresolved, lootHistoryID)
     return id ~= nil and entry.itemID == id
   end
   if lootHistoryID then
-    for i = #h.items, 1, -1 do
-      local entry = h.items[i]
+    for i = #list, 1, -1 do
+      local entry = list[i]
       if entry.lootHistoryID == lootHistoryID and matches(entry) then return entry end
     end
   end
   if preferUnresolved ~= false then
-    for i = 1, #h.items do
-      local entry = h.items[i]
+    for i = 1, #list do
+      local entry = list[i]
       if not entry.resolved and matches(entry) and (not lootHistoryID or not entry.lootHistoryID) then
         if lootHistoryID then entry.lootHistoryID = lootHistoryID end
         return entry
@@ -696,12 +817,35 @@ local function FindHistoryForChat(link, preferUnresolved, lootHistoryID)
     end
   end
   local now = Now()
-  for i = #h.items, 1, -1 do
-    local entry = h.items[i]
+  if allowLootUpgrade then
+    for i = #list, 1, -1 do
+      local entry = list[i]
+      if entry.resolvedByLootItem == true and matches(entry) and (now - (entry.at or 0)) <= 150 then
+        if lootHistoryID and not entry.lootHistoryID then entry.lootHistoryID = lootHistoryID end
+        return entry
+      end
+    end
+  end
+  for i = #list, 1, -1 do
+    local entry = list[i]
     if matches(entry) and (now - (entry.at or 0)) <= 120 then
       return entry
     end
   end
+end
+
+local function FindHistoryForChat(link, preferUnresolved, lootHistoryID, allowLootUpgrade)
+  local h = EnsureHistoryTable()
+  if not h or (#h.items == 0 and #h.world == 0) then return nil end
+  local key = Helper.ItemLinkKey and Helper.ItemLinkKey(link) or nil
+  local id = ItemIDOf(link)
+  if not key and not id then return nil end
+  local first, second = h.items, h.world
+  if not InTrackedInstance() then
+    first, second = h.world, h.items
+  end
+  return FindHistoryInList(first, key, id, preferUnresolved, lootHistoryID, allowLootUpgrade)
+    or FindHistoryInList(second, key, id, preferUnresolved, lootHistoryID, allowLootUpgrade)
 end
 
 local function UpsertPartyRoll(entry, name, choice, rollNum, isSelf)
@@ -841,26 +985,44 @@ local function Patterns()
     deSelf = MakePattern(LootFormat(_G.LOOT_ROLL_DISENCHANT_SELF)),
     deOther = MakePattern(LootFormat(_G.LOOT_ROLL_DISENCHANT)),
     needOther = MakePattern(LootFormat(_G.LOOT_ROLL_NEED)),
+    needOtherOS = MakePattern(LootFormat(_G.LOOT_ROLL_NEED_OFF_SPEC)),
+    needOtherMS = MakePattern(LootFormat(_G.LOOT_ROLL_NEED_MAIN_SPEC)),
     greedOther = MakePattern(LootFormat(_G.LOOT_ROLL_GREED)),
     passOther = MakePattern(LootFormat(_G.LOOT_ROLL_PASSED)),
     rolledNeed = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_NEED)),
+    rolledNeedOS = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_NEED_OFF_SPEC)),
     rolledNeedBonus = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_NEED_ROLE_BONUS)),
     rolledGreed = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_GREED)),
     rolledDE = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_DE)),
     youWon = MakePattern(LootFormat(_G.LOOT_ROLL_YOU_WON)),
     won = MakePattern(LootFormat(_G.LOOT_ROLL_WON)),
     allPassed = MakePattern(LootFormat(_G.LOOT_ROLL_ALL_PASSED)),
+    lootSelf = MakePattern(_G.LOOT_ITEM_SELF),
+    lootSelfMulti = MakePattern(_G.LOOT_ITEM_SELF_MULTIPLE),
+    lootOther = MakePattern(_G.LOOT_ITEM),
+    lootOtherMulti = MakePattern(_G.LOOT_ITEM_MULTIPLE),
     reset = MakePattern(_G.INSTANCE_RESET_SUCCESS or "%s has been reset."),
     noSpam = {},
   }
-  for _, kind in ipairs({ "NEED", "GREED", "DE" }) do
+  local noSpamKinds = {
+    { "NEED", "need" },
+    { "NEED_MAIN_SPEC", "need" },
+    { "NEED_OFF_SPEC", "need" },
+    { "NEED_ROLE_BONUS", "need" },
+    { "GREED", "greed" },
+    { "DE", "disenchant" },
+    { "DISENCHANT", "disenchant" },
+    { "TRANSMOG", "transmog" },
+    { "TRANSMOGRIFICATION", "transmog" },
+  }
+  for _, pair in ipairs(noSpamKinds) do
     for _, who in ipairs({ "YOU_WON", "WON" }) do
-      local pat = MakePattern(LootFormat(_G["LOOT_ROLL_" .. who .. "_NO_SPAM_" .. kind]))
+      local pat = MakePattern(LootFormat(_G["LOOT_ROLL_" .. who .. "_NO_SPAM_" .. pair[1]]))
       if pat then
         patterns.noSpam[#patterns.noSpam + 1] = {
           p = pat,
           me = (who == "YOU_WON"),
-          kind = (kind == "DE") and "disenchant" or kind:lower(),
+          kind = pair[2],
         }
       end
     end
@@ -871,7 +1033,7 @@ end
 local function OnLootChat(text)
   if not settings or not settings.enabled then return end
   local h = EnsureHistoryTable()
-  if not h or #h.items == 0 then return end
+  if (not h or (#h.items == 0 and #h.world == 0)) and #activeRolls == 0 then return end
   text = Plain(text)
   if type(text) ~= "string" or text == "" then return end
   local p = Patterns()
@@ -882,7 +1044,7 @@ local function OnLootChat(text)
     if a then
       local link, num, name = ExtractRollArgs(a)
       if ns.me or not name then name = PlayerName() end
-      local entry = link and FindHistoryForChat(link, true, lhID)
+      local entry = link and FindHistoryForChat(link, true, lhID, true)
       if entry then
         UpsertPartyRoll(entry, name, ns.kind, num, ns.me)
         entry.winner = ns.me and PlayerName() or name
@@ -890,7 +1052,8 @@ local function OnLootChat(text)
         if num then entry.winnerRoll = num end
         entry.winnerChoice = ns.kind
         entry.resolved = true
-        NotifyDrawer(true)
+        entry.resolvedByLootItem = nil
+        NotifyDrawer(true, entry)
         CoalesceSettingsRefresh()
       end
       return
@@ -900,14 +1063,15 @@ local function OnLootChat(text)
   local a = MatchPattern(p.youWon, text)
   if a then
     local link = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true, lhID)
+    local entry = link and FindHistoryForChat(link, true, lhID, true)
     if entry then
       entry.winner = PlayerName()
       entry.winnerIsMe = true
       entry.winnerRoll = entry.myRoll or entry.winnerRoll
       entry.winnerChoice = entry.myChoice or entry.winnerChoice
       entry.resolved = true
-      NotifyDrawer(true)
+      entry.resolvedByLootItem = nil
+      NotifyDrawer(true, entry)
       CoalesceSettingsRefresh()
     end
     return
@@ -916,7 +1080,7 @@ local function OnLootChat(text)
   a = MatchPattern(p.won, text)
   if a then
     local link, _, name = ExtractRollArgs(a)
-    local entry = link and FindHistoryForChat(link, true, lhID)
+    local entry = link and FindHistoryForChat(link, true, lhID, true)
     if entry and name then
       entry.winner = IsMe(name) and PlayerName() or name
       entry.winnerIsMe = IsMe(name)
@@ -928,7 +1092,8 @@ local function OnLootChat(text)
         end
       end
       entry.resolved = true
-      NotifyDrawer(true)
+      entry.resolvedByLootItem = nil
+      NotifyDrawer(true, entry)
       CoalesceSettingsRefresh()
     end
     return
@@ -941,17 +1106,20 @@ local function OnLootChat(text)
     if entry then
       entry.allPassed = true
       entry.resolved = true
-      NotifyDrawer(true)
+      NotifyDrawer(true, entry)
       CoalesceSettingsRefresh()
     end
     return
   end
 
-  a = MatchPattern(p.rolledNeed, text) or MatchPattern(p.rolledNeedBonus, text)
+  a = MatchPattern(p.rolledNeed, text) or MatchPattern(p.rolledNeedOS, text) or MatchPattern(p.rolledNeedBonus, text)
   if a then
     local link, num, name = ExtractRollArgs(a)
     local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "need", num) end
+    if link and name and not IsMe(name) and RecordActiveVote then
+      RecordActiveVote(entry, link, lhID, name, "need", num)
+    end
     return
   end
 
@@ -960,6 +1128,9 @@ local function OnLootChat(text)
     local link, num, name = ExtractRollArgs(a)
     local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "greed", num) end
+    if link and name and not IsMe(name) and RecordActiveVote then
+      RecordActiveVote(entry, link, lhID, name, "greed", num)
+    end
     return
   end
 
@@ -968,6 +1139,9 @@ local function OnLootChat(text)
     local link, num, name = ExtractRollArgs(a)
     local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "disenchant", num) end
+    if link and name and not IsMe(name) and RecordActiveVote then
+      RecordActiveVote(entry, link, lhID, name, "disenchant", num)
+    end
     return
   end
 
@@ -1022,14 +1196,23 @@ local function OnLootChat(text)
         UpsertPartyRoll(entry, name, "pass")
       end
     end
+    if link and name and not IsMe(name) and RecordActiveVote then
+      RecordActiveVote(entry, link, lhID, name, "pass")
+    end
     return
   end
 
-  a = MatchPattern(p.needOther, text)
+  a = MatchPattern(p.needOther, text) or MatchPattern(p.needOtherOS, text) or MatchPattern(p.needOtherMS, text)
   if a then
     local link, _, name = ExtractRollArgs(a)
     local entry = link and FindHistoryForChat(link, true, lhID)
-    if entry and name then UpsertPartyRoll(entry, name, "need") end
+    if entry and name then
+      UpsertPartyRoll(entry, name, "need")
+    end
+    if link and name and not IsMe(name) then
+      if RecordActiveVote then RecordActiveVote(entry, link, lhID, name, "need") end
+      if entry then NotifyDrawerNeed(entry, name) end
+    end
     return
   end
 
@@ -1038,6 +1221,9 @@ local function OnLootChat(text)
     local link, _, name = ExtractRollArgs(a)
     local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "greed") end
+    if link and name and not IsMe(name) and RecordActiveVote then
+      RecordActiveVote(entry, link, lhID, name, "greed")
+    end
     return
   end
 
@@ -1046,6 +1232,9 @@ local function OnLootChat(text)
     local link, _, name = ExtractRollArgs(a)
     local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "disenchant") end
+    if link and name and not IsMe(name) and RecordActiveVote then
+      RecordActiveVote(entry, link, lhID, name, "disenchant")
+    end
     return
   end
 
@@ -1054,6 +1243,44 @@ local function OnLootChat(text)
     local link, _, name = ExtractRollArgs(a)
     local entry = link and FindHistoryForChat(link, true, lhID)
     if entry and name then UpsertPartyRoll(entry, name, "pass") end
+    if link and name and not IsMe(name) and RecordActiveVote then
+      RecordActiveVote(entry, link, lhID, name, "pass")
+    end
+    return
+  end
+
+  -- Fallback: if an unresolved recent roll (already submitted by us) receives a direct
+  -- "X receives loot: [Item]." / "You receive loot: [Item]." line without a preceding won line,
+  -- resolve it cleanly so Auto-Greed/Pass and silent-won rolls still show the winner & Ghost Toast.
+  local lootArgs = MatchPattern(p.lootSelfMulti, text) or MatchPattern(p.lootSelf, text)
+  local lootIsSelf = lootArgs ~= nil
+  if not lootArgs then
+    lootArgs = MatchPattern(p.lootOtherMulti, text) or MatchPattern(p.lootOther, text)
+  end
+  if lootArgs then
+    local link, _, who = ExtractRollArgs(lootArgs)
+    local entry = link and LootRoll.FindUnresolvedEntryForItem and LootRoll.FindUnresolvedEntryForItem(link)
+    if entry and (lootIsSelf or (type(who) == "string" and who ~= "")) then
+      local winnerName = lootIsSelf and PlayerName() or (IsMe(who) and PlayerName() or who)
+      local mine = lootIsSelf or IsMe(who)
+      entry.winner = winnerName
+      entry.winnerIsMe = mine
+      for _, r in ipairs(entry.rolls or {}) do
+        if type(r.name) == "string" and r.name:lower() == winnerName:lower() then
+          if r.roll then entry.winnerRoll = r.roll end
+          if r.choice then entry.winnerChoice = r.choice end
+          break
+        end
+      end
+      if mine then
+        entry.winnerRoll = entry.myRoll or entry.winnerRoll
+        entry.winnerChoice = entry.myChoice or entry.winnerChoice
+      end
+      entry.resolved = true
+      entry.resolvedByLootItem = true
+      NotifyDrawer(true, entry)
+      CoalesceSettingsRefresh()
+    end
   end
 end
 
@@ -1061,8 +1288,9 @@ local function MergeLootHistoryDrop(info)
   if type(info) ~= "table" then return end
   local link = Plain(info.itemHyperlink)
   if type(link) ~= "string" or link == "" then return end
-  local entry = FindHistoryForChat(link, true)
-  if not entry then return end
+  local entry = FindHistoryForChat(link, true, nil, true)
+  if not entry and #activeRolls == 0 then return end
+  local wasResolved = entry and (entry.resolved == true) or false
   local S = Enum and Enum.EncounterLootDropRollState or {}
   local function mapState(st)
     if st == (S.NeedMainSpec or 0) or st == (S.NeedOffSpec or 1) then return "need" end
@@ -1076,15 +1304,20 @@ local function MergeLootHistoryDrop(info)
         local rollVal = tonumber(Plain(r.roll))
         local isSelf = Plain(r.isSelf) == true
         local name = isSelf and PlayerName() or Plain(r.playerName)
-        if name and (choice or rollVal) then
+        if entry and name and (choice or rollVal) then
           UpsertPartyRoll(entry, name, choice, rollVal, isSelf)
+        end
+        if not isSelf and name and choice and RecordActiveVote then
+          RecordActiveVote(entry, link, nil, name, choice, rollVal)
         end
       end
     end
   end
+  if not entry then return end
   if Plain(info.allPassed) == true then
     entry.allPassed = true
     entry.resolved = true
+    entry.resolvedByLootItem = nil
   elseif type(info.winner) == "table" then
     local wSelf = Plain(info.winner.isSelf) == true
     local wName = wSelf and PlayerName() or Plain(info.winner.playerName)
@@ -1096,14 +1329,318 @@ local function MergeLootHistoryDrop(info)
       local wChoice = mapState(Plain(info.winner.state))
       if wChoice then entry.winnerChoice = wChoice end
       entry.resolved = true
+      entry.resolvedByLootItem = nil
     end
+  end
+  if entry.resolved and not wasResolved then
+    NotifyDrawer(true, entry)
   end
   CoalesceSettingsRefresh()
 end
 
 -- Dual-skin UI (Modern Obsidian default + High-Contrast Accessibility) ------------------------------------
 
+local VOTE_STYLES = {
+  empty = {
+    modBg = { 0.075, 0.082, 0.096, 0.65 },
+    modBorder = { 1, 1, 1, 0.06 },
+    modText = { 0.44, 0.48, 0.56, 0.72 },
+    bg = { 0.06, 0.07, 0.09, 0.90 },
+    border = { 1, 1, 1, 0.16 },
+    text = { 0.54, 0.58, 0.66, 0.90 },
+  },
+  need = {
+    modBg = { 0.36, 0.12, 0.05, 0.96 },
+    modBorder = { 1.00, 0.48, 0.18, 0.95 },
+    modText = { 1.00, 0.88, 0.78, 1.0 },
+    bg = { 0.44, 0.12, 0.04, 0.98 },
+    border = { 1.00, 0.56, 0.20, 1.0 },
+    text = { 1.00, 0.92, 0.82, 1.0 },
+  },
+  greed = {
+    modBg = { 0.22, 0.17, 0.06, 0.92 },
+    modBorder = { 0.96, 0.78, 0.28, 0.68 },
+    modText = { 0.99, 0.92, 0.72, 1.0 },
+    bg = { 0.28, 0.21, 0.05, 0.96 },
+    border = { 1.00, 0.82, 0.24, 0.95 },
+    text = { 1.00, 0.95, 0.78, 1.0 },
+  },
+  pass = {
+    modBg = { 0.14, 0.12, 0.16, 0.88 },
+    modBorder = { 0.76, 0.56, 0.62, 0.48 },
+    modText = { 0.84, 0.78, 0.82, 1.0 },
+    bg = { 0.22, 0.12, 0.14, 0.95 },
+    border = { 0.92, 0.52, 0.56, 0.85 },
+    text = { 0.94, 0.84, 0.86, 1.0 },
+  },
+}
+
+local CLASS_HEX_FALLBACK = {
+  WARRIOR = "c69b6d", PALADIN = "f48cba", HUNTER = "aad372", ROGUE = "fff468",
+  PRIEST = "ffffff", DEATHKNIGHT = "c41e3a", SHAMAN = "0070dd", MAGE = "3fc7eb",
+  WARLOCK = "8788ee", MONK = "00ff98", DRUID = "ff7c0a", DEMONHUNTER = "a330c9",
+  EVOKER = "33937f",
+}
+
 local LayoutCards, StopUpdates, SyncPreviewBar, FinishRoll, SetPref
+local CardMetrics, RefreshCardVotes, ShowLiveVotesTooltip, ShowActionButtonTooltip
+
+local function NormalizeVoteChoice(choice)
+  if choice == "autopass" then return "pass" end
+  if choice == "need" or choice == "greed" or choice == "pass" or choice == "disenchant" then
+    return choice
+  end
+  return nil
+end
+
+local function LookupPartyClass(name)
+  if type(name) ~= "string" or name == "" then return nil end
+  if Helper.LootRollChat and type(Helper.LootRollChat.LookupClass) == "function" then
+    local ok, cls = pcall(Helper.LootRollChat.LookupClass, name, false)
+    if ok and type(cls) == "string" and cls ~= "" then return cls end
+  end
+  if type(UnitName) ~= "function" or type(UnitClass) ~= "function" then return nil end
+  local target = name:lower()
+  local shortTarget = target:match("^([^%-]+)%-") or target
+  local function checkUnit(unit)
+    local un = Read(UnitName, unit)
+    if type(un) ~= "string" or un == "" then return nil end
+    local low = un:lower()
+    if low == target or low == shortTarget then
+      local ok, _, cls = pcall(UnitClass, unit)
+      cls = ok and Plain(cls) or nil
+      if type(cls) == "string" and cls ~= "" then return cls end
+    end
+    return nil
+  end
+  if type(IsInRaid) == "function" and Read(IsInRaid) == true then
+    local n = type(GetNumGroupMembers) == "function" and (tonumber(Read(GetNumGroupMembers)) or 40) or 40
+    for i = 1, math.min(40, math.max(0, n)) do
+      local cls = checkUnit("raid" .. i)
+      if cls then return cls end
+    end
+  else
+    for i = 1, 4 do
+      local cls = checkUnit("party" .. i)
+      if cls then return cls end
+    end
+  end
+  return nil
+end
+
+local function EnsureRollVotes(roll)
+  if type(roll.votes) == "table" and type(roll.votes.byPlayer) == "table" and type(roll.votes.order) == "table" then
+    return roll.votes
+  end
+  local store = { byPlayer = {}, order = {} }
+  if type(roll.votes) == "table" then
+    for i = 1, #roll.votes do
+      local v = roll.votes[i]
+      if type(v) == "table" and type(v.name) == "string" and v.name ~= "" then
+        local ch = NormalizeVoteChoice(v.choice)
+        if ch then
+          local low = v.name:lower()
+          local rec = { name = v.name, choice = ch, roll = tonumber(v.roll), classFile = v.classFile }
+          if not store.byPlayer[low] then
+            store.byPlayer[low] = rec
+            store.order[#store.order + 1] = rec
+          end
+        end
+      end
+    end
+  end
+  roll.votes = store
+  return store
+end
+
+local function CollectRollVotes(roll)
+  local out = { need = {}, greed = {}, pass = {}, disenchant = {}, total = 0 }
+  if type(roll) ~= "table" or type(roll.votes) ~= "table" then return out end
+  local store = EnsureRollVotes(roll)
+  for i = 1, #store.order do
+    local v = store.order[i]
+    local ch = v and NormalizeVoteChoice(v.choice) or nil
+    if ch and not IsMe(v.name) then
+      local bucket = out[ch]
+      if bucket then
+        bucket[#bucket + 1] = v
+        out.total = out.total + 1
+      end
+    end
+  end
+  return out
+end
+
+local function ColorVoterName(voter, label)
+  local text = label or (voter and voter.name) or "?"
+  local cls = voter and voter.classFile
+  if type(cls) == "string" and cls ~= "" then
+    local cc = type(RAID_CLASS_COLORS) == "table" and RAID_CLASS_COLORS[cls] or nil
+    if cc and cc.r and cc.g and cc.b then
+      return ("|cff%02x%02x%02x%s|r"):format(
+        math.floor(cc.r * 255 + 0.5),
+        math.floor(cc.g * 255 + 0.5),
+        math.floor(cc.b * 255 + 0.5),
+        text)
+    end
+    local hex = CLASS_HEX_FALLBACK[cls]
+    if hex then return ("|cff%s%s|r"):format(hex, text) end
+  end
+  return "|cffe8eef5" .. text .. "|r"
+end
+
+local function ShortVoterName(name, maxChars)
+  if type(name) ~= "string" or name == "" then return "?" end
+  if #name <= maxChars then return name end
+  local first = name:match("^(%S+)") or name
+  if #first <= maxChars then return first end
+  return first:sub(1, maxChars)
+end
+
+local function FormatVotePillText(kind, list, pillW)
+  local count = type(list) == "table" and #list or 0
+  if count == 0 then return "0" end
+  if (pillW or 0) < 84 then
+    return kind == "need" and ("! " .. count) or tostring(count)
+  end
+  local maxChars = pillW >= 112 and 11 or 8
+  local first = ColorVoterName(list[1], ShortVoterName(list[1].name, maxChars))
+  local prefix
+  if kind == "need" then
+    prefix = ("|cffff944d! %d|r"):format(count)
+  elseif kind == "greed" then
+    prefix = ("|cfff7d060%d|r"):format(count)
+  else
+    prefix = ("|cffc6b8c4%d|r"):format(count)
+  end
+  if count == 1 then
+    return ("%s · %s"):format(prefix, first)
+  end
+  return ("%s · %s +%d"):format(prefix, first, count - 1)
+end
+
+local function RefreshOwnedRollTooltip(card)
+  if not (card and card.roll and GameTooltip and type(GameTooltip.IsOwned) == "function") then return end
+  local checks = {
+    { f = card.needVote, kind = "need", vote = true },
+    { f = card.greedVote, kind = "greed", vote = true },
+    { f = card.passVote, kind = "pass", vote = true },
+    { f = card.needBtn, kind = "need", vote = false },
+    { f = card.greedBtn, kind = "greed", vote = false },
+    { f = card.passBtn, kind = "pass", vote = false },
+  }
+  for i = 1, #checks do
+    local item = checks[i]
+    if item.f and Read(GameTooltip.IsOwned, GameTooltip, item.f) == true then
+      if item.vote and ShowLiveVotesTooltip then
+        ShowLiveVotesTooltip(item.f, card.roll, item.kind)
+      elseif not item.vote and ShowActionButtonTooltip then
+        ShowActionButtonTooltip(item.f, card, item.kind)
+      end
+      return
+    end
+  end
+end
+
+local function FindActiveRollForVote(rid, link, lhID, fallbackID)
+  local key = (link and Helper.ItemLinkKey) and Helper.ItemLinkKey(link) or nil
+  local id = ItemIDOf(link) or fallbackID
+  if rid ~= nil then
+    for i = 1, #activeRolls do
+      local r = activeRolls[i]
+      if r and not r.autoHidden and r.rollID == rid then return r end
+    end
+  end
+  if lhID ~= nil then
+    for i = 1, #activeRolls do
+      local r = activeRolls[i]
+      if r and not r.autoHidden and r.lhID == lhID then return r end
+    end
+  end
+  if key ~= nil then
+    for i = 1, #activeRolls do
+      local r = activeRolls[i]
+      if r and not r.autoHidden and r.lhID == nil and r.link and Helper.ItemLinkKey
+          and Helper.ItemLinkKey(r.link) == key then
+        if lhID then r.lhID = lhID end
+        return r
+      end
+    end
+  end
+  if id ~= nil then
+    for i = 1, #activeRolls do
+      local r = activeRolls[i]
+      if r and not r.autoHidden and r.lhID == nil and r.itemID == id then
+        if lhID then r.lhID = lhID end
+        return r
+      end
+    end
+  end
+  for i = 1, #activeRolls do
+    local r = activeRolls[i]
+    if r and not r.autoHidden then
+      if (key ~= nil and r.link and Helper.ItemLinkKey and Helper.ItemLinkKey(r.link) == key)
+          or (id ~= nil and r.itemID == id) then
+        return r
+      end
+    end
+  end
+  return nil
+end
+
+RecordActiveVote = function(entry, link, lhID, name, choice, rollNum, classFile)
+  if type(name) ~= "string" or name == "" or IsMe(name) then return false end
+  local normChoice = NormalizeVoteChoice(choice)
+  if not normChoice then return false end
+  local rid = entry and entry.rollID or nil
+  local fallbackID = entry and entry.itemID or nil
+  local roll = FindActiveRollForVote(rid, link, lhID, fallbackID)
+  if not roll then return false end
+
+  local store = EnsureRollVotes(roll)
+  local lower = name:lower()
+  local cls = (type(classFile) == "string" and classFile ~= "") and classFile or LookupPartyClass(name)
+  local num = (type(rollNum) == "number" and rollNum > 0) and rollNum or nil
+  local existing = store.byPlayer[lower]
+  local changed = false
+  if existing then
+    if existing.choice ~= normChoice then
+      existing.choice = normChoice
+      changed = true
+    end
+    if num and existing.roll ~= num then
+      existing.roll = num
+      changed = true
+    end
+    if cls and existing.classFile ~= cls then
+      existing.classFile = cls
+      changed = true
+    end
+  else
+    local rec = { name = name, choice = normChoice, roll = num, classFile = cls }
+    store.byPlayer[lower] = rec
+    store.order[#store.order + 1] = rec
+    changed = true
+  end
+
+  if changed and RefreshCardVotes and CardMetrics then
+    local m = CardMetrics()
+    for i = 1, #cardPool do
+      local card = cardPool[i]
+      if card and card:IsShown() and card.roll == roll then
+        RefreshCardVotes(card, roll, m)
+        RefreshOwnedRollTooltip(card)
+        break
+      end
+    end
+  end
+  return changed
+end
+
+function LootRoll.RecordLiveVote(link, rollID, lhID, name, choice, rollNum, classFile)
+  local entry = rollID ~= nil and { rollID = rollID } or nil
+  return RecordActiveVote(entry, link, lhID, name, choice, rollNum, classFile)
+end
 
 local function IsHighContrast()
   return settings ~= nil and settings.highContrast == true
@@ -1346,7 +1883,7 @@ local function MaxBoundKeyWidth(keyFont)
   return best
 end
 
-local function CardMetrics()
+CardMetrics = function()
   local s = ButtonSize()
   local hc = IsHighContrast()
   local leftCount = 2
@@ -1363,6 +1900,8 @@ local function CardMetrics()
     local btnFont = math.floor(11 + t * 3 + 0.5)
     local keyFont = math.floor(9 + t * 2 + 0.5)
     local keyH = math.max(14, keyFont + 5)
+    local voteH = math.floor(18 + t * 4 + 0.5)
+    local voteFont = math.floor(9 + t * 2 + 0.5)
     local nameMaxLines = 2
     local nameH = nameFont * nameMaxLines + 4
     local subH = subFont + 4
@@ -1381,7 +1920,7 @@ local function CardMetrics()
     local rowW = leftCount * btnW + leftCount * btnGap + passW
     local minCardW = math.floor(372 + t * 72 + 0.5)
     local cardW = math.max(minCardW, pad * 2 + rowW)
-    local cardH = pad + queueH + 8 + headerH + 8 + barH + 10 + btnH + pad
+    local cardH = pad + queueH + 5 + headerH + 8 + barH + 7 + voteH + 6 + btnH + pad
     local contrastW = math.floor(78 + t * 14 + 0.5)
     local contrastH = math.max(18, queueH - 6)
     local autoW = math.floor(54 + t * 12 + 0.5)
@@ -1390,6 +1929,7 @@ local function CardMetrics()
       btnW = btnW, passW = passW, btnH = btnH, btnIcon = btnIcon, iconSize = iconSize,
       minLabelW = minLabelW,
       queueH = queueH, headerH = headerH, barH = barH,
+      voteH = voteH, voteFont = voteFont,
       nameH = nameH, subH = subH, nameMaxLines = nameMaxLines,
       cardW = cardW, cardH = cardH,
       contrastW = contrastW, contrastH = contrastH,
@@ -1410,6 +1950,8 @@ local function CardMetrics()
   local btnFont = math.max(10, math.floor(7 + s * 0.11))
   local keyFont = math.max(9, math.floor(6 + s * 0.09))
   local keyH = math.max(14, keyFont + 4)
+  local voteH = math.max(18, math.floor(15 + s * 0.08))
+  local voteFont = math.max(9, math.floor(7 + s * 0.07))
   local labelH = btnFont + 4
   local btnH = math.max(44, 5 + keyH + btnIcon + 4 + labelH + 4)
   local iconSize = math.max(24, math.floor(s * 0.72))
@@ -1426,7 +1968,7 @@ local function CardMetrics()
   local rowW = leftCount * btnW + leftCount * btnGap + passW
   local minCardW = 344
   local cardW = math.max(minCardW, pad * 2 + rowW)
-  local cardH = pad + queueH + 6 + headerH + 6 + barH + 8 + btnH + pad
+  local cardH = pad + queueH + 3 + headerH + 6 + barH + 5 + voteH + 5 + btnH + pad
   local contrastW = math.max(68, math.floor(62 + s * 0.22))
   local contrastH = math.max(18, queueH - 6)
   local autoW = math.max(50, math.floor(46 + s * 0.16))
@@ -1435,6 +1977,7 @@ local function CardMetrics()
     btnW = btnW, passW = passW, btnH = btnH, btnIcon = btnIcon, iconSize = iconSize,
     minLabelW = 32,
     queueH = queueH, headerH = headerH, barH = barH,
+    voteH = voteH, voteFont = voteFont,
     nameH = nameH, subH = subH, nameMaxLines = nameMaxLines,
     cardW = cardW, cardH = cardH,
     contrastW = contrastW, contrastH = contrastH,
@@ -1680,6 +2223,158 @@ local function SyncButtonAlpha(btn, roll)
   end
 end
 
+local function FormatVoterListInline(list)
+  local parts = {}
+  for i = 1, #list do
+    local v = list[i]
+    local colored = ColorVoterName(v, v.name)
+    if type(v.roll) == "number" and v.roll > 0 then
+      parts[i] = ("%s (%d)"):format(colored, v.roll)
+    else
+      parts[i] = colored
+    end
+  end
+  return table.concat(parts, ", ")
+end
+
+ShowLiveVotesTooltip = function(owner, roll)
+  if not (GameTooltip and owner and roll) then return end
+  GameTooltip:SetOwner(owner, "ANCHOR_TOP")
+  local r, g, b = QualityColor(roll.quality)
+  GameTooltip:SetText(roll.name or "Party rolls", r, g, b)
+  local counts = CollectRollVotes(roll)
+  if counts.total == 0 then
+    GameTooltip:AddLine("No teammates have rolled yet.", 0.66, 0.72, 0.80, true)
+  else
+    local groups = {
+      { key = "need", label = "Need", col = { 1.00, 0.56, 0.24 } },
+      { key = "greed", label = "Greed", col = { 0.98, 0.82, 0.34 } },
+      { key = "disenchant", label = "Disenchant", col = { 0.78, 0.56, 1.00 } },
+      { key = "pass", label = "Pass", col = { 0.70, 0.74, 0.80 } },
+    }
+    for i = 1, #groups do
+      local grp = groups[i]
+      local list = counts[grp.key]
+      if list and #list > 0 then
+        GameTooltip:AddLine(("%s (%d): %s"):format(grp.label, #list, FormatVoterListInline(list)),
+          grp.col[1], grp.col[2], grp.col[3], true)
+      end
+    end
+  end
+  if not roll.preview and type(GetNumGroupMembers) == "function" then
+    local groupSize = tonumber(Read(GetNumGroupMembers)) or 0
+    if groupSize > 1 then
+      local waitingOthers = math.max(0, groupSize - 1 - counts.total)
+      if waitingOthers == 0 then
+        GameTooltip:AddLine("Waiting on: You only (all teammates rolled)", 0.42, 0.88, 0.68, true)
+      else
+        GameTooltip:AddLine(("Waiting on: You + %d more"):format(waitingOthers), 0.64, 0.70, 0.78, true)
+      end
+    end
+  end
+  GameTooltip:Show()
+end
+
+local function PaintVotePill(pill, kind, list, pillW, hc)
+  if not pill then return end
+  local count = type(list) == "table" and #list or 0
+  local style = count > 0 and VOTE_STYLES[kind] or VOTE_STYLES.empty
+  local W = Helper.Widgets
+  local bgColor = hc and style.bg or style.modBg
+  local borderColor = hc and style.border or style.modBorder
+  local textColor = hc and style.text or style.modText
+  if not hc and pill.modBg and W and W.SetColor then
+    pill.modBg:Show()
+    pill.modBorder:Show()
+    pill.bg:Hide()
+    pill.setBorderShown(false)
+    W.SetColor(pill.modBg, bgColor[1], bgColor[2], bgColor[3], bgColor[4] or 1)
+    W.SetColor(pill.modBorder, borderColor[1], borderColor[2], borderColor[3], borderColor[4] or 1)
+  else
+    if pill.modBg then pill.modBg:Hide() end
+    if pill.modBorder then pill.modBorder:Hide() end
+    pill.bg:Show()
+    pill.setBorderShown(true)
+    SetSolid(pill.bg, bgColor[1], bgColor[2], bgColor[3], bgColor[4] or 1)
+    pill.setBorder(borderColor[1], borderColor[2], borderColor[3], borderColor[4] or 1)
+  end
+  pill.text:SetTextColor(textColor[1], textColor[2], textColor[3], textColor[4] or 1)
+  pill.text:SetText(FormatVotePillText(kind, list, pillW))
+end
+
+local function BuildVotePill(card, kind)
+  local W = Helper.Widgets
+  local pill = CreateFrame("Frame", nil, card)
+  pill.kind = kind
+  pill.bg = pill:CreateTexture(nil, "BACKGROUND")
+  pill.bg:SetAllPoints()
+  SetSolid(pill.bg, unpack(VOTE_STYLES.empty.bg))
+  pill.setBorder, pill.setBorderShown = MakeBorder(pill, 1)
+  pill.setBorder(unpack(VOTE_STYLES.empty.border))
+
+  if W and W.Surface then
+    pill.modBg, pill.modBorder = W.Surface(pill, "pill", VOTE_STYLES.empty.modBg, VOTE_STYLES.empty.modBorder)
+    pill.modBg:Hide()
+    pill.modBorder:Hide()
+  end
+
+  pill.text = pill:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  pill.text:SetPoint("TOPLEFT", 5, 0)
+  pill.text:SetPoint("BOTTOMRIGHT", -5, 0)
+  pill.text:SetJustifyH("CENTER")
+  pill.text:SetJustifyV("MIDDLE")
+  if pill.text.SetWordWrap then pill.text:SetWordWrap(false) end
+  pill.text:SetText("0")
+
+  pill:EnableMouse(true)
+  pill:SetScript("OnEnter", function(self)
+    ShowLiveVotesTooltip(self, card.roll)
+  end)
+  pill:SetScript("OnLeave", function(self)
+    if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then
+      GameTooltip:Hide()
+    end
+  end)
+  return pill
+end
+
+ShowActionButtonTooltip = function(btn, card, kind)
+  if not (GameTooltip and btn and card) then return end
+  local style = btn.style
+  GameTooltip:SetOwner(btn, "ANCHOR_TOP")
+  local title = style.label
+  if card.queueIndex == 1 and settings and settings.keybinds ~= false then
+    local _, pretty = LootRoll.GetBind(kind)
+    if pretty then title = title .. "  [" .. pretty .. "]" end
+  end
+  GameTooltip:SetText(title, style.border[1], style.border[2], style.border[3])
+  if card.roll and card.roll.preview then
+    GameTooltip:AddLine("Preview only — dismisses this sample card.", 0.82, 0.86, 0.90, true)
+  elseif card.roll and IsInClickGrace(card.roll) then
+    GameTooltip:AddLine("Accidental-click guard active briefly...", 1, 0.84, 0.32, true)
+  elseif kind == "pass" then
+    GameTooltip:AddLine("Pass on this item.", 0.85, 0.88, 0.92, true)
+  elseif card.roll and card.roll.bop then
+    if AutoConfirmOn() then
+      GameTooltip:AddLine("Bind on Pickup — auto-confirmed immediately.", 0.36, 0.94, 0.68, true)
+    else
+      GameTooltip:AddLine("Bind on Pickup — Blizzard's confirmation popup will appear.", 1, 0.82, 0.25, true)
+    end
+  end
+  if card.roll then
+    local counts = CollectRollVotes(card.roll)
+    local list = counts[kind]
+    if list and #list > 0 then
+      local col = (kind == "need" and { 1.00, 0.56, 0.24 })
+        or (kind == "greed" and { 0.98, 0.82, 0.34 })
+        or { 0.70, 0.74, 0.80 }
+      GameTooltip:AddLine(("%s (%d): %s"):format(style.label, #list, FormatVoterListInline(list)),
+        col[1], col[2], col[3], true)
+    end
+  end
+  GameTooltip:Show()
+end
+
 local function BuildActionButton(card, kind)
   local style = BUTTON_STYLES[kind]
   local W = Helper.Widgets
@@ -1724,29 +2419,7 @@ local function BuildActionButton(card, kind)
 
   btn:SetScript("OnEnter", function(self)
     PaintActionButton(self, true)
-    if GameTooltip then
-      GameTooltip:SetOwner(self, "ANCHOR_TOP")
-      local title = style.label
-      if card.queueIndex == 1 and settings and settings.keybinds ~= false then
-        local _, pretty = LootRoll.GetBind(kind)
-        if pretty then title = title .. "  [" .. pretty .. "]" end
-      end
-      GameTooltip:SetText(title, style.border[1], style.border[2], style.border[3])
-      if card.roll and card.roll.preview then
-        GameTooltip:AddLine("Preview only — dismisses this sample card.", 0.82, 0.86, 0.90, true)
-      elseif card.roll and IsInClickGrace(card.roll) then
-        GameTooltip:AddLine("Accidental-click guard active briefly...", 1, 0.84, 0.32, true)
-      elseif kind == "pass" then
-        GameTooltip:AddLine("Pass on this item.", 0.85, 0.88, 0.92, true)
-      elseif card.roll and card.roll.bop then
-        if AutoConfirmOn() then
-          GameTooltip:AddLine("Bind on Pickup — auto-confirmed immediately.", 0.36, 0.94, 0.68, true)
-        else
-          GameTooltip:AddLine("Bind on Pickup — Blizzard's confirmation popup will appear.", 1, 0.82, 0.25, true)
-        end
-      end
-      GameTooltip:Show()
-    end
+    ShowActionButtonTooltip(self, card, kind)
   end)
   btn:SetScript("OnLeave", function(self)
     PaintActionButton(self, false)
@@ -1854,6 +2527,9 @@ local function SetCardMouse(card, enabled)
   if card.needBtn and card.needBtn.EnableMouse then card.needBtn:EnableMouse(enabled) end
   if card.greedBtn and card.greedBtn.EnableMouse then card.greedBtn:EnableMouse(enabled) end
   if card.passBtn and card.passBtn.EnableMouse then card.passBtn:EnableMouse(enabled) end
+  if card.needVote and card.needVote.EnableMouse then card.needVote:EnableMouse(enabled) end
+  if card.greedVote and card.greedVote.EnableMouse then card.greedVote:EnableMouse(enabled) end
+  if card.passVote and card.passVote.EnableMouse then card.passVote:EnableMouse(enabled) end
 end
 
 local function PaintAutoButton(abtn, rule, hc)
@@ -2127,6 +2803,10 @@ local function GetCard(index)
   card.bar:SetMinMaxValues(0, 60000)
   card.bar:SetValue(60000)
 
+  card.needVote = BuildVotePill(card, "need")
+  card.greedVote = BuildVotePill(card, "greed")
+  card.passVote = BuildVotePill(card, "pass")
+
   card.needBtn = BuildActionButton(card, "need")
   card.greedBtn = BuildActionButton(card, "greed")
   card.passBtn = BuildActionButton(card, "pass")
@@ -2222,6 +2902,41 @@ local function LayoutActionButtonInternals(btn, m, showKey, keyLabel)
     btn.label:SetPoint("RIGHT", textRight, 0)
     btn.label:SetHeight(m.btnFont + 4)
   end
+end
+
+local function ApplyCardAccent(card, isNext, r, g, b, hasNeeders, hc)
+  local W = Helper.Widgets
+  if not hc and card.modBg and W and W.SetColor then
+    if hasNeeders then
+      W.SetColor(card.modBorder, 1.00, 0.48, 0.18, 0.72)
+      SetSolid(card.accentStripe, 1.00, 0.48, 0.18, 0.98)
+    else
+      if isNext then
+        W.SetColor(card.modBorder, r, g, b, 0.55)
+      else
+        W.SetColor(card.modBorder, 1, 1, 1, 0.14)
+      end
+      SetSolid(card.accentStripe, r, g, b, isNext and 0.95 or 0.55)
+    end
+  else
+    if hasNeeders then
+      card.setBorder(1.00, 0.48, 0.18, 1.0)
+    else
+      card.setBorder(r, g, b, isNext and 1.0 or 0.82)
+    end
+  end
+end
+
+RefreshCardVotes = function(card, roll, m)
+  if not (card and roll) then return end
+  m = m or CardMetrics()
+  local hc = m.hc
+  local counts = CollectRollVotes(roll)
+  PaintVotePill(card.needVote, "need", counts.need, m.btnW, hc)
+  PaintVotePill(card.greedVote, "greed", counts.greed, m.btnW, hc)
+  PaintVotePill(card.passVote, "pass", counts.pass, m.passW, hc)
+  local r, g, b = QualityColor(roll.quality)
+  ApplyCardAccent(card, card.queueIndex == 1, r, g, b, #counts.need > 0, hc)
 end
 
 local function ApplyCardGeometry(card, m, isNext, r, g, b)
@@ -2362,6 +3077,22 @@ local function ApplyCardGeometry(card, m, isNext, r, g, b)
   local divH = math.max(16, m.btnH - 8)
   local divAlpha = hc and 0.36 or 0.24
 
+  local voteY = barY - m.barH - (hc and 5 or 7)
+  card.needVote:ClearAllPoints()
+  card.needVote:SetPoint("TOPLEFT", m.pad, voteY)
+  card.needVote:SetSize(m.btnW, m.voteH)
+  ApplyFont(card.needVote.text, m.voteFont, hc)
+
+  card.greedVote:ClearAllPoints()
+  card.greedVote:SetPoint("TOPLEFT", card.needVote, "TOPRIGHT", gap, 0)
+  card.greedVote:SetSize(m.btnW, m.voteH)
+  ApplyFont(card.greedVote.text, m.voteFont, hc)
+
+  card.passVote:ClearAllPoints()
+  card.passVote:SetPoint("TOPRIGHT", -m.pad, voteY)
+  card.passVote:SetSize(m.passW, m.voteH)
+  ApplyFont(card.passVote.text, m.voteFont, hc)
+
   local btnY = m.pad
   card.needBtn:ClearAllPoints()
   card.needBtn:SetPoint("BOTTOMLEFT", m.pad, btnY)
@@ -2500,6 +3231,8 @@ local function PopulateCard(card, roll, m, queueIndex, queueTotal)
     card.subText:SetText(roll.subline or "")
     card.subText:SetTextColor(hc and 0.82 or 0.66, hc and 0.86 or 0.71, hc and 0.92 or 0.78)
   end
+
+  RefreshCardVotes(card, roll, m)
 
   local showKeys = isNext and bindsActive
   local _, needKey = LootRoll.GetBind("need")
@@ -2814,7 +3547,24 @@ local function IngestRoll(rollID, eventRollTime)
     }
     activeRolls[#activeRolls + 1] = roll
     activeByID[rollID] = roll
-    RecordHistoryStart(roll)
+    local entry = RecordHistoryStart(roll)
+    if entry and type(entry.rolls) == "table" and #entry.rolls > 0 then
+      local store = EnsureRollVotes(roll)
+      for i = 1, #entry.rolls do
+        local er = entry.rolls[i]
+        if type(er) == "table" and not er.isMe and type(er.name) == "string" and er.name ~= "" and not IsMe(er.name) then
+          local ch = NormalizeVoteChoice(er.choice)
+          if ch then
+            local low = er.name:lower()
+            if not store.byPlayer[low] then
+              local vr = { name = er.name, choice = ch, roll = tonumber(er.roll), classFile = LookupPartyClass(er.name) }
+              store.byPlayer[low] = vr
+              store.order[#store.order + 1] = vr
+            end
+          end
+        end
+      end
+    end
   end
 
   hijacked[rollID] = true
@@ -2929,6 +3679,7 @@ local function SyncInstanceState(recover)
       h.outsideAt = Now()
     end
   end
+  NotifyDrawer(false)
   if recover then RecoverActiveRolls() end
 end
 
@@ -2980,8 +3731,35 @@ function LootRoll.RollNext(kind)
   return true
 end
 
+LootRoll.ShortZoneName = ShortZoneName
+
+function LootRoll.FindEntryByRollID(rollID)
+  if type(rollID) ~= "number" then return nil end
+  return FindHistoryByRollID(rollID)
+end
+
+function LootRoll.HasPendingVisibleRoll(itemID, rollID)
+  for i = 1, #activeRolls do
+    local r = activeRolls[i]
+    if r and not r.autoHidden then
+      if (rollID ~= nil and r.rollID == rollID) or (itemID ~= nil and r.itemID == itemID) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+function LootRoll.FindUnresolvedEntryForItem(link)
+  local entry = FindHistoryForChat(link, true)
+  if not entry or entry.resolved then return nil end
+  if (Now() - (entry.at or 0)) > 150 then return nil end
+  if LootRoll.HasPendingVisibleRoll(entry.itemID, entry.rollID) then return nil end
+  return entry
+end
+
 function LootRoll.History()
-  return EnsureHistoryTable() or { items = {}, runs = {} }
+  return EnsureHistoryTable() or { items = {}, runs = {}, world = {} }
 end
 
 function LootRoll.Runs()
@@ -2989,13 +3767,18 @@ function LootRoll.Runs()
   return (h and type(h.runs) == "table") and h.runs or {}
 end
 
+function LootRoll.WorldHistory()
+  local h = EnsureHistoryTable()
+  return (h and type(h.world) == "table") and h.world or {}
+end
+
 function LootRoll.ClearHistory()
   if not settings then return end
   local inTracked, instanceName, mapID = InTrackedInstance()
   if inTracked then
-    settings.history = { dungeon = instanceName, mapID = mapID, startedAt = Now(), items = {}, runs = {} }
+    settings.history = { dungeon = instanceName, mapID = mapID, startedAt = Now(), items = {}, runs = {}, world = {} }
   else
-    settings.history = { items = {}, runs = {} }
+    settings.history = { items = {}, runs = {}, world = {} }
   end
   CoalesceSettingsRefresh()
 end
@@ -3017,6 +3800,12 @@ local function FillPreviewSamples()
       canNeed = true, canGreed = true,
       subline = "Leather  ·  Chest  ·  Bind on Pickup",
       durationMs = 60000, endClock = now + 60,
+      votes = {
+        { name = "Tank Guy", choice = "need", classFile = "WARRIOR" },
+        { name = "Healer Pal", choice = "greed", classFile = "PALADIN" },
+        { name = "Mage Buddy", choice = "greed", classFile = "MAGE" },
+        { name = "Rogue Guy", choice = "pass", classFile = "ROGUE" },
+      },
     },
     {
       rollID = -2, preview = true,
@@ -3026,6 +3815,12 @@ local function FillPreviewSamples()
       canNeed = true, canGreed = true,
       subline = "Sword  ·  One-Hand  ·  Bind on Pickup",
       durationMs = 60000, endClock = now + 52,
+      votes = {
+        { name = "Brother Talmage", choice = "greed", classFile = "PRIEST" },
+        { name = "Littal Muscles", choice = "greed", classFile = "WARRIOR" },
+        { name = "Tallalie Blackspark", choice = "greed", classFile = "PRIEST" },
+        { name = "Falkus Firefist", choice = "pass", classFile = "WARRIOR" },
+      },
     },
     {
       rollID = -3, preview = true,
@@ -3044,6 +3839,11 @@ local function FillPreviewSamples()
       canNeed = true, canGreed = true,
       subline = "Leatherworking",
       durationMs = 60000, endClock = now + 38,
+      votes = {
+        { name = "Healer Pal", choice = "greed", classFile = "PALADIN" },
+        { name = "Tank Guy", choice = "pass", classFile = "WARRIOR" },
+        { name = "Rogue Guy", choice = "pass", classFile = "ROGUE" },
+      },
     },
   }
 end
@@ -4280,7 +5080,7 @@ Helper.Feature(function()
     if rollNum and rollNum > 0 then entry.winnerRoll = rollNum end
     if choice then entry.winnerChoice = choice end
     entry.resolved = true
-    NotifyDrawer(true)
+    NotifyDrawer(true, entry)
     CoalesceSettingsRefresh()
   end)
 
@@ -4427,9 +5227,23 @@ Helper.Feature(function()
         D.Apply({ historyDrawer = true })
         D.FlipEdge()
         Helper.Print("Loot history drawer flipped to " .. D.GetEdge() .. " edge.")
+      elseif sub == "toast" then
+        settings.enabled = true
+        settings.historyDrawer = true
+        D.TestGhostToast()
+        Helper.Print("Showing sample ghost loot roll notifications (hover to pause & inspect, click to open drawer).")
+      elseif sub == "mode" then
+        local m = (arg3 or ""):lower()
+        if m == "toast" or m == "expand" or m == "badge" then
+          D.SetOnLootMode(m)
+          Helper.Print("Drawer on-loot mode set to: " .. (m == "toast" and "Ghost toast." or (m == "expand" and "Full drawer." or "Badge only.")))
+        else
+          Helper.Print(("Drawer on-loot mode: %s. Use /rtw rolls drawer mode <toast|expand|badge>."):format(D.GetOnLootMode()))
+        end
       elseif sub == "auto" then
-        D.SetAutoExpand(settings.drawerAutoExpand == false)
-        Helper.Print("Drawer auto-expand on loot " .. (settings.drawerAutoExpand ~= false and "on." or "off."))
+        local nextMode = D.GetOnLootMode() == "expand" and "toast" or "expand"
+        D.SetOnLootMode(nextMode)
+        Helper.Print("Drawer on-loot mode set to: " .. (nextMode == "expand" and "Full drawer." or "Ghost toast."))
       elseif sub == "pin" then
         D.SetPinned(settings.drawerPinned ~= true)
         Helper.Print("Drawer pin " .. (settings.drawerPinned == true and "on." or "off."))
@@ -4450,7 +5264,7 @@ Helper.Feature(function()
         D.AddDemoData()
         Helper.Print("Showing sample loot history drawer. Left-click any card to expand, right-click card for Auto-Greed/Pass, right-click handle to flip sides.")
       else
-        Helper.Print("Use /rtw rolls drawer [on|off|toggle|left|right|top|bottom|flip|auto|pin|width <340-580>|reset|test].")
+        Helper.Print("Use /rtw rolls drawer [on|off|toggle|left|right|top|bottom|flip|toast|mode <toast|expand|badge>|pin|width <340-580>|reset|test].")
       end
       return
     end

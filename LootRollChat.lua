@@ -93,6 +93,7 @@ local recordsByLhID = {}
 local recordsByRollID = {}
 local lineDecisions = {}
 local lineOrder = {}
+local zeroLineCache = {}
 local rosterClasses = {}
 local measureFrame = nil
 local measureFS = nil
@@ -100,9 +101,9 @@ local tooltipRecordID = nil
 local tooltipOwner = nil
 local listeners = {}
 
-local function NotifyListeners(rec, kind)
+local function NotifyListeners(rec, kind, extra)
   for i = 1, #listeners do
-    pcall(listeners[i], rec, kind)
+    pcall(listeners[i], rec, kind, extra)
   end
 end
 
@@ -348,12 +349,15 @@ local function Patterns()
     passSelfAuto = MakePattern(LootFormat(_G.LOOT_ROLL_PASSED_SELF_AUTO)),
     deSelf = MakePattern(LootFormat(_G.LOOT_ROLL_DISENCHANT_SELF)),
     needOther = MakePattern(LootFormat(_G.LOOT_ROLL_NEED)),
+    needOtherOS = MakePattern(LootFormat(_G.LOOT_ROLL_NEED_OFF_SPEC)),
+    needOtherMS = MakePattern(LootFormat(_G.LOOT_ROLL_NEED_MAIN_SPEC)),
     greedOther = MakePattern(LootFormat(_G.LOOT_ROLL_GREED)),
     passOther = MakePattern(LootFormat(_G.LOOT_ROLL_PASSED)),
     passAuto = MakePattern(LootFormat(_G.LOOT_ROLL_PASSED_AUTO)),
     passAutoF = MakePattern(LootFormat(_G.LOOT_ROLL_PASSED_AUTO_FEMALE)),
     deOther = MakePattern(LootFormat(_G.LOOT_ROLL_DISENCHANT)),
     rolledNeed = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_NEED)),
+    rolledNeedOS = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_NEED_OFF_SPEC)),
     rolledNeedBonus = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_NEED_ROLE_BONUS)),
     rolledGreed = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_GREED)),
     rolledDE = MakePattern(LootFormat(_G.LOOT_ROLL_ROLLED_DE)),
@@ -370,9 +374,12 @@ local function Patterns()
   }
   local noSpamKinds = {
     { "NEED", "need" },
+    { "NEED_MAIN_SPEC", "need" },
     { "NEED_OFF_SPEC", "need" },
+    { "NEED_ROLE_BONUS", "need" },
     { "GREED", "greed" },
     { "DE", "disenchant" },
+    { "DISENCHANT", "disenchant" },
     { "TRANSMOG", "transmog" },
     { "TRANSMOGRIFICATION", "transmog" },
   }
@@ -408,8 +415,36 @@ local function PruneRecords()
   end
 end
 
+local function InTrackedInstance()
+  if Helper.LootRoll and type(Helper.LootRoll.InDungeon) == "function" then
+    local ok, res = pcall(Helper.LootRoll.InDungeon)
+    if ok then return res == true end
+  end
+  if type(IsInInstance) == "function" then
+    local ok, inInst, instType = pcall(IsInInstance)
+    if ok and Plain(inInst) == true then
+      local t = Plain(instType)
+      return t == "party" or t == "raid"
+    end
+  end
+  return false
+end
+
 local function CreateRecord(link, lhID, rollID)
   nextSeq = nextSeq + 1
+  local inDungeon = InTrackedInstance()
+  local zone = nil
+  if not inDungeon then
+    local rawZone = Read(GetRealZoneText)
+    if type(rawZone) ~= "string" or rawZone == "" then
+      rawZone = Read(_G.GetZoneText)
+    end
+    if Helper.LootRoll and type(Helper.LootRoll.ShortZoneName) == "function" then
+      zone = Helper.LootRoll.ShortZoneName(rawZone)
+    elseif type(rawZone) == "string" and rawZone ~= "" then
+      zone = rawZone
+    end
+  end
   local rec = {
     id = nextSeq,
     lhID = lhID,
@@ -417,6 +452,9 @@ local function CreateRecord(link, lhID, rollID)
     itemID = ItemIDOf(link),
     itemKey = ItemKeyOf(link),
     link = link,
+    inDungeon = inDungeon,
+    isWorld = not inDungeon,
+    zone = zone,
     rolls = {},
     myChoice = nil,
     myRoll = nil,
@@ -446,6 +484,14 @@ local function LinkMatchesRecord(rec, key, id)
   return id ~= nil and rec.itemID == id
 end
 
+local function HasPendingVisibleRoll(itemID, rollID)
+  if Helper.LootRoll and type(Helper.LootRoll.HasPendingVisibleRoll) == "function" then
+    local ok, pending = pcall(Helper.LootRoll.HasPendingVisibleRoll, itemID, rollID)
+    if ok then return pending == true end
+  end
+  return false
+end
+
 local function FindRecord(link, lhID, mode)
   local key = ItemKeyOf(link)
   local id = ItemIDOf(link)
@@ -462,14 +508,29 @@ local function FindRecord(link, lhID, mode)
     end
     return nil
   end
+  if mode == "pendingLootResolve" then
+    if not key and not id then return nil end
+    local now = Clock()
+    for i = 1, #records do
+      local rec = records[i]
+      if not rec.resolved and LinkMatchesRecord(rec, key, id)
+        and (now - (rec.createdAt or 0)) <= 150
+        and not HasPendingVisibleRoll(rec.itemID, rec.rollID) then
+        return rec
+      end
+    end
+    return nil
+  end
   if lhID and recordsByLhID[lhID] then
     local rec = recordsByLhID[lhID]
-    if link and (not rec.link or rec.link == "") then
-      rec.link = link
-      rec.itemID = rec.itemID or id
-      rec.itemKey = rec.itemKey or key
+    if (not key and not id) or LinkMatchesRecord(rec, key, id) then
+      if link and (not rec.link or rec.link == "") then
+        rec.link = link
+        rec.itemID = rec.itemID or id
+        rec.itemKey = rec.itemKey or key
+      end
+      return rec
     end
-    return rec
   end
   if not key and not id then return nil end
   for i = 1, #records do
@@ -481,6 +542,20 @@ local function FindRecord(link, lhID, mode)
       end
       if link and (not rec.link or rec.link == "") then rec.link = link end
       return rec
+    end
+  end
+  if mode == "resolve" then
+    local now = Clock()
+    for i = #records, 1, -1 do
+      local rec = records[i]
+      if rec.resolvedByLootItem == true and rec.resolvedAt and (now - rec.resolvedAt) <= 10
+        and LinkMatchesRecord(rec, key, id) and (not lhID or not rec.lhID or rec.lhID == lhID) then
+        if lhID and not rec.lhID then
+          rec.lhID = lhID
+          recordsByLhID[lhID] = rec
+        end
+        return rec
+      end
     end
   end
   if mode == "recent" then
@@ -501,7 +576,8 @@ local function FindRecord(link, lhID, mode)
 end
 
 local function GetOrCreateRecord(link, lhID, allowRecent)
-  local rec = FindRecord(link, lhID, allowRecent and "recent" or "unresolved")
+  local mode = (type(allowRecent) == "string" and allowRecent) or (allowRecent and "recent" or "unresolved")
+  local rec = FindRecord(link, lhID, mode)
   if rec then return rec end
   return CreateRecord(link, lhID, nil)
 end
@@ -984,6 +1060,15 @@ end
 
 -- Hover tooltip preview (shared by chat hyperlink hover & LootRollDrawer cards) ---------------------------
 
+local QUALITY_FALLBACK_RGB = {
+  [0] = { 0.62, 0.62, 0.62 },
+  [1] = { 1.00, 1.00, 1.00 },
+  [2] = { 0.12, 1.00, 0.00 },
+  [3] = { 0.00, 0.44, 0.87 },
+  [4] = { 0.64, 0.21, 0.93 },
+  [5] = { 1.00, 0.50, 0.00 },
+}
+
 local function ItemQualityRGB(link, quality)
   if type(link) == "string" then
     local rh, gh, bh = link:match("|c%x%x(%x%x)(%x%x)(%x%x)")
@@ -991,10 +1076,17 @@ local function ItemQualityRGB(link, quality)
       local r, g, b = tonumber(rh, 16), tonumber(gh, 16), tonumber(bh, 16)
       if r and g and b then return r / 255, g / 255, b / 255 end
     end
+    if quality == nil then
+      quality = tonumber(link:match("|cnIQ(%d+):"))
+    end
   end
-  if type(quality) == "number" and type(ITEM_QUALITY_COLORS) == "table" and type(ITEM_QUALITY_COLORS[quality]) == "table" then
-    local c = ITEM_QUALITY_COLORS[quality]
-    if c.r and c.g and c.b then return c.r, c.g, c.b end
+  if type(quality) == "number" then
+    if type(ITEM_QUALITY_COLORS) == "table" and type(ITEM_QUALITY_COLORS[quality]) == "table" then
+      local c = ITEM_QUALITY_COLORS[quality]
+      if c.r and c.g and c.b then return c.r, c.g, c.b end
+    end
+    local fb = QUALITY_FALLBACK_RGB[quality]
+    if fb then return fb[1], fb[2], fb[3] end
   end
   return 1, 1, 1
 end
@@ -1018,6 +1110,9 @@ function Chat.PopulateHoverTooltip(rec, owner, anchor, footerText)
   local title = (type(rec.link) == "string" and rec.link ~= "") and ItemDisplayName(rec.link) or (rec.name or "Item")
   local tr, tg, tb = ItemQualityRGB(rec.link, rec.quality)
   pcall(GameTooltip.SetText, GameTooltip, title, tr, tg, tb)
+  if rec.isWorld and type(rec.zone) == "string" and rec.zone ~= "" then
+    pcall(GameTooltip.AddLine, GameTooltip, "World Loot · " .. rec.zone, 0.56, 0.62, 0.70)
+  end
 
   local buckets = BuildGroupedRolls(rec)
   local colorByKey = AssignRollColors(rec, buckets)
@@ -1141,8 +1236,17 @@ function Chat.PopulateHoverTooltip(rec, owner, anchor, footerText)
     end
   end
 
-  if type(footerText) == "string" and footerText ~= "" then
-    pcall(GameTooltip.AddLine, GameTooltip, footerText, 0.40, 0.78, 1.0)
+  if type(footerText) == "table" then
+    for i = 1, #footerText do
+      local row = footerText[i]
+      if type(row) == "table" and row[1] then
+        AddTooltipRow(row[1], row[2] or " ", 0.56, 0.64, 0.74, 0.56, 0.64, 0.74)
+      elseif type(row) == "string" and row ~= "" then
+        pcall(GameTooltip.AddLine, GameTooltip, row, 0.40, 0.78, 1.0, true)
+      end
+    end
+  elseif type(footerText) == "string" and footerText ~= "" then
+    pcall(GameTooltip.AddLine, GameTooltip, footerText, 0.40, 0.78, 1.0, true)
   end
   if type(GameTooltip.Show) == "function" then
     pcall(GameTooltip.Show, GameTooltip)
@@ -1241,9 +1345,58 @@ local function CacheLineDecision(lineID, decision)
   lineDecisions[lineID] = decision
 end
 
+-- Strict bare-link check for LOOT_ROLL_STARTED: strips only |HlootHistory:...|h prefix and requires
+-- the entire remaining message to be a single item hyperlink with zero extra words so unrecognized
+-- winner/roll lines are NEVER silently swallowed by a ^(.+)$ pattern.
+local function ExtractBareItemLink(text)
+  local body = text:gsub("|HlootHistory:[^|]*|h.-|h:?%s*", "")
+  body = body:gsub("^%s+", ""):gsub("%s+$", "")
+  if body:match("^|cn[^:]+:|Hitem:[^|]+|h%[[^%]]+%]|h|r$")
+      or body:match("^|c%x%x%x%x%x%x%x%x|Hitem:[^|]+|h%[[^%]]+%]|h|r$")
+      or body:match("^|Hitem:[^|]+|h%[[^%]]+%]|h$") then
+    return body
+  end
+  return nil
+end
+
+-- Defensive fallback for |HlootHistory: winner lines if a Forever hotfix adds a new NO_SPAM variant.
+local function MatchFallbackWon(text)
+  local body = text:gsub("|HlootHistory:[^|]*|h.-|h:?%s*", "")
+  body = body:gsub("|Hplayer:[^|]*|h%[?([^%]|]*)%]?|h", "%1")
+  local who, choiceWord, rollStr, link = body:match("^(.+) %(([^%-]+)%- (%d+)[^%)]*%) [Ww]on: (.+)$")
+  if who and link and link:find("|Hitem:", 1, true) then
+    who = who:gsub("^%s+", ""):gsub("%s+$", "")
+    local isMe = (who == "You") or IsMe(who)
+    return link, tonumber(rollStr), isMe and PlayerName() or who, NormalizeChoiceWord(choiceWord), isMe
+  end
+  local who2, link2 = body:match("^(.+) [Ww]on: (.+)$")
+  if who2 and link2 and link2:find("|Hitem:", 1, true) then
+    who2 = who2:gsub("^%s+", ""):gsub("%s+$", "")
+    local isMe = (who2 == "You") or IsMe(who2)
+    return link2, nil, isMe and PlayerName() or who2, nil, isMe
+  end
+  return nil
+end
+
+local function ForwardLiveVote(link, rollID, lhID, name, choice, rollNum)
+  if not (Helper.LootRoll and type(Helper.LootRoll.RecordLiveVote) == "function") then return end
+  if type(name) ~= "string" or name == "" or IsMe(name) then return end
+  pcall(Helper.LootRoll.RecordLiveVote, link, rollID, lhID, Plain(name) or name, choice, rollNum, LookupClass(name, false))
+end
+
 local function IngestChatMessage(text, lineID)
-  if type(lineID) == "number" and lineID > 0 and lineDecisions[lineID] ~= nil then
+  local hasLineID = type(lineID) == "number" and lineID > 0
+  if hasLineID and lineDecisions[lineID] ~= nil then
     return lineDecisions[lineID]
+  end
+  local nowClock = Clock()
+  if not hasLineID then
+    for i = #zeroLineCache, 1, -1 do
+      local entry = zeroLineCache[i]
+      if entry and entry.text == text and (nowClock - entry.at) <= 0.05 then
+        return entry.decision
+      end
+    end
   end
 
   local p = Patterns()
@@ -1252,11 +1405,33 @@ local function IngestChatMessage(text, lineID)
 
   local function finish(act, rec)
     decision = { action = act, rec = rec }
-    CacheLineDecision(lineID, decision)
+    if hasLineID then
+      CacheLineDecision(lineID, decision)
+    else
+      zeroLineCache[#zeroLineCache + 1] = { text = text, at = nowClock, decision = decision }
+      while #zeroLineCache > 8 do
+        table.remove(zeroLineCache, 1)
+      end
+    end
     if act == "replace" and rec then
       NotifyListeners(rec, "resolved")
     end
     return decision
+  end
+
+  local function finishResolved(rec)
+    local upgraded = (rec.resolvedByLootItem == true)
+    rec.resolvedByLootItem = nil
+    rec.resolved = true
+    rec.resolvedAt = Clock()
+    if upgraded then
+      UpdateRenderedFrames(rec)
+      NotifyListeners(rec, "resolved")
+      if next(rec.renderedByFrame) ~= nil then
+        return finish("suppress", rec)
+      end
+    end
+    return finish("replace", rec)
   end
 
   -- 1. Resolution: no-spam winner lines
@@ -1267,15 +1442,13 @@ local function IngestChatMessage(text, lineID)
       local link, num, name = ExtractRollArgs(a)
       if link then
         if ns.me or not name then name = PlayerName() end
-        local rec = GetOrCreateRecord(link, lhID, false)
+        local rec = GetOrCreateRecord(link, lhID, "resolve")
         UpsertRoll(rec, name, ns.kind, num, ns.me)
         rec.winner = ns.me and PlayerName() or name
         rec.winnerIsMe = ns.me or IsMe(name)
         if num then rec.winnerRoll = num end
         rec.winnerChoice = ns.kind
-        rec.resolved = true
-        rec.resolvedAt = Clock()
-        return finish("replace", rec)
+        return finishResolved(rec)
       end
     end
   end
@@ -1285,15 +1458,13 @@ local function IngestChatMessage(text, lineID)
   if a then
     local link = ExtractRollArgs(a)
     if link then
-      local rec = GetOrCreateRecord(link, lhID, false)
+      local rec = GetOrCreateRecord(link, lhID, "resolve")
       rec.winner = PlayerName()
       rec.winnerIsMe = true
       rec.winnerRoll = rec.myRoll or rec.winnerRoll
       rec.winnerChoice = rec.myChoice or rec.winnerChoice
       SyncWinnerFromRolls(rec)
-      rec.resolved = true
-      rec.resolvedAt = Clock()
-      return finish("replace", rec)
+      return finishResolved(rec)
     end
   end
 
@@ -1302,13 +1473,11 @@ local function IngestChatMessage(text, lineID)
   if a then
     local link, _, name = ExtractRollArgs(a)
     if link and name then
-      local rec = GetOrCreateRecord(link, lhID, false)
+      local rec = GetOrCreateRecord(link, lhID, "resolve")
       rec.winner = IsMe(name) and PlayerName() or name
       rec.winnerIsMe = IsMe(name)
       SyncWinnerFromRolls(rec)
-      rec.resolved = true
-      rec.resolvedAt = Clock()
-      return finish("replace", rec)
+      return finishResolved(rec)
     end
   end
 
@@ -1331,6 +1500,9 @@ local function IngestChatMessage(text, lineID)
     if not link or not name then return nil end
     local rec = GetOrCreateRecord(link, lhID, true)
     UpsertRoll(rec, name, kind, num)
+    if not IsMe(name) then
+      ForwardLiveVote(link, rec.rollID, lhID, name, kind, num)
+    end
     if rec.resolved then
       SyncWinnerFromRolls(rec)
       UpdateRenderedFrames(rec)
@@ -1338,7 +1510,7 @@ local function IngestChatMessage(text, lineID)
     return finish("suppress", rec)
   end
 
-  a = MatchPattern(p.rolledNeed, text) or MatchPattern(p.rolledNeedBonus, text)
+  a = MatchPattern(p.rolledNeed, text) or MatchPattern(p.rolledNeedOS, text) or MatchPattern(p.rolledNeedBonus, text)
   if a then return handleRolled("need", a) or finish("pass") end
 
   a = MatchPattern(p.rolledGreed, text)
@@ -1399,6 +1571,7 @@ local function IngestChatMessage(text, lineID)
         UpsertRoll(rec, PlayerName(), "autopass", nil, true)
       else
         UpsertRoll(rec, name, "pass")
+        ForwardLiveVote(link, rec.rollID, lhID, name, "pass")
       end
       return finish("suppress", rec)
     end
@@ -1409,10 +1582,16 @@ local function IngestChatMessage(text, lineID)
     if not link or not name then return nil end
     local rec = GetOrCreateRecord(link, lhID, false)
     UpsertRoll(rec, name, kind)
+    if not IsMe(name) then
+      ForwardLiveVote(link, rec.rollID, lhID, name, kind)
+    end
+    if kind == "need" and not IsMe(name) and not rec.resolved then
+      NotifyListeners(rec, "need", Plain(name) or name)
+    end
     return finish("suppress", rec)
   end
 
-  a = MatchPattern(p.needOther, text)
+  a = MatchPattern(p.needOther, text) or MatchPattern(p.needOtherOS, text) or MatchPattern(p.needOtherMS, text)
   if a then return handleOtherSelection("need", a) or finish("pass") end
 
   a = MatchPattern(p.greedOther, text)
@@ -1424,38 +1603,73 @@ local function IngestChatMessage(text, lineID)
   a = MatchPattern(p.passOther, text)
   if a then return handleOtherSelection("pass", a) or finish("pass") end
 
-  -- 8. LOOT_ROLL_STARTED ("|HlootHistory:%d|h[Loot]|h: %s") — MUST require |HlootHistory: and |Hitem:
-  --    so stripping the prefix never matches non-roll chat lines.
-  if lhID and text:find("|Hitem:", 1, true) and p.started then
-    a = MatchPattern(p.started, text)
-    if a then
-      local link = ExtractRollArgs(a)
-      if link then
-        local rec = GetOrCreateRecord(link, lhID, false)
-        return finish("suppress", rec)
+  -- 8. Defensive |HlootHistory: fallback winner matcher + strict bare-link LOOT_ROLL_STARTED check
+  if lhID and text:find("|Hitem:", 1, true) then
+    local fLink, fNum, fWho, fChoice, fIsMe = MatchFallbackWon(text)
+    if fLink and fWho then
+      local rec = GetOrCreateRecord(fLink, lhID, "resolve")
+      if fChoice or fNum then
+        UpsertRoll(rec, fWho, fChoice, fNum, fIsMe)
       end
+      rec.winner = fWho
+      rec.winnerIsMe = fIsMe == true
+      if fNum then rec.winnerRoll = fNum end
+      if fChoice then rec.winnerChoice = fChoice end
+      SyncWinnerFromRolls(rec)
+      return finishResolved(rec)
+    end
+    local bareLink = ExtractBareItemLink(text)
+    if bareLink then
+      local rec = GetOrCreateRecord(bareLink, lhID, false)
+      return finish("suppress", rec)
     end
   end
 
-  -- 9. Immediate duplicate "You receive loot: [Item]" / "Winner receives loot: [Item]." after a won roll
-  if settings and settings.compactChatHideLooted ~= false then
-    a = MatchPattern(p.lootSelfMulti, text) or MatchPattern(p.lootSelf, text)
-    if a then
-      local link = ExtractRollArgs(a)
-      local rec = link and FindRecord(link, nil, "lootAbsorb")
-      if rec and rec.winnerIsMe then
-        rec.lootLineAbsorbed = true
-        return finish("suppress", rec)
-      end
-    else
-      a = MatchPattern(p.lootOtherMulti, text) or MatchPattern(p.lootOther, text)
-      if a then
-        local link, _, who = ExtractRollArgs(a)
-        local rec = link and who and FindRecord(link, nil, "lootAbsorb")
-        if rec and rec.winner and SamePlayer(who, rec.winner) then
-          rec.lootLineAbsorbed = true
-          return finish("suppress", rec)
+  -- 9. "You receive loot: [Item]" / "Winner receives loot: [Item]."
+  --    (a) Suppress immediate duplicate after an already-resolved roll when compactChatHideLooted is on.
+  --    (b) Fallback-resolve an unresolved pending roll (already rolled/auto-greeded by player) so
+  --        silent-won / Auto-Greed drops still record the winner and trigger the Ghost Peek Toast!
+  local lootArgs = MatchPattern(p.lootSelfMulti, text) or MatchPattern(p.lootSelf, text)
+  local lootIsSelf = lootArgs ~= nil
+  if not lootArgs then
+    lootArgs = MatchPattern(p.lootOtherMulti, text) or MatchPattern(p.lootOther, text)
+  end
+  if lootArgs then
+    local link, _, who = ExtractRollArgs(lootArgs)
+    if link and (lootIsSelf or (type(who) == "string" and who ~= "")) then
+      if settings and settings.compactChatHideLooted ~= false then
+        local absorbed = FindRecord(link, nil, "lootAbsorb")
+        if absorbed and ((lootIsSelf and absorbed.winnerIsMe)
+            or (not lootIsSelf and absorbed.winner and SamePlayer(who, absorbed.winner))) then
+          absorbed.lootLineAbsorbed = true
+          return finish("suppress", absorbed)
         end
+      end
+      local pending = FindRecord(link, nil, "pendingLootResolve")
+      if not pending and Helper.LootRoll and type(Helper.LootRoll.FindUnresolvedEntryForItem) == "function" then
+        local ok, entry = pcall(Helper.LootRoll.FindUnresolvedEntryForItem, link)
+        if ok and type(entry) == "table" then
+          pending = CreateRecord(entry.link or link, entry.lootHistoryID, entry.rollID)
+          if type(entry.rolls) == "table" then
+            for i = 1, #entry.rolls do
+              local r = entry.rolls[i]
+              if type(r) == "table" and r.name then
+                UpsertRoll(pending, r.name, r.choice, r.roll, r.isMe == true)
+              end
+            end
+          end
+        end
+      end
+      if pending then
+        local winnerName = lootIsSelf and PlayerName() or (IsMe(who) and PlayerName() or who)
+        pending.winner = winnerName
+        pending.winnerIsMe = lootIsSelf or IsMe(who)
+        SyncWinnerFromRolls(pending)
+        pending.resolved = true
+        pending.resolvedAt = Clock()
+        pending.resolvedByLootItem = true
+        pending.lootLineAbsorbed = true
+        return finish("replace", pending)
       end
     end
   end
@@ -1547,6 +1761,7 @@ function Chat.ResetForTests()
   recordsByRollID = {}
   lineDecisions = {}
   lineOrder = {}
+  zeroLineCache = {}
   rosterClasses = {}
   tooltipRecordID = nil
   tooltipOwner = nil
@@ -1600,11 +1815,28 @@ Helper.Feature(function()
     end, Chat)
   end
 
+  Helper.On("ZONE_CHANGED_NEW_AREA", function()
+    recordsByRollID = {}
+    RefreshRosterClasses()
+  end)
+
   Helper.On("START_LOOT_ROLL", function(rollID)
     if not IsActive() then return end
     local id = tonumber(Plain(rollID))
-    if not id or recordsByRollID[id] then return end
+    if not id then return end
     local link = type(GetLootRollItemLink) == "function" and Read(GetLootRollItemLink, id) or nil
+    if (type(link) ~= "string" or link == "") and Helper.LootRoll and type(Helper.LootRoll.FindEntryByRollID) == "function" then
+      local ok, entry = pcall(Helper.LootRoll.FindEntryByRollID, id)
+      if ok and type(entry) == "table" and type(entry.link) == "string" and entry.link ~= "" then
+        link = entry.link
+      end
+    end
+    local existing = recordsByRollID[id]
+    if existing and not existing.resolved then
+      if type(link) ~= "string" or link == "" or LinkMatchesRecord(existing, ItemKeyOf(link), ItemIDOf(link)) then
+        return
+      end
+    end
     if type(link) == "string" and link ~= "" then
       CreateRecord(link, nil, id)
     end
@@ -1614,8 +1846,9 @@ Helper.Feature(function()
     if not IsActive() then return end
     local link = Plain(itemLink)
     if type(link) ~= "string" or link == "" then return end
-    local rec = FindRecord(link, nil, "recent")
+    local rec = FindRecord(link, nil, "resolve") or FindRecord(link, nil, "recent")
     if not rec then return end
+    local wasResolved = (rec.resolved == true and rec.resolvedByLootItem ~= true)
     local rt = tonumber(Plain(rollType))
     local choice = ROLL_TYPE_TO_CHOICE[rt] or rec.myChoice
     local rollNum = tonumber(Plain(roll))
@@ -1624,8 +1857,14 @@ Helper.Feature(function()
     rec.winnerIsMe = true
     if rollNum and rollNum > 0 then rec.winnerRoll = rollNum end
     if choice then rec.winnerChoice = choice end
-    if rec.resolved then
+    rec.resolved = true
+    rec.resolvedByLootItem = nil
+    if not rec.resolvedAt then rec.resolvedAt = Clock() end
+    if wasResolved then
       UpdateRenderedFrames(rec)
+    else
+      UpdateRenderedFrames(rec)
+      NotifyListeners(rec, "resolved")
     end
   end)
 
@@ -1636,14 +1875,30 @@ Helper.Feature(function()
     if not (ok and type(info) == "table") then return end
     local link = Plain(info.itemHyperlink)
     if type(link) ~= "string" or link == "" then return end
-    local rec = FindRecord(link, nil, "recent")
-    if not rec then return end
+    local rec = FindRecord(link, nil, "resolve") or FindRecord(link, nil, "recent")
     local S = Enum and Enum.EncounterLootDropRollState or {}
     local function mapState(st)
       if st == (S.NeedMainSpec or 0) or st == (S.NeedOffSpec or 1) then return "need" end
       if st == (S.Greed or 3) then return "greed" end
       if st == (S.Pass or 5) then return "pass" end
     end
+    if not rec then
+      if type(info.rollInfos) == "table" then
+        for i = 1, #info.rollInfos do
+          local r = info.rollInfos[i]
+          if type(r) == "table" and Plain(r.isSelf) ~= true then
+            local choice = mapState(Plain(r.state))
+            local rollVal = tonumber(Plain(r.roll))
+            local who = Plain(r.playerName)
+            if who and choice then
+              ForwardLiveVote(link, nil, nil, who, choice, rollVal)
+            end
+          end
+        end
+      end
+      return
+    end
+    local wasResolved = (rec.resolved == true and rec.resolvedByLootItem ~= true)
     if type(info.rollInfos) == "table" then
       for i = 1, #info.rollInfos do
         local r = info.rollInfos[i]
@@ -1654,13 +1909,39 @@ Helper.Feature(function()
           local who = isSelf and PlayerName() or Plain(r.playerName)
           if who and (choice or rollVal) then
             UpsertRoll(rec, who, choice, rollVal, isSelf)
+            if not isSelf and choice then
+              ForwardLiveVote(link, rec.rollID, nil, who, choice, rollVal)
+            end
           end
         end
+      end
+    end
+    if Plain(info.allPassed) == true then
+      rec.allPassed = true
+      rec.resolved = true
+      rec.resolvedByLootItem = nil
+      if not rec.resolvedAt then rec.resolvedAt = Clock() end
+    elseif type(info.winner) == "table" then
+      local wSelf = Plain(info.winner.isSelf) == true
+      local wName = wSelf and PlayerName() or Plain(info.winner.playerName)
+      if type(wName) == "string" and wName ~= "" then
+        rec.winner = wName
+        rec.winnerIsMe = wSelf or IsMe(wName)
+        local wRoll = tonumber(Plain(info.winner.roll))
+        if wRoll and wRoll > 0 then rec.winnerRoll = wRoll end
+        local wChoice = mapState(Plain(info.winner.state))
+        if wChoice then rec.winnerChoice = wChoice end
+        rec.resolved = true
+        rec.resolvedByLootItem = nil
+        if not rec.resolvedAt then rec.resolvedAt = Clock() end
       end
     end
     if rec.resolved then
       SyncWinnerFromRolls(rec)
       UpdateRenderedFrames(rec)
+      if not wasResolved then
+        NotifyListeners(rec, "resolved")
+      end
     end
   end)
 end)

@@ -545,6 +545,11 @@ local function LootRollStrip(db)
   local n = LootRollRuleCount(db)
   return {
     chips = LootRollChips(db),
+    toggle = {
+      key = "historyDrawer",
+      label = "History drawer",
+      tip = "Shows a compact collapsible loot history rail docked to any screen edge and silences loot rolls from chat (turn off to use compact expandable rolls with hover in chat). Right-click its tab to flip sides or change expand direction; left-click any drop card to expand Auto-Columnar rolls; right-click any drop card for Auto-Greed/Pass.",
+    },
     action = {
       label = n > 0 and ("Manage auto-rules (%d)"):format(n) or "Manage auto-rules",
       style = "primary",
@@ -558,15 +563,15 @@ end
 
 Declare{
   key = "lootRoll", title = "Loot rolls",
-  aliases = { "rolls", "roll", "lootroll", "lootrolls", "rules", "auto rules", "Loot roll", "Accessible loot rolls", "Dungeon loot rolls" },
+  aliases = { "rolls", "roll", "lootroll", "lootrolls", "rules", "auto rules", "drawer", "loot drawer", "history drawer", "world loot", "Loot roll", "Accessible loot rolls", "Dungeon loot rolls" },
   command = "rolls",
   icon = "INV_Misc_Dice_01", group = "Bags & Vendors", section = true, perChar = true, position = "lootRoll",
   frames = { lootRoll = "Loot roll window", lootRollDrawer = "Loot history drawer" },
   frameFilter = function(key, db) return key ~= "lootRollDrawer" or db.historyDrawer == true end,
   description = "Modern loot roll cards anywhere with BoP auto-confirm, Auto-Greed/Pass rules, High-Contrast mode, and 10-run history.",
   rowTip = "Replaces Blizzard's group loot popups anywhere (dungeons, raids, open world) with clean, wide Need / Greed / Pass cards, automatic BoP roll confirmation, per-character Auto-Greed / Auto-Pass item rules, an in-window High-Contrast (Accessibility) toggle, and collapsible 10-run dungeon & raid roll history.",
-  defaults = { enabled = false, autoConfirm = true, reportChat = true, compactChat = true, compactChatScope = "general", compactChatHideLooted = true, historyDrawer = false, drawerEdge = "left", drawerAutoExpand = true, drawerWidth = 420, drawerPinned = false, autoRules = {}, highContrast = false, clickGrace = true, buttonSize = 48, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
-  prefs = { "enabled", "autoConfirm", "reportChat", "compactChat", "compactChatScope", "compactChatHideLooted", "historyDrawer", "drawerEdge", "drawerAutoExpand", "drawerWidth", "drawerPinned", "autoRules", "highContrast", "clickGrace", "buttonSize", "maxVisible", "growDirection", "showTimerText", "keybinds" },
+  defaults = { enabled = false, autoConfirm = true, reportChat = true, compactChat = true, compactChatScope = "general", compactChatHideLooted = true, historyDrawer = false, drawerEdge = "left", drawerOnLoot = "toast", drawerWidth = 420, drawerPinned = false, autoRules = {}, highContrast = false, clickGrace = true, buttonSize = 48, maxVisible = 3, growDirection = "up", showTimerText = true, keybinds = true, history = {} },
+  prefs = { "enabled", "autoConfirm", "reportChat", "compactChat", "compactChatScope", "compactChatHideLooted", "historyDrawer", "drawerEdge", "drawerOnLoot", "drawerWidth", "drawerPinned", "autoRules", "highContrast", "clickGrace", "buttonSize", "maxVisible", "growDirection", "showTimerText", "keybinds" },
   status = function(db)
     local dungeon, runCount, total = LootRollStats(db)
     local ruleCount = LootRollRuleCount(db)
@@ -579,9 +584,9 @@ Declare{
   end,
   statusChips = LootRollChips,
   strip = LootRollStrip,
-  cardOrder = { "behaviour", "appearance", "lists" },
-  columns = { left = { "behaviour", "appearance" }, right = { "lists" }, split = 0.48 },
-  cardTitles = { appearance = "Style, layout & position", lists = "Dungeon & raid history" },
+  cardOrder = { "behaviour", "appearance", "drawer", "lists" },
+  columns = { left = { "behaviour", "appearance" }, right = { "drawer", "lists" }, split = 0.48 },
+  cardTitles = { appearance = "Style, layout & position", drawer = "Loot history drawer", lists = "Dungeon & raid history" },
   openCards = { appearance = true, lists = true },
   cardSummary = {
     appearance = function(db)
@@ -648,22 +653,29 @@ Declare{
       end },
     Word("Reset position", "reset", "Puts the loot roll window back where it started.", { name = "Reset loot roll position", card = "appearance" }),
     { type = "action", label = "Browse history", card = "lists", header = true, noEdit = true,
-      tip = "Opens the searchable, paginated Loot roll history browser across all 10 saved dungeon & raid runs.",
+      tip = "Opens the searchable, paginated Loot roll history browser across all 10 saved dungeon & raid runs plus World Loot.",
       run = function()
         if Helper.LootRoll and Helper.LootRoll.OpenHistoryManager then Helper.LootRoll.OpenHistoryManager()
         elseif Helper.Managers and Helper.Managers.OpenLootHistory then Helper.Managers.OpenLootHistory() end
       end },
-    { type = "toggle", key = "historyDrawer", label = "Dockable loot history drawer", cmd = "drawer", card = "lists",
-      tip = "Shows a compact collapsible loot history rail docked to any screen edge and silences loot rolls from chat (turn off to use compact expandable rolls with hover in chat). Right-click its tab to flip sides or change expand direction; left-click any drop card to expand Auto-Columnar rolls; right-click any drop card for Auto-Greed/Pass." },
-    { type = "choice", key = "drawerEdge", label = "Drawer dock edge", cmd = "drawer", card = "lists", columns = 4,
+    { type = "action", label = "Preview toast", card = "drawer", header = true, noEdit = true,
+      when = function(db) return db.historyDrawer == true end,
+      tip = "Tucks the drawer and shows 2 sample translucent ghost roll notifications so you can see how they appear and fade out.",
+      run = function()
+        if Helper.LootRollDrawer and Helper.LootRollDrawer.TestGhostToast then
+          Helper.LootRollDrawer.TestGhostToast()
+        end
+      end },
+    { type = "choice", key = "drawerEdge", label = "Drawer dock edge", cmd = "drawer", card = "drawer", columns = 4,
       choices = { { "left", "Left" }, { "right", "Right" }, { "top", "Top" }, { "bottom", "Bottom" } },
       when = function(db) return db.historyDrawer == true end,
       tip = "Screen edge where the loot drawer handle docks and which direction it expands. You can also right-click the handle at any time to flip or switch edges." },
-    { type = "toggle", key = "drawerAutoExpand", label = "Auto-expand drawer on new loot", card = "lists",
+    { type = "choice", key = "drawerOnLoot", label = "On new loot", card = "drawer", columns = 3,
+      choices = { { "toast", "Ghost toast" }, { "expand", "Full drawer" }, { "badge", "Badge only" } },
       when = function(db) return db.historyDrawer == true end,
-      tip = "Automatically slides the drawer open when a new loot roll resolves. Turn off to keep it tucked with a NEW badge on the handle." },
-    { type = "choice", key = "drawerWidth", label = "Drawer width & columns", card = "lists", columns = 3,
-      choices = { { 360, "Compact (1 col)" }, { 420, "Standard (2 cols)" }, { 540, "Wide (3 cols)" } },
+      tip = "Ghost toast peeks translucent notification cards for the 1-3 drops that just resolved and fades them out after 5s (hover pauses fade & shows all rolls; click opens the drawer). Full drawer slides open the full history panel. Badge only stays tucked with a NEW indicator on the handle." },
+    { type = "choice", key = "drawerWidth", label = "Drawer width & columns", card = "drawer", columns = 3,
+      choices = { { 360, "1 col (360)" }, { 420, "2 cols (420)" }, { 540, "3 cols (540)" } },
       when = function(db) return db.historyDrawer == true end,
       tip = "Controls drawer panel width and Auto-Columnar density (1, 2, or 3 roll columns)." },
     { type = "custom", render = "lootRollRules", card = "lists", label = "Auto-roll rules",

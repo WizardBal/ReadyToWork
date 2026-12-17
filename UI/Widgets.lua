@@ -299,8 +299,12 @@ function W.Button(parent, text, style)
   b.bg, b.border = W.Surface(b, "md", W.colors.surface, W.colors.border)
   b.highlight = W.Highlight(b, "md")
   b.label = W.Font(b, "small")
-  b.label:SetPoint("CENTER")
+  b.label:SetPoint("LEFT", b, "LEFT", 8, 0)
+  b.label:SetPoint("RIGHT", b, "RIGHT", -8, 0)
+  b.label:SetHeight(16)
   b.label:SetJustifyH("CENTER")
+  if b.label.SetJustifyV then b.label:SetJustifyV("MIDDLE") end
+  if b.label.SetWordWrap then b.label:SetWordWrap(false) end
   b.label:SetText(text)
   b.SetFill = function(self, r, g, b2, a) W.SetColor(self.bg, r, g, b2, a) end
   W.Style(b, style)

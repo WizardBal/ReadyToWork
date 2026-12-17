@@ -14,6 +14,15 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.6.0",
+    newModule = false,
+    notes = {
+      "Loot rolls — Live Party Vote Pills on Roll Cards, Ghost Peek Toasts & Smart Need Alerts: every active roll card now displays sleek, zero-jump live party vote pills aligned directly above Need, Greed, and Pass with class-colored player names, instant hover tooltips listing everyone's choice plus how many teammates are still rolling, and an unmistakable orange-red Need highlight on the card whenever someone clicks Need. Hovering the item icon on any Loot History Drawer card or Ghost Peek Toast displays the pure native WoW item tooltip (stats, slot, armor, sell price, Shift-compare), while hovering the rest of the card shows the compact columnar roll breakdown. When the Loot History Drawer is tucked and a roll finishes, compact translucent Ghost Peek Toasts (up to 3 stacked) peek beside your handle and fade smoothly after 5 seconds (0 idle OnUpdate); if another player clicks Need after your roll card already closed (e.g. you already Greeded or Auto-Greeded), a 7-second orange-red NEED Ghost Toast alerts you immediately (never duplicating while the roll card is still open). Hover pauses fade; Left-click opens the drawer straight to that drop; Shift-click links; Right-click sets Auto-Greed/Pass; Middle-click dismisses. Choose Ghost toast (default), Full drawer, or Badge only in Settings or right-click the handle, or click Preview toast (/rtw rolls drawer toast).",
+      "Loot rolls — Persisted World Loot (last 50 rolls, colloquial zone shorthand) & context-aware Live Session: open-world party rolls now persist in their own 50-roll World Loot bucket with short colloquial zone tags (EPL, WPL, STV, Silithus, Steppes, SoS, BRM, etc.) without evicting your 10 dungeon/raid runs. Outside a dungeon, Live Session now shows World Loot instead of your last completed dungeon run, switches automatically when you zone in/out, and World Loot is directly selectable in the Run Switcher and Browse history.",
+      "Settings > Loot rolls layout polish: moved the History drawer toggle to the top-right strip beside a compact, properly centered Manage auto-rules button (with Undo), placed the drawer docking & notification options into a dedicated Loot history drawer card directly above Dungeon & raid history that only appears when the drawer is enabled, and shortened width presets to 1 col (360) / 2 cols (420) / 3 cols (540) so labels never truncate.",
+    },
+  },
+  {
     version = "2.5.1",
     newModule = false,
     notes = {
