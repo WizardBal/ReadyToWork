@@ -1,5 +1,9 @@
 # ReadyToWork Changelog
 
+## 2.7.2 (2026-12-18)
+- **Smoother Loot Window scrolling:** Rapidly scrolling through long dungeon or raid runs no longer causes short freezes or micro-stutters, and item tooltips update cleanly as you scroll.
+- **Smaller, faster saved history:** Older dungeon and raid runs are stored much more compactly and duplicate saved data is cleaned up automatically, keeping reloads fast and memory usage light even with up to 100 saved runs.
+
 ## 2.7.1 (2026-12-18)
 - **Loot Window deduplication:** Fixed an issue where dungeon and raid drops could appear twice in Live Session and saved runs, while keeping multiple copies of the same item (like Righteous Orbs) cleanly separated.
 - **Bar profiles trinkets:** Trinkets and other items now restore reliably when switching specs or loading bar profiles—whether equipped, in your bags, or in your bank—and automatically slot in as soon as they are equipped or pulled out.

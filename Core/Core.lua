@@ -17,7 +17,7 @@ do
   local getMeta = C_AddOns and C_AddOns.GetAddOnMetadata
   local ok, version = false, nil
   if type(getMeta) == "function" then ok, version = pcall(getMeta, ADDON, "Version") end
-  Helper.version = ok and type(version) == "string" and version ~= "" and version or "2.7.1"
+  Helper.version = ok and type(version) == "string" and version ~= "" and version or "2.7.2"
 end
 
 local POOR = Enum and Enum.ItemQuality and Enum.ItemQuality.Poor or 0
@@ -520,6 +520,27 @@ function Helper.BindCharacter(saved)
           FillDefaults(char[key], spec.defaults)
         end
       end
+    end
+  end
+
+  local legacyLR = type(saved.lootRoll) == "table" and saved.lootRoll or nil
+  local lh = legacyLR and type(legacyLR.history) == "table" and legacyLR.history or nil
+  if lh then
+    local function tlen(t) return type(t) == "table" and #t or 0 end
+    local legacyEmpty = tlen(lh.items) == 0 and tlen(lh.runs) == 0 and tlen(lh.world) == 0
+    local anyCharHasHistory = false
+    if not legacyEmpty then
+      for _, info in pairs(saved.chars) do
+        local ch = type(info) == "table" and type(info.lootRoll) == "table" and type(info.lootRoll.history) == "table"
+          and info.lootRoll.history or nil
+        if ch and (tlen(ch.items) > 0 or tlen(ch.runs) > 0 or tlen(ch.world) > 0) then
+          anyCharHasHistory = true
+          break
+        end
+      end
+    end
+    if legacyEmpty or anyCharHasHistory then
+      legacyLR.history = nil
     end
   end
 

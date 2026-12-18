@@ -324,10 +324,13 @@ local lootHistoryMgr = Manager.Create({
 
     for rIdx = startR, endR do
       local run = runs[rIdx]
-      if type(run) == "table" and type(run.items) == "table" then
+      local runItems = type(run) == "table"
+        and ((lr and lr.RunItems and lr.RunItems(run)) or (type(run.items) == "table" and run.items) or nil)
+        or nil
+      if type(runItems) == "table" then
         local dungeon = run.dungeon or "Dungeon"
-        for i = #run.items, 1, -1 do
-          local item = run.items[i]
+        for i = #runItems, 1, -1 do
+          local item = runItems[i]
           if type(item) == "table" then
             local display = item.link or item.name or ("Item #" .. tostring(item.itemID or "?"))
             local plain = Strip(display)

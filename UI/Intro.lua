@@ -14,6 +14,14 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.2",
+    newModule = false,
+    notes = {
+      "Smoother Loot Window scrolling: rapidly scrolling through long dungeon or raid runs no longer causes short freezes or micro-stutters, and item tooltips update cleanly as you scroll.",
+      "Smaller, faster saved history: older dungeon and raid runs are stored much more compactly and duplicate saved data is cleaned up automatically, keeping reloads fast and memory usage light even with up to 100 saved runs.",
+    },
+  },
+  {
     version = "2.7.1",
     newModule = false,
     notes = {

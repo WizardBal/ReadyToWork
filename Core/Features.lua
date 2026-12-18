@@ -548,10 +548,27 @@ local function LootRollStats(db)
   local runs = type(h.runs) == "table" and h.runs or {}
   local total, won = 0, 0
   if #runs > 0 then
+    local runStats = Helper.LootRoll and Helper.LootRoll.RunStats
     for _, run in ipairs(runs) do
-      for _, item in ipairs(type(run) == "table" and type(run.items) == "table" and run.items or {}) do
-        total = total + 1
-        if type(item) == "table" and item.winnerIsMe then won = won + 1 end
+      if type(run) == "table" then
+        if type(runStats) == "function" then
+          local c, w = runStats(run)
+          total = total + (c or 0)
+          won = won + (w or 0)
+        elseif type(run.items) == "table" then
+          for _, item in ipairs(run.items) do
+            total = total + 1
+            if type(item) == "table" and item.winnerIsMe then won = won + 1 end
+          end
+        elseif run.id ~= nil and run.id == h.runId and type(h.items) == "table" then
+          for _, item in ipairs(h.items) do
+            total = total + 1
+            if type(item) == "table" and item.winnerIsMe then won = won + 1 end
+          end
+        elseif type(run.itemCount) == "number" then
+          total = total + run.itemCount
+          won = won + (tonumber(run.wonCount) or 0)
+        end
       end
     end
     local latest = (type(h.dungeon) == "string" and h.dungeon ~= "" and h.dungeon)
@@ -571,6 +588,7 @@ end
 
 local function LootRollMaxRuns(db)
   local n = tonumber(db and db.maxHistoryRuns) or 10
+  if not n or n ~= n then n = 10 end
   return math.max(5, math.min(100, math.floor(n + 0.5)))
 end
 

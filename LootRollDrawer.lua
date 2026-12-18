@@ -130,8 +130,36 @@ local lastGeomEdge, lastGeomWidth
 local scratchCounts = { all = 0, won = 0, need = 0, greed = 0, pass = 0 }
 local scratchFiltered = {}
 local displayCache = {}
+local ViewCache = {
+  dataDirty = true,
+  filterDirty = true,
+  all = {},
+  totalAll = 0,
+  totalWon = 0,
+  totalNeed = 0,
+  filtered = scratchFiltered,
+  fCount = 0,
+  needle = "",
+  counts = scratchCounts,
+  srcRun = nil,
+  srcInInst = nil,
+  srcHist = nil,
+  srcHistLen = 0,
+  srcHistLast = nil,
+  srcRecent = nil,
+  srcRecentLen = 0,
+  srcRecentLast = nil,
+  buildCount = 0,
+  displayCacheCount = 0,
+  lastStatusFirst = nil,
+  lastStatusLast = nil,
+  lastStatusCount = nil,
+  lastStatusRendered = nil,
+  lastStatusNeedle = nil,
+  lastStatusTotal = nil,
+}
 local ClearGhostToasts, RenderGhostToasts, PushGhostToast, AnchorToastStack
-local EnsureUI, RenderAll
+local EnsureUI, RenderAll, RenderVisibleCards, InvalidateData, InvalidateFilter, IsSourceStale
 local AutoTuck = {
   DELAY = 4.0,
   POLL = 0.5,
@@ -215,12 +243,18 @@ local function ResolveIcon(rec)
   if id and C_Item then
     if type(C_Item.GetItemIconByID) == "function" then
       local tex = Read(C_Item.GetItemIconByID, id)
-      if tex then return tex end
+      if tex then
+        rec.icon = tex
+        return tex
+      end
     end
     if type(C_Item.GetItemInfoInstant) == "function" then
       local ok, _, _, _, _, icon = pcall(C_Item.GetItemInfoInstant, id)
       icon = ok and Plain(icon) or nil
-      if icon then return icon end
+      if icon then
+        rec.icon = icon
+        return icon
+      end
     end
   end
   return DEFAULT_ICON
@@ -603,15 +637,19 @@ local function NormalizeRecord(raw, keyPrefix, idx)
 end
 
 local function CountNumericRolls(list)
-  local n, sum = 0, 0
+  local n, sum, classN = 0, 0, 0
   for i = 1, #(list or {}) do
-    local rv = list[i].roll
+    local r = list[i]
+    local rv = r.roll
     if type(rv) == "number" and rv > 0 then
       n = n + 1
       sum = sum + rv
     end
+    if type(r.classFile) == "string" and r.classFile ~= "" then
+      classN = classN + 1
+    end
   end
-  return n, sum
+  return n, sum, classN
 end
 
 local function SamePlayerCI(a, b)
@@ -632,6 +670,12 @@ local function OutcomesConflict(a, b)
   return false
 end
 
+local function SameScaleDiff(t1, t2)
+  if (t1 or 0) <= 0 or (t2 or 0) <= 0 then return nil end
+  if (t1 > 1000000000) ~= (t2 > 1000000000) then return nil end
+  return math.abs(t1 - t2)
+end
+
 local function SameDrop(a, b)
   if a.itemID and b.itemID and a.itemID ~= b.itemID then return false end
   if a.dropKey and b.dropKey and a.dropKey ~= b.dropKey then return false end
@@ -641,17 +685,11 @@ local function SameDrop(a, b)
   if a.uid and b.uid and a.uid == b.uid then return true end
   if a.dropKey and b.dropKey and a.dropKey == b.dropKey then return true end
 
-  local function sameScaleDiff(t1, t2)
-    if (t1 or 0) <= 0 or (t2 or 0) <= 0 then return nil end
-    if (t1 > 1000000000) ~= (t2 > 1000000000) then return nil end
-    return math.abs(t1 - t2)
-  end
-
   local useRes = (a.resolvedClock or 0) > 0 and (b.resolvedClock or 0) > 0
   local ca = useRes and a.resolvedClock or (a.clockAt or 0)
   local cb = useRes and b.resolvedClock or (b.clockAt or 0)
-  local cd = sameScaleDiff(ca, cb)
-  local ad = sameScaleDiff(a.at, b.at)
+  local cd = SameScaleDiff(ca, cb)
+  local ad = SameScaleDiff(a.at, b.at)
 
   if a.uid and b.uid and a.uid ~= b.uid then
     if a.lhID and b.lhID and a.lhID ~= b.lhID then return false end
@@ -667,7 +705,7 @@ local function SameDrop(a, b)
   end
 
   if a.rollID and b.rollID and a.rollID == b.rollID then
-    local rcd = sameScaleDiff(a.clockAt, b.clockAt)
+    local rcd = SameScaleDiff(a.clockAt, b.clockAt)
     if rcd ~= nil then return rcd <= 120 end
     if ad ~= nil then return ad <= 120 end
     return true
@@ -841,13 +879,16 @@ local function BuildRunRecords()
     local runs = Helper.LootRoll.Runs()
     for i = 1, #runs do
       local run = runs[i]
-      if run and run.id == selectedRun and type(run.items) == "table" then
-        local out = {}
-        for j = #run.items, 1, -1 do
-          local rec = NormalizeRecord(run.items[j], "run:" .. tostring(run.id), j)
-          if rec then InsertOrMerge(out, rec) end
+      if run and run.id == selectedRun then
+        local runItems = (Helper.LootRoll.RunItems and Helper.LootRoll.RunItems(run)) or run.items
+        if type(runItems) == "table" then
+          local out = {}
+          for j = #runItems, 1, -1 do
+            local rec = NormalizeRecord(runItems[j], "run:" .. tostring(run.id), j)
+            if rec then InsertOrMerge(out, rec) end
+          end
+          return out
         end
-        return out
       end
     end
     selectedRun = "live"
@@ -1109,7 +1150,9 @@ local function OpenRunMenu(owner)
         local run = runs[i]
         if run and run.id then
           local dName = run.dungeon or "Run"
-          local label = ("%s (%d)"):format(dName, type(run.items) == "table" and #run.items or 0)
+          local runCount = (Helper.LootRoll and Helper.LootRoll.RunStats and select(1, Helper.LootRoll.RunStats(run)))
+            or (type(run.items) == "table" and #run.items or tonumber(run.itemCount) or 0)
+          local label = ("%s (%d)"):format(dName, runCount)
           if (nameCounts[dName] or 0) > 1 and type(run.startedAt) == "number" and type(date) == "function" then
             label = label .. " · " .. date("%b %d", run.startedAt)
           end
@@ -1180,7 +1223,11 @@ local function OpenCardMenu(owner, rec, fromToast)
       local isExp = expandedKeys[rec.key] == true
       root:CreateButton(isExp and "Collapse rolls" or "Expand rolls", function()
         expandedKeys[rec.key] = not isExp
-        Drawer.Refresh()
+        if not ViewCache.dataDirty and not ViewCache.filterDirty and not IsSourceStale() then
+          RenderVisibleCards()
+        else
+          Drawer.Refresh()
+        end
       end)
     end
   end)
@@ -1351,10 +1398,28 @@ local function OtherNeeders(rec)
   return out
 end
 
+local function CountOtherNeeders(rec)
+  if type(rec) ~= "table" then return 0 end
+  local count = 0
+  local rolls = rec.rolls
+  if type(rolls) == "table" then
+    for i = 1, #rolls do
+      local r = rolls[i]
+      if type(r) == "table" and r.choice == "need" and r.isMe ~= true and type(r.name) == "string" and r.name ~= "" then
+        count = count + 1
+      end
+    end
+  end
+  if count == 0 and not rec.winnerIsMe and rec.winnerChoice == "need" and type(rec.winner) == "string" and rec.winner ~= "" then
+    count = 1
+  end
+  return count
+end
+
 local function IsNeedAlertRec(rec)
   if type(rec) ~= "table" or rec.winnerIsMe == true then return false end
   if rec.winnerChoice == "need" or rec.needAlert == true then return true end
-  return #OtherNeeders(rec) > 0
+  return CountOtherNeeders(rec) > 0
 end
 
 local function FormatCardSubline(rec, buckets, colorByKey)
@@ -1430,10 +1495,11 @@ end
 local function GetDisplayData(rec)
   local key = rec.key
   local n = #rec.rolls
-  local numN, rollSum = CountNumericRolls(rec.rolls)
-  local needN = #OtherNeeders(rec)
+  local numN, rollSum, classN = CountNumericRolls(rec.rolls)
+  local needN = CountOtherNeeders(rec)
   local cached = key and displayCache[key] or nil
   if cached and cached.n == n and cached.numN == numN and cached.rollSum == rollSum
+      and cached.classN == classN and cached.winnerClass == rec.winnerClass
       and cached.needN == needN and cached.winner == rec.winner and cached.wRoll == rec.winnerRoll
       and cached.wChoice == rec.winnerChoice and cached.directLoot == rec.directLoot
       and cached.myChoice == rec.myChoice and cached.myRoll == rec.myRoll
@@ -1448,10 +1514,19 @@ local function GetDisplayData(rec)
   end
   local subline = FormatCardSubline(rec, buckets, colorByKey)
   if key then
+    if displayCache[key] == nil then
+      if ViewCache.displayCacheCount >= 300 then
+        displayCache = {}
+        ViewCache.displayCacheCount = 0
+      end
+      ViewCache.displayCacheCount = ViewCache.displayCacheCount + 1
+    end
     displayCache[key] = {
       n = n,
       numN = numN,
       rollSum = rollSum,
+      classN = classN,
+      winnerClass = rec.winnerClass,
       needN = needN,
       winner = rec.winner,
       wRoll = rec.winnerRoll,
@@ -1607,7 +1682,11 @@ local function EnsureCard(idx)
     end
     if self.canExpand then
       expandedKeys[rec.key] = (expandedKeys[rec.key] ~= true)
-      Drawer.Refresh()
+      if not ViewCache.dataDirty and not ViewCache.filterDirty and not IsSourceStale() then
+        RenderVisibleCards()
+      else
+        Drawer.Refresh()
+      end
     end
   end)
 
@@ -1743,53 +1822,165 @@ local function ApplyEdgeGeometry()
   end
 end
 
-RenderAll = function()
-  if not (anchor and drawer) then return end
-  local all = BuildRunRecords()
-  local totalAll, totalWon, totalNeed = #all, 0, 0
-  local needle = type(searchQuery) == "string" and searchQuery:gsub("^%s+", ""):gsub("%s+$", ""):lower() or ""
-  local counts = scratchCounts
-  counts.all, counts.won, counts.need, counts.greed, counts.pass = 0, 0, 0, 0, 0
-  local filtered = scratchFiltered
-  local fCount = 0
-  for i = 1, totalAll do
-    local rec = all[i]
-    local isWon = MatchesFilter(rec, "won")
-    local isNeed = MatchesFilter(rec, "need")
-    if isWon then totalWon = totalWon + 1 end
-    if isNeed then totalNeed = totalNeed + 1 end
-    if MatchesSearch(rec, needle) then
-      counts.all = counts.all + 1
-      if isWon then counts.won = counts.won + 1 end
-      if isNeed then counts.need = counts.need + 1 end
-      if MatchesFilter(rec, "greed") then counts.greed = counts.greed + 1 end
-      if MatchesFilter(rec, "pass") then counts.pass = counts.pass + 1 end
-      if MatchesFilter(rec, activeFilter) then
-        fCount = fCount + 1
-        filtered[fCount] = rec
+InvalidateData = function()
+  ViewCache.dataDirty = true
+  ViewCache.filterDirty = true
+end
+
+InvalidateFilter = function()
+  ViewCache.filterDirty = true
+end
+
+local function SnapshotSource()
+  local runKey = selectedRun
+  local inInst = nil
+  local srcHist, srcHistLen, srcHistLast = nil, 0, nil
+  local srcRecent, srcRecentLen, srcRecentLast = nil, 0, nil
+  if runKey == "demo" then
+    srcHist = demoRecords
+    if type(srcHist) == "table" then
+      srcHistLen = #srcHist
+      srcHistLast = srcHist[srcHistLen]
+    end
+  elseif runKey == "world" then
+    if Helper.LootRoll and type(Helper.LootRoll.WorldHistory) == "function" then
+      srcHist = Helper.LootRoll.WorldHistory()
+      if type(srcHist) == "table" then
+        srcHistLen = #srcHist
+        srcHistLast = srcHist[srcHistLen]
+      end
+    end
+    local Chat = Helper.LootRollChat
+    if Chat and type(Chat.RecentRecords) == "function" then
+      srcRecent = Chat.RecentRecords()
+      if type(srcRecent) == "table" then
+        srcRecentLen = #srcRecent
+        srcRecentLast = srcRecent[srcRecentLen]
+      end
+    end
+  elseif runKey == "live" then
+    inInst = IsInTrackedInstance()
+    if inInst then
+      if Helper.LootRoll and type(Helper.LootRoll.History) == "function" then
+        local hist = Helper.LootRoll.History()
+        srcHist = hist and hist.items or nil
+        if type(srcHist) == "table" then
+          srcHistLen = #srcHist
+          srcHistLast = srcHist[srcHistLen]
+        end
+      end
+    else
+      if Helper.LootRoll and type(Helper.LootRoll.WorldHistory) == "function" then
+        srcHist = Helper.LootRoll.WorldHistory()
+        if type(srcHist) == "table" then
+          srcHistLen = #srcHist
+          srcHistLast = srcHist[srcHistLen]
+        end
+      end
+    end
+    local Chat = Helper.LootRollChat
+    if Chat and type(Chat.RecentRecords) == "function" then
+      srcRecent = Chat.RecentRecords()
+      if type(srcRecent) == "table" then
+        srcRecentLen = #srcRecent
+        srcRecentLast = srcRecent[srcRecentLen]
+      end
+    end
+  elseif Helper.LootRoll and type(Helper.LootRoll.Runs) == "function" then
+    local runs = Helper.LootRoll.Runs()
+    for i = 1, #runs do
+      local run = runs[i]
+      if run and run.id == runKey then
+        if type(run.items) == "table" then
+          srcHist = run.items
+          srcHistLen = #run.items
+          srcHistLast = run.items[srcHistLen]
+        else
+          srcHist = run.packed
+          srcHistLen = tonumber(run.itemCount) or 0
+          srcHistLast = run.id
+        end
+        break
       end
     end
   end
-  for i = fCount + 1, #filtered do filtered[i] = nil end
+  return runKey, inInst, srcHist, srcHistLen, srcHistLast, srcRecent, srcRecentLen, srcRecentLast
+end
 
-  ApplyEdgeGeometry()
-  ApplyHandleVisuals(totalAll, totalWon, totalNeed)
+IsSourceStale = function()
+  if ViewCache.dataDirty then return true end
+  local runKey, inInst, srcHist, srcHistLen, srcHistLast, srcRecent, srcRecentLen, srcRecentLast = SnapshotSource()
+  return runKey ~= ViewCache.srcRun
+    or inInst ~= ViewCache.srcInInst
+    or srcHist ~= ViewCache.srcHist
+    or srcHistLen ~= ViewCache.srcHistLen
+    or srcHistLast ~= ViewCache.srcHistLast
+    or srcRecent ~= ViewCache.srcRecent
+    or srcRecentLen ~= ViewCache.srcRecentLen
+    or srcRecentLast ~= ViewCache.srcRecentLast
+end
 
-  if tucked then
-    if not (Slide.active and Slide.dir < 0) then
-      drawer:Hide()
+local function RebuildViewCache()
+  if ViewCache.dataDirty or IsSourceStale() then
+    local all = BuildRunRecords()
+    ViewCache.buildCount = ViewCache.buildCount + 1
+    ViewCache.all = all
+    local totalAll, totalWon, totalNeed = #all, 0, 0
+    for i = 1, totalAll do
+      local rec = all[i]
+      if MatchesFilter(rec, "won") then totalWon = totalWon + 1 end
+      if MatchesFilter(rec, "need") then totalNeed = totalNeed + 1 end
     end
-    return
+    ViewCache.totalAll = totalAll
+    ViewCache.totalWon = totalWon
+    ViewCache.totalNeed = totalNeed
+    ViewCache.srcRun, ViewCache.srcInInst, ViewCache.srcHist, ViewCache.srcHistLen, ViewCache.srcHistLast,
+      ViewCache.srcRecent, ViewCache.srcRecentLen, ViewCache.srcRecentLast = SnapshotSource()
+    ViewCache.dataDirty = false
+    ViewCache.filterDirty = true
   end
 
-  local w = ClampWidth(settings and settings.drawerWidth)
-  local innerW = w - 20
-  runBtn.label:SetText(ActiveRunTitle(totalAll))
+  if ViewCache.filterDirty then
+    local all = ViewCache.all
+    local totalAll = ViewCache.totalAll
+    local needle = type(searchQuery) == "string" and searchQuery:gsub("^%s+", ""):gsub("%s+$", ""):lower() or ""
+    ViewCache.needle = needle
+    local counts = scratchCounts
+    counts.all, counts.won, counts.need, counts.greed, counts.pass = 0, 0, 0, 0, 0
+    local filtered = scratchFiltered
+    local fCount = 0
+    for i = 1, totalAll do
+      local rec = all[i]
+      if MatchesSearch(rec, needle) then
+        counts.all = counts.all + 1
+        if MatchesFilter(rec, "won") then counts.won = counts.won + 1 end
+        if MatchesFilter(rec, "need") then counts.need = counts.need + 1 end
+        if MatchesFilter(rec, "greed") then counts.greed = counts.greed + 1 end
+        if MatchesFilter(rec, "pass") then counts.pass = counts.pass + 1 end
+        if MatchesFilter(rec, activeFilter) then
+          fCount = fCount + 1
+          filtered[fCount] = rec
+        end
+      end
+    end
+    for i = fCount + 1, #filtered do filtered[i] = nil end
+    ViewCache.fCount = fCount
+    ViewCache.filterDirty = false
+  end
+end
+
+local function RenderChrome()
+  ApplyEdgeGeometry()
+  ApplyHandleVisuals(ViewCache.totalAll, ViewCache.totalWon, ViewCache.totalNeed)
+  if tucked then return end
+
+  runBtn.label:SetText(ActiveRunTitle(ViewCache.totalAll))
   local isPinned = settings and settings.drawerPinned == true
   pinBtn.label:SetText(isPinned and "Pinned" or "Pin")
   SetTexColor(pinBtn.border, isPinned and COL_BORDER_PIN_ON or COL_BORDER_PIN_OFF)
   pinBtn.label:SetTextColor(isPinned and 0.37 or 0.72, isPinned and 0.91 or 0.76, isPinned and 0.61 or 0.82, 1)
 
+  local counts = ViewCache.counts
   for i = 1, #FILTERS do
     local f = FILTERS[i]
     local b = filterButtons[i]
@@ -1799,6 +1990,23 @@ RenderAll = function()
     SetTexColor(b.border, on and f.borderCol or COL_BORDER_SUBTLE)
     b.label:SetTextColor(on and f.rgb[1] or 0.66, on and f.rgb[2] or 0.70, on and f.rgb[3] or 0.76, 1)
   end
+end
+
+RenderVisibleCards = function()
+  if not (anchor and drawer) then return end
+  if tucked then
+    if not (Slide.active and Slide.dir < 0) then
+      drawer:Hide()
+    end
+    return
+  end
+
+  local w = ClampWidth(settings and settings.drawerWidth)
+  local innerW = w - 20
+  local filtered = ViewCache.filtered
+  local fCount = ViewCache.fCount
+  local totalAll = ViewCache.totalAll
+  local needle = ViewCache.needle
 
   local maxScroll = math.max(0, fCount - 1)
   if scrollOffset > maxScroll then scrollOffset = maxScroll end
@@ -1808,9 +2016,24 @@ RenderAll = function()
   local yOff = 0
   local rendered = 0
   local Chat = Helper.LootRollChat
+  local tipActive = GameTooltip ~= nil and type(GameTooltip.IsShown) == "function"
+    and type(GameTooltip.IsOwned) == "function" and Read(GameTooltip.IsShown, GameTooltip) == true
 
   if fCount == 0 then
-    for i = 1, #cardPool do cardPool[i]:Hide() end
+    for i = 1, #cardPool do
+      local c = cardPool[i]
+      if c:IsShown() then
+        if tipActive then
+          if Read(GameTooltip.IsOwned, GameTooltip, c) == true and Chat and Chat.HideHoverTooltip then
+            Chat.HideHoverTooltip(c)
+          elseif c.iconBorder and Read(GameTooltip.IsOwned, GameTooltip, c.iconBorder) == true then
+            HideItemTooltip(c.iconBorder)
+          end
+        end
+        c:Hide()
+      end
+      c.rec = nil
+    end
     if needle ~= "" then
       local shownQ = #searchQuery > 28 and (searchQuery:sub(1, 27) .. "...") or searchQuery
       emptyFS:SetText(('No drops match "%s".'):format(shownQ))
@@ -1822,21 +2045,26 @@ RenderAll = function()
       emptyFS:SetText("No drops match this filter.")
       statusFS:SetText("Right-click any drop for Auto-rule")
     end
+    ViewCache.lastStatusFirst = nil
     emptyFS:Show()
-    drawer:SetSize(w, MIN_DRAWER_H)
+    if drawer._w ~= w or drawer._h ~= MIN_DRAWER_H then
+      drawer._w, drawer._h = w, MIN_DRAWER_H
+      drawer:SetSize(w, MIN_DRAWER_H)
+    end
     if not Slide.active then
       if drawer.EnableMouse then drawer:EnableMouse(true) end
       if drawer.SetAlpha then drawer:SetAlpha(1) end
     end
-    drawer:Show()
+    if not drawer:IsShown() then drawer:Show() end
     return
   end
 
-  emptyFS:Hide()
+  if emptyFS:IsShown() then emptyFS:Hide() end
   for slot = 1, MAX_POOL_CARDS do
     local rec = filtered[scrollOffset + slot]
     if not rec then break end
     local card = EnsureCard(slot)
+    local prevRec = card.rec
     card.rec = rec
     local rollCount = Chat and Chat.CountParticipants and Chat.CountParticipants(rec) or #rec.rolls
     local canExpand
@@ -1862,12 +2090,12 @@ RenderAll = function()
       card.detailBox:SetHeight(detailH)
       card.detailBox:Show()
     else
-      card.detailBox:Hide()
+      if card.detailBox:IsShown() then card.detailBox:Hide() end
     end
 
     local cardH = CARD_BASE_H + detailH
     if slot > 1 and (yOff + cardH) > maxListH then
-      card.detailBox:Hide()
+      if card.detailBox:IsShown() then card.detailBox:Hide() end
       break
     end
 
@@ -1877,34 +2105,52 @@ RenderAll = function()
       card:SetPoint("TOPLEFT", listArea, "TOPLEFT", 0, -yOff)
       card:SetPoint("TOPRIGHT", listArea, "TOPRIGHT", 0, -yOff)
     end
-    card:SetHeight(cardH)
+    if card._h ~= cardH then
+      card._h = cardH
+      card:SetHeight(cardH)
+    end
 
-    local qr, qg, qb = 1, 1, 1
-    if Chat and Chat.ItemQualityRGB then
-      qr, qg, qb = Chat.ItemQualityRGB(rec.link, rec.quality)
+    local qr, qg, qb = rec._qr, rec._qg, rec._qb
+    if not qr then
+      qr, qg, qb = 1, 1, 1
+      if Chat and Chat.ItemQualityRGB then
+        qr, qg, qb = Chat.ItemQualityRGB(rec.link, rec.quality)
+      end
+      rec._qr, rec._qg, rec._qb = qr, qg, qb
     end
-    if card.iconBorder.bg.SetColorTexture then
-      card.iconBorder.bg:SetColorTexture(qr, qg, qb, 0.85)
+    if card._qr ~= qr or card._qg ~= qg or card._qb ~= qb then
+      card._qr, card._qg, card._qb = qr, qg, qb
+      if card.iconBorder.bg.SetColorTexture then
+        card.iconBorder.bg:SetColorTexture(qr, qg, qb, 0.85)
+      end
+      card.nameFS:SetTextColor(qr, qg, qb, 1)
     end
-    card.iconTex:SetTexture(ResolveIcon(rec))
+    local iconTex = ResolveIcon(rec)
+    if card._iconTex ~= iconTex then
+      card._iconTex = iconTex
+      card.iconTex:SetTexture(iconTex)
+    end
 
     local rule = (rec.itemID and Helper.LootRoll and Helper.LootRoll.GetAutoRule)
       and Helper.LootRoll.GetAutoRule(rec.itemID) or nil
-    if rule == "greed" or rule == "pass" then
-      card.rulePill:Show()
-      if rule == "greed" then
-        card.rulePill.text:SetText("Auto-Greed")
-        card.rulePill.text:SetTextColor(0.97, 0.82, 0.38, 1)
-        SetTexColor(card.rulePill.bg, COL_RULE_GREED_BG)
-        SetTexColor(card.rulePill.border, COL_RULE_GREED_BD)
+    if card._rule ~= rule then
+      card._rule = rule
+      if rule == "greed" or rule == "pass" then
+        card.rulePill:Show()
+        if rule == "greed" then
+          card.rulePill.text:SetText("Auto-Greed")
+          card.rulePill.text:SetTextColor(0.97, 0.82, 0.38, 1)
+          SetTexColor(card.rulePill.bg, COL_RULE_GREED_BG)
+          SetTexColor(card.rulePill.border, COL_RULE_GREED_BD)
+        else
+          card.rulePill.text:SetText("Auto-Pass")
+          card.rulePill.text:SetTextColor(0.95, 0.44, 0.46, 1)
+          SetTexColor(card.rulePill.bg, COL_RULE_PASS_BG)
+          SetTexColor(card.rulePill.border, COL_RULE_PASS_BD)
+        end
       else
-        card.rulePill.text:SetText("Auto-Pass")
-        card.rulePill.text:SetTextColor(0.95, 0.44, 0.46, 1)
-        SetTexColor(card.rulePill.bg, COL_RULE_PASS_BG)
-        SetTexColor(card.rulePill.border, COL_RULE_PASS_BD)
+        card.rulePill:Hide()
       end
-    else
-      card.rulePill:Hide()
     end
 
     local rightPad = (rule == "greed" or rule == "pass") and 96 or 24
@@ -1915,56 +2161,107 @@ RenderAll = function()
       card.nameFS:SetPoint("TOPRIGHT", card, "TOPRIGHT", -rightPad, -8)
       card.nameFS:SetHeight(16)
     end
-    card.nameFS:SetText(rec.name or "Item")
-    card.nameFS:SetTextColor(qr, qg, qb, 1)
+    local nameTxt = rec.name or "Item"
+    if card._nameText ~= nameTxt then
+      card._nameText = nameTxt
+      card.nameFS:SetText(nameTxt)
+    end
 
-    card.subFS:SetText(subline)
+    if card._subText ~= subline then
+      card._subText = subline
+      card.subFS:SetText(subline)
+    end
 
-    if canExpand then
-      card.chevTex:Show()
-      if card.chevTex.SetRotation then
-        card.chevTex:SetRotation(isExp and 0 or (math.pi / 2))
+    local chevState = canExpand and (isExp and 2 or 1) or 0
+    if card._chevState ~= chevState then
+      card._chevState = chevState
+      if canExpand then
+        card.chevTex:Show()
+        if card.chevTex.SetRotation then
+          card.chevTex:SetRotation(isExp and 0 or (math.pi / 2))
+        end
+      else
+        card.chevTex:Hide()
       end
-    else
-      card.chevTex:Hide()
     end
 
     local borderCol = rec.winnerIsMe and COL_BORDER_WIN
       or (isExp and COL_BORDER_EXP or COL_BORDER_SUBTLE)
     SetTexColor(card.border, borderCol)
 
-    card:Show()
+    if not card:IsShown() then card:Show() end
+
+    if tipActive and prevRec ~= rec then
+      if Read(GameTooltip.IsOwned, GameTooltip, card) == true and Chat and Chat.PopulateHoverTooltip then
+        Chat.PopulateHoverTooltip(rec, card, TooltipAnchorForEdge(Drawer.GetEdge()),
+          canExpand and CARD_HINTS or CARD_HINTS_COMPACT)
+      elseif card.iconBorder and Read(GameTooltip.IsOwned, GameTooltip, card.iconBorder) == true then
+        ShowItemTooltip(card.iconBorder, rec, TooltipAnchorForEdge(Drawer.GetEdge()))
+      end
+    end
+
     rendered = rendered + 1
     yOff = yOff + cardH + CARD_GAP
   end
 
   for i = rendered + 1, #cardPool do
-    cardPool[i]:Hide()
+    local c = cardPool[i]
+    if c:IsShown() then
+      if tipActive then
+        if Read(GameTooltip.IsOwned, GameTooltip, c) == true and Chat and Chat.HideHoverTooltip then
+          Chat.HideHoverTooltip(c)
+        elseif c.iconBorder and Read(GameTooltip.IsOwned, GameTooltip, c.iconBorder) == true then
+          HideItemTooltip(c.iconBorder)
+        end
+      end
+      c:Hide()
+    end
+    c.rec = nil
   end
 
   local contentH = math.max(60, yOff - (rendered > 0 and CARD_GAP or 0))
   local drawerH = math.max(MIN_DRAWER_H, math.min(MAX_DRAWER_H, contentH + CHROME_H))
-  drawer:SetSize(w, drawerH)
+  if drawer._w ~= w or drawer._h ~= drawerH then
+    drawer._w, drawer._h = w, drawerH
+    drawer:SetSize(w, drawerH)
+  end
 
   local firstIdx = scrollOffset + 1
   local lastIdx = math.min(fCount, scrollOffset + rendered)
-  if needle ~= "" then
-    if fCount > rendered then
-      statusFS:SetText(("Showing %d-%d of %d matching search"):format(firstIdx, lastIdx, fCount))
+  if ViewCache.lastStatusFirst ~= firstIdx or ViewCache.lastStatusLast ~= lastIdx
+      or ViewCache.lastStatusCount ~= fCount or ViewCache.lastStatusRendered ~= rendered
+      or ViewCache.lastStatusNeedle ~= needle or ViewCache.lastStatusTotal ~= totalAll then
+    ViewCache.lastStatusFirst = firstIdx
+    ViewCache.lastStatusLast = lastIdx
+    ViewCache.lastStatusCount = fCount
+    ViewCache.lastStatusRendered = rendered
+    ViewCache.lastStatusNeedle = needle
+    ViewCache.lastStatusTotal = totalAll
+    if needle ~= "" then
+      if fCount > rendered then
+        statusFS:SetText(("Showing %d-%d of %d matching search"):format(firstIdx, lastIdx, fCount))
+      else
+        statusFS:SetText(("Showing %d of %d matching search"):format(rendered, fCount))
+      end
+    elseif fCount > rendered then
+      statusFS:SetText(("Showing %d-%d of %d · wheel to scroll"):format(firstIdx, lastIdx, fCount))
     else
-      statusFS:SetText(("Showing %d of %d matching search"):format(rendered, fCount))
+      statusFS:SetText(("Showing %d of %d · right-click card for Auto-rule"):format(rendered, fCount))
     end
-  elseif fCount > rendered then
-    statusFS:SetText(("Showing %d-%d of %d · wheel to scroll"):format(firstIdx, lastIdx, fCount))
-  else
-    statusFS:SetText(("Showing %d of %d · right-click card for Auto-rule"):format(rendered, fCount))
   end
 
   if not Slide.active then
     if drawer.EnableMouse then drawer:EnableMouse(true) end
     if drawer.SetAlpha then drawer:SetAlpha(1) end
   end
-  drawer:Show()
+  if not drawer:IsShown() then drawer:Show() end
+end
+
+RenderAll = function()
+  if not (anchor and drawer) then return end
+  RebuildViewCache()
+  RenderChrome()
+  RenderVisibleCards()
 end
 
 -- Lazy UI Construction ------------------------------------------------------------------------------------
@@ -2210,13 +2507,13 @@ EnsureUI = function()
   pinBtn:SetScript("OnEnter", function(self)
     if not (GameTooltip and type(GameTooltip.SetOwner) == "function") then return end
     local isPinned = settings and settings.drawerPinned == true
-    GameTooltip:SetOwner(self, TooltipAnchorForEdge(Drawer.GetEdge()))
-    GameTooltip:SetText(isPinned and "Pinned open" or "Pin open", 1, 1, 1)
-    GameTooltip:AddLine(isPinned
+    pcall(GameTooltip.SetOwner, GameTooltip, self, TooltipAnchorForEdge(Drawer.GetEdge()))
+    pcall(GameTooltip.SetText, GameTooltip, isPinned and "Pinned open" or "Pin open", 1, 1, 1)
+    pcall(GameTooltip.AddLine, GameTooltip, isPinned
       and "Click to unpin so the Loot Window auto-tucks 4s after your pointer leaves."
       or "Keep the Loot Window open. When unpinned, it auto-tucks 4s after your pointer leaves.",
       0.78, 0.84, 0.90, true)
-    GameTooltip:Show()
+    pcall(GameTooltip.Show, GameTooltip)
   end)
   pinBtn:SetScript("OnLeave", function(self)
     if GameTooltip and type(GameTooltip.Hide) == "function" then
@@ -2332,6 +2629,7 @@ EnsureUI = function()
     if searchEdit.placeholder then searchEdit.placeholder:SetShown(empty) end
     if searchClear then searchClear:SetShown(not empty) end
     scrollOffset = 0
+    InvalidateFilter()
     RenderAll()
   end)
   searchEdit:SetScript("OnEscapePressed", function(self)
@@ -2350,10 +2648,17 @@ EnsureUI = function()
   listArea:SetPoint("BOTTOMRIGHT", drawer, "BOTTOMRIGHT", -10, 26)
   listArea:EnableMouseWheel(true)
   listArea:SetScript("OnMouseWheel", function(_, delta)
-    local d = tonumber(delta) or 0
-    if d == 0 then return end
-    scrollOffset = math.max(0, scrollOffset - (d > 0 and 1 or -1))
-    RenderAll()
+    local d = tonumber(delta)
+    if not d or d ~= d or d == 0 then return end
+    if ViewCache.dataDirty or ViewCache.filterDirty or IsSourceStale() then
+      RebuildViewCache()
+      RenderChrome()
+    end
+    local maxScroll = math.max(0, ViewCache.fCount - 1)
+    local nextOff = math.max(0, math.min(maxScroll, scrollOffset - (d > 0 and 1 or -1)))
+    if nextOff == scrollOffset then return end
+    scrollOffset = nextOff
+    RenderVisibleCards()
   end)
 
   emptyFS = MakeFont(listArea, "small")
@@ -2890,6 +3195,7 @@ function Drawer.SetTucked(wantTucked, instant)
   else
     unreadCount = 0
     ClearGhostToasts()
+    InvalidateData()
   end
   if Drawer.IsEnabled() or demoRecords then
     EnsureUI()
@@ -2962,6 +3268,7 @@ function Drawer.SetFilter(filterKey)
     if FILTERS[i].key == filterKey then
       activeFilter = filterKey
       scrollOffset = 0
+      InvalidateFilter()
       if anchor then RenderAll() end
       return true
     end
@@ -2973,6 +3280,7 @@ function Drawer.SetSearch(text)
   local nextQ = type(text) == "string" and text or ""
   searchQuery = nextQ
   scrollOffset = 0
+  InvalidateFilter()
   if searchEdit then
     syncingSearch = true
     if type(searchEdit.SetText) == "function" then
@@ -2995,6 +3303,8 @@ function Drawer.SelectRun(runKey)
   selectedRun = runKey or "live"
   scrollOffset = 0
   displayCache = {}
+  ViewCache.displayCacheCount = 0
+  InvalidateData()
   if anchor then RenderAll() end
 end
 
@@ -3049,6 +3359,7 @@ end
 function Drawer.Refresh()
   if not (Drawer.IsEnabled() or demoRecords) then return end
   if not anchor then EnsureUI() end
+  InvalidateData()
   anchor:Show()
   RenderAll()
 end
@@ -3056,6 +3367,8 @@ end
 function Drawer.OnLootEvent(isNewDrop, rawRec)
   if not Drawer.IsEnabled() then return end
   displayCache = {}
+  ViewCache.displayCacheCount = 0
+  InvalidateData()
   if isNewDrop then
     if demoRecords then
       demoRecords = nil
@@ -3117,6 +3430,8 @@ function Drawer.OnNeedAlert(rawRec, neederName)
     if me and Helper.LootRollChat.SamePlayer(neederName, me) then return end
   end
   displayCache = {}
+  ViewCache.displayCacheCount = 0
+  InvalidateData()
   local itemID = rawRec.itemID or (type(rawRec.link) == "string" and tonumber(rawRec.link:match("item:(%d+)")))
   local cardOpen = Helper.LootRoll and type(Helper.LootRoll.HasPendingVisibleRoll) == "function"
     and Helper.LootRoll.HasPendingVisibleRoll(itemID, rawRec.rollID) == true
@@ -3219,6 +3534,7 @@ function Drawer.Apply(changed)
     Drawer.SetEdge(settings.drawerEdge)
     return
   end
+  InvalidateData()
   anchor:Show()
   RenderAll()
 end
@@ -3367,6 +3683,8 @@ function Drawer.AddDemoData()
   tucked = false
   unreadCount = 0
   displayCache = {}
+  ViewCache.displayCacheCount = 0
+  InvalidateData()
   EnsureUI()
   if Helper.Frames and Helper.Frames.SetMovableActive then
     Helper.Frames.SetMovableActive("lootRollDrawer", true)
@@ -3382,6 +3700,8 @@ function Drawer.ClearDemoData()
   AutoTuck.Cancel()
   demoRecords = nil
   displayCache = {}
+  ViewCache.displayCacheCount = 0
+  InvalidateData()
   if selectedRun == "demo" then selectedRun = "live" end
   scrollOffset = 0
   if Drawer.IsEnabled() and anchor then
@@ -3444,6 +3764,8 @@ function Drawer.GetState()
     slideActive = Slide.active,
     slideProgress = Slide.progress,
     dragMoved = dragMoved,
+    buildCount = ViewCache.buildCount,
+    displayCacheCount = ViewCache.displayCacheCount,
   }
 end
 
@@ -3474,6 +3796,38 @@ function Drawer.ResetForTests()
   lastGeomEdge = nil
   lastGeomWidth = nil
   displayCache = {}
+  ViewCache.displayCacheCount = 0
+  ViewCache.dataDirty = true
+  ViewCache.filterDirty = true
+  ViewCache.all = {}
+  ViewCache.totalAll = 0
+  ViewCache.totalWon = 0
+  ViewCache.totalNeed = 0
+  ViewCache.fCount = 0
+  ViewCache.needle = ""
+  ViewCache.srcRun = nil
+  ViewCache.srcInInst = nil
+  ViewCache.srcHist = nil
+  ViewCache.srcHistLen = 0
+  ViewCache.srcHistLast = nil
+  ViewCache.srcRecent = nil
+  ViewCache.srcRecentLen = 0
+  ViewCache.srcRecentLast = nil
+  ViewCache.buildCount = 0
+  ViewCache.lastStatusFirst = nil
+  ViewCache.lastStatusLast = nil
+  ViewCache.lastStatusCount = nil
+  ViewCache.lastStatusRendered = nil
+  ViewCache.lastStatusNeedle = nil
+  ViewCache.lastStatusTotal = nil
+  for i = 1, #cardPool do
+    local c = cardPool[i]
+    c._h, c._iconTex, c._qr, c._qg, c._qb = nil, nil, nil, nil, nil
+    c._rule, c._nameText, c._subText, c._chevState = nil, nil, nil, nil
+  end
+  if drawer then
+    drawer._w, drawer._h = nil, nil
+  end
   if anchor then
     drawer:Hide()
     anchor:Hide()
@@ -3517,6 +3871,8 @@ Helper.Feature(function()
     zoneSubscribed = true
     local function onZoneChange()
       displayCache = {}
+  ViewCache.displayCacheCount = 0
+      InvalidateData()
       if Drawer.IsEnabled() then Drawer.Refresh() end
     end
     Helper.On("ZONE_CHANGED_NEW_AREA", onZoneChange)

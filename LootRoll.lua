@@ -660,6 +660,231 @@ local function CoalesceSettingsRefresh()
   end
 end
 
+local ClassUtil = {
+  PACK_PREFIX = "RTW1:",
+  MAX_PACKED_BYTES = 262144,
+  MAX_DECODED_ITEMS = 2000,
+  RUN_CACHE_MAX = 3,
+  loggingOut = false,
+  runCache = {},
+  runCacheOrder = {},
+}
+
+function ClassUtil.SameItemsList(a, b)
+  if a == b then return true end
+  if type(a) ~= "table" or type(b) ~= "table" then return false end
+  local n = #a
+  if n ~= #b then return false end
+  if n == 0 then return true end
+  local a1, b1, an, bn = a[1], b[1], a[n], b[n]
+  if type(a1) ~= "table" or type(b1) ~= "table" or type(an) ~= "table" or type(bn) ~= "table" then
+    return false
+  end
+  return a1.name == b1.name and a1.itemID == b1.itemID and an.name == bn.name and an.itemID == bn.itemID
+end
+
+function ClassUtil.CountItems(list)
+  if type(list) ~= "table" then return 0, 0 end
+  local total = #list
+  local won = 0
+  for i = 1, total do
+    local item = list[i]
+    if type(item) == "table" and item.winnerIsMe then
+      won = won + 1
+    end
+  end
+  return total, won
+end
+
+function ClassUtil.CanEncode()
+  return type(C_EncodingUtil) == "table"
+    and type(C_EncodingUtil.SerializeCBOR) == "function"
+    and type(C_EncodingUtil.DeserializeCBOR) == "function"
+    and type(C_EncodingUtil.CompressString) == "function"
+    and type(C_EncodingUtil.DecompressString) == "function"
+    and type(C_EncodingUtil.EncodeBase64) == "function"
+    and type(C_EncodingUtil.DecodeBase64) == "function"
+end
+
+function ClassUtil.CompressionMethod()
+  return (type(Enum) == "table" and type(Enum.CompressionMethod) == "table" and Enum.CompressionMethod.Deflate) or 0
+end
+
+function ClassUtil.CompressionLevel()
+  return (type(Enum) == "table" and type(Enum.CompressionLevel) == "table" and Enum.CompressionLevel.Default) or 0
+end
+
+function ClassUtil.ClearRunCache()
+  ClassUtil.runCache = {}
+  ClassUtil.runCacheOrder = {}
+end
+
+function ClassUtil.DecodePacked(packedStr)
+  local pfx = ClassUtil.PACK_PREFIX
+  if type(packedStr) ~= "string" or #packedStr <= #pfx or #packedStr > ClassUtil.MAX_PACKED_BYTES then
+    return nil
+  end
+  if packedStr:sub(1, #pfx) ~= pfx then return nil end
+
+  local cached = ClassUtil.runCache[packedStr]
+  if type(cached) == "table" then
+    local order = ClassUtil.runCacheOrder
+    for i = 1, #order do
+      if order[i] == packedStr then
+        if i < #order then
+          table.remove(order, i)
+          order[#order + 1] = packedStr
+        end
+        break
+      end
+    end
+    return cached
+  end
+
+  if not ClassUtil.CanEncode() then return nil end
+  local b64 = packedStr:sub(#pfx + 1)
+  local okB64, comp = pcall(C_EncodingUtil.DecodeBase64, b64)
+  comp = okB64 and Plain(comp) or nil
+  if type(comp) ~= "string" or comp == "" then return nil end
+  local okDec, cbor = pcall(C_EncodingUtil.DecompressString, comp, ClassUtil.CompressionMethod())
+  cbor = okDec and Plain(cbor) or nil
+  if type(cbor) ~= "string" or cbor == "" then return nil end
+  local okCbor, decoded = pcall(C_EncodingUtil.DeserializeCBOR, cbor)
+  if not okCbor or type(decoded) ~= "table" or (issecrettable and issecrettable(decoded)) then return nil end
+  if #decoded > ClassUtil.MAX_DECODED_ITEMS then return nil end
+
+  ClassUtil.runCache[packedStr] = decoded
+  local order = ClassUtil.runCacheOrder
+  order[#order + 1] = packedStr
+  while #order > ClassUtil.RUN_CACHE_MAX do
+    local oldest = table.remove(order, 1)
+    if oldest then ClassUtil.runCache[oldest] = nil end
+  end
+  return decoded
+end
+
+function ClassUtil.PackRun(run)
+  if type(run) ~= "table" or type(run.items) ~= "table" then return false end
+  local total, won = ClassUtil.CountItems(run.items)
+  run.itemCount = total
+  run.wonCount = won
+  if total == 0 or not ClassUtil.CanEncode() then return false end
+
+  local okSer, cbor = pcall(C_EncodingUtil.SerializeCBOR, run.items, { ignoreSerializationErrors = true })
+  cbor = okSer and Plain(cbor) or nil
+  if type(cbor) ~= "string" or cbor == "" then return false end
+  local okComp, comp = pcall(C_EncodingUtil.CompressString, cbor, ClassUtil.CompressionMethod(), ClassUtil.CompressionLevel())
+  comp = okComp and Plain(comp) or nil
+  if type(comp) ~= "string" or comp == "" then return false end
+  local okB64, b64 = pcall(C_EncodingUtil.EncodeBase64, comp)
+  b64 = okB64 and Plain(b64) or nil
+  if type(b64) ~= "string" or b64 == "" then return false end
+  local packed = ClassUtil.PACK_PREFIX .. b64
+  if #packed > ClassUtil.MAX_PACKED_BYTES then return false end
+
+  -- Mandatory round-trip verification before dropping plain run.items (zero data-loss guarantee).
+  local okV1, vComp = pcall(C_EncodingUtil.DecodeBase64, b64)
+  vComp = okV1 and Plain(vComp) or nil
+  if type(vComp) ~= "string" or vComp == "" then return false end
+  local okV2, vCbor = pcall(C_EncodingUtil.DecompressString, vComp, ClassUtil.CompressionMethod())
+  vCbor = okV2 and Plain(vCbor) or nil
+  if type(vCbor) ~= "string" or vCbor == "" then return false end
+  local okV3, vItems = pcall(C_EncodingUtil.DeserializeCBOR, vCbor)
+  if not okV3 or type(vItems) ~= "table" or #vItems ~= total then return false end
+  if issecrettable and issecrettable(vItems) then return false end
+  local vTotal, vWon = ClassUtil.CountItems(vItems)
+  if vTotal ~= total or vWon ~= won then return false end
+  for i = 1, total do
+    local o, v = run.items[i], vItems[i]
+    if type(o) == "table" then
+      local oRolls = type(o.rolls) == "table" and #o.rolls or 0
+      local vRolls = type(v) == "table" and type(v.rolls) == "table" and #v.rolls or 0
+      if type(v) ~= "table" or v.name ~= o.name or v.itemID ~= o.itemID or v.winner ~= o.winner or vRolls ~= oRolls then
+        return false
+      end
+    end
+  end
+
+  run.packed = packed
+  run.items = nil
+  return true
+end
+
+function ClassUtil.RunItems(run)
+  if type(run) ~= "table" then return {} end
+  if type(run.items) == "table" then return run.items end
+  if run.id ~= nil and settings and type(settings.history) == "table"
+      and settings.history.runId == run.id and type(settings.history.items) == "table" then
+    return settings.history.items
+  end
+  if type(run.packed) == "string" and run.packed ~= "" then
+    return ClassUtil.DecodePacked(run.packed) or {}
+  end
+  return {}
+end
+
+function ClassUtil.RunStats(run)
+  if type(run) ~= "table" then return 0, 0 end
+  if type(run.items) == "table" then
+    return ClassUtil.CountItems(run.items)
+  end
+  if run.id ~= nil and settings and type(settings.history) == "table"
+      and settings.history.runId == run.id and type(settings.history.items) == "table" then
+    return ClassUtil.CountItems(settings.history.items)
+  end
+  if type(run.itemCount) == "number" then
+    return run.itemCount, tonumber(run.wonCount) or 0
+  end
+  if type(run.packed) == "string" and run.packed ~= "" then
+    local items = ClassUtil.RunItems(run)
+    local total, won = ClassUtil.CountItems(items)
+    run.itemCount = total
+    run.wonCount = won
+    return total, won
+  end
+  return 0, 0
+end
+
+function ClassUtil.PrepareForLogout()
+  ClassUtil.loggingOut = true
+  if not settings or type(settings.history) ~= "table" then return end
+  local h = settings.history
+  if type(h.runs) == "table" then
+    if h.runId and type(h.runs[1]) == "table" and h.runs[1].id == h.runId and type(h.items) == "table" then
+      local total, won = ClassUtil.CountItems(h.items)
+      h.runs[1].itemCount = total
+      h.runs[1].wonCount = won
+      h.runs[1].packed = nil
+      if ClassUtil.SameItemsList(h.runs[1].items, h.items) then
+        h.runs[1].items = nil
+      end
+    end
+    for i = 1, #h.runs do
+      local run = h.runs[i]
+      if type(run) == "table" and run.id ~= h.runId and type(run.items) == "table" then
+        ClassUtil.PackRun(run)
+      end
+    end
+  end
+
+  local chars = Helper.saved and type(Helper.saved.chars) == "table" and Helper.saved.chars or nil
+  if chars then
+    for _, info in pairs(chars) do
+      local ch = type(info) == "table" and type(info.lootRoll) == "table" and type(info.lootRoll.history) == "table"
+        and info.lootRoll.history or nil
+      if ch and ch ~= h and ch.runId and type(ch.items) == "table" and type(ch.runs) == "table" then
+        local r1 = ch.runs[1]
+        if type(r1) == "table" and r1.id == ch.runId and type(r1.items) == "table" and ClassUtil.SameItemsList(ch.items, r1.items) then
+          local total, won = ClassUtil.CountItems(ch.items)
+          r1.itemCount = total
+          r1.wonCount = won
+          r1.items = nil
+        end
+      end
+    end
+  end
+end
+
 local function EnsureHistoryTable()
   if not settings then return nil end
   if type(settings.history) ~= "table" then settings.history = {} end
@@ -677,9 +902,25 @@ local function EnsureHistoryTable()
       startedAt = h.startedAt or Now(),
       items = h.items,
     }
-  elseif h.runId and type(h.runs[1]) == "table" and h.runs[1].id == h.runId and h.runs[1].items ~= h.items then
-    -- SavedVariables serialization splits aliased tables on /reload: re-link active run so live updates appear.
-    h.runs[1].items = h.items
+  elseif h.runId and type(h.runs[1]) == "table" and h.runs[1].id == h.runId and not ClassUtil.loggingOut then
+    -- SavedVariables serialization splits aliased tables on /reload: re-link active run (and self-heal if h.items was wiped).
+    if #h.items == 0 then
+      if type(h.runs[1].items) == "table" and #h.runs[1].items > 0 then
+        h.items = h.runs[1].items
+      elseif type(h.runs[1].packed) == "string" and h.runs[1].packed ~= "" then
+        local decoded = ClassUtil.DecodePacked(h.runs[1].packed)
+        if type(decoded) == "table" and #decoded > 0 then
+          h.items = decoded
+          h.runs[1].items = h.items
+          h.runs[1].packed = nil
+        end
+      end
+    else
+      if h.runs[1].items ~= h.items then
+        h.runs[1].items = h.items
+      end
+      h.runs[1].packed = nil
+    end
   end
   return h
 end
@@ -713,6 +954,9 @@ local function EnsureActiveRunArchived(h)
   while #h.runs > cap do
     table.remove(h.runs)
   end
+  if type(h.runs[2]) == "table" and h.runs[2].id ~= h.runId and type(h.runs[2].items) == "table" then
+    ClassUtil.PackRun(h.runs[2])
+  end
 end
 
 local function ResetHistoryForInstance(instanceName, mapID)
@@ -720,6 +964,9 @@ local function ResetHistoryForInstance(instanceName, mapID)
   local prev = EnsureHistoryTable()
   local runs = prev and type(prev.runs) == "table" and prev.runs or {}
   local world = prev and type(prev.world) == "table" and prev.world or {}
+  if type(runs[1]) == "table" and type(runs[1].items) == "table" then
+    ClassUtil.PackRun(runs[1])
+  end
   settings.history = {
     dungeon = instanceName,
     mapID = mapID or 0,
@@ -961,8 +1208,6 @@ local function FindHistoryByRollID(rollID)
     if second[i].rollID == rollID then return second[i] end
   end
 end
-
-local ClassUtil = {}
 
 function ClassUtil.SamePlayer(a, b)
   a, b = Plain(a), Plain(b)
@@ -2427,7 +2672,7 @@ function LootRoll.HistoryItems()
   local seen, out = {}, {}
   local runs = LootRoll.Runs()
   for _, run in ipairs(runs) do
-    for _, item in ipairs(type(run) == "table" and type(run.items) == "table" and run.items or {}) do
+    for _, item in ipairs(ClassUtil.RunItems(run)) do
       if type(item) == "table" then
         local id = tonumber(item.itemID) or ItemIDOf(item.link)
         if id and not seen[id] and not LootRoll.GetAutoRule(id) then
@@ -2462,11 +2707,13 @@ end
 
 local function ButtonSize()
   local s = settings and tonumber(settings.buttonSize) or 48
+  if not s or s ~= s then s = 48 end
   return math.max(MIN_BTN_SIZE, math.min(MAX_BTN_SIZE, math.floor(s + 0.5)))
 end
 
 local function MaxVisible()
   local n = settings and tonumber(settings.maxVisible) or 3
+  if not n or n ~= n then n = 3 end
   return math.max(MIN_VISIBLE, math.min(MAX_VISIBLE, math.floor(n + 0.5)))
 end
 
@@ -4373,6 +4620,8 @@ function LootRoll.Runs()
 end
 
 LootRoll.MaxHistoryRuns = MaxHistoryRuns
+LootRoll.RunItems = ClassUtil.RunItems
+LootRoll.RunStats = ClassUtil.RunStats
 
 function LootRoll.WorldHistory()
   local h = EnsureHistoryTable()
@@ -4381,6 +4630,7 @@ end
 
 function LootRoll.ClearHistory()
   if not settings then return end
+  ClassUtil.ClearRunCache()
   local inTracked, instanceName, mapID = InTrackedInstance()
   if inTracked then
     settings.history = { dungeon = instanceName, mapID = mapID, startedAt = Now(), items = {}, runs = {}, world = {} }
@@ -5520,6 +5770,7 @@ end
 Helper.Feature(function()
   settings = Helper.db.lootRoll
   if type(settings) ~= "table" then return end
+  ClassUtil.loggingOut = false
   EnsureHistoryTable()
   EnsureAnchor()
 
@@ -5735,6 +5986,10 @@ Helper.Feature(function()
       LayoutCards()
       CoalesceSettingsRefresh()
     end
+  end)
+
+  Helper.On("PLAYER_LOGOUT", function()
+    ClassUtil.PrepareForLogout()
   end)
 
   local function command(rest, typed)
@@ -6056,6 +6311,8 @@ Helper.Feature(function()
   Helper.help[#Helper.help + 1] =
     "/rtw rolls [on|off|test|manage|confirm|chat|compact [on|off|test]|window|greed|pass|clearrule|rules|contrast|grace|size <24-96>|max <1-6>|grow up|down|timer|keybinds|bind|history <5-100>|clear|reset] - loot roll window"
 
+  ClassUtil.loggingOut = false
+  EnsureHistoryTable()
   if settings.enabled then
     SyncInstanceState(true)
   end

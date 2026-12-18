@@ -3395,8 +3395,8 @@ local function build()
       if type(item) == "table" and (item.itemID == id or item.id == id) then return true end
     end
     for _, run in ipairs(h.runs or {}) do
-      if type(run) == "table" then
-        for _, item in ipairs(run.items or {}) do
+      if type(run) == "table" and type(run.items) == "table" then
+        for _, item in ipairs(run.items) do
           if type(item) == "table" and (item.itemID == id or item.id == id) then return true end
         end
       end
