@@ -35,6 +35,7 @@ function Options.Shown(spec, option, ctx)
   if not ctx.window and option.menu == false then return false end
   if option.type == "note" and not ctx.window then return false end
   if option.type == "custom" and not ctx.window then return false end
+  if option.subTab and ctx and ctx.subTab and option.subTab ~= ctx.subTab then return false end
   if option.when then
     local ok, yes = pcall(option.when, Options.DB(spec, option), ctx)
     return ok and yes == true

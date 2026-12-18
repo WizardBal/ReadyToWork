@@ -14,6 +14,19 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.0",
+    newModule = false,
+    notes = {
+      "Settings Window Overhaul across all 15 pages: redesigned Settings with category-tinted sidebar & page headers (Bags & Vendors = Gold, Action bars = Violet, World = Emerald, Interface = Sky), unboxed open left-gutter sections with compact subtitles and horizontal segmented pills, amber/coral Caution cues on destructive or high-impact options, sub-tabs on Loot rolls (Roll Cards & Safety | Loot Window & Chat), and zero-redundancy List Hubs that jump directly to the exact pre-filtered Manager tab with 1 click.",
+      "Quick destroy — 3rd 'Always show' mode: keep the Quick destroy button pinned on screen even with 0 junk (dimmed drop icon ready for instant drag-and-drop, hides at vendors, zero idle CPU) via Settings > Quick destroy > Show when > Always show or /rtw destroy pinned.",
+      "Loot Window — Live Search Bar, Unpinned Auto-Tuck, 4-Edge Slide Animation & Rename: renamed the dockable Loot History Drawer to Loot Window across Settings, menus, tooltips, and slash commands (/rtw rolls window ...; /rtw rolls drawer ... still works as an alias), added an instant live Search bar inside the Loot Window (Escape or X clears search and returns keyboard focus immediately), added unpinned 4-second auto-tuck (pauses on hover, search focus, open menus, drag/unlock, or Pin), and added smooth 4-edge slide open/closed animations (zero idle OnUpdate).",
+      "Loot rolls — Forever 1.60.1 Class Colors & Persistence: fixed party & raid class colors for Forever's two-word character names (combining surname tuples alongside UnitClassBase, GetRaidRosterInfo, and C_LootHistory), saved class info into roll history across reloads, and switched unknown-class fallback tints to neutral slate/silver so missing classes never mimic another WoW class.",
+      "Loot rolls — Configurable Saved Run History (5-100 runs, default 10): choose how many dungeon & raid runs to keep under Settings > Loot rolls > Loot Window & Chat > Saved runs to keep (or /rtw rolls history <5-100>). Lowering the cap trims older runs only as new runs are recorded so nudging the slider never deletes saved history; the Loot Window Run Switcher scrolls cleanly and disambiguates repeat dungeons with dates.",
+      "Loot rolls — Raid Master Looter & Missed-Roll History: raids using Master Looter (as well as Group Loot drops while dead or out of range, encounter-history drops, and outdoor World Boss Epics in a raid) now record Rare/Epic/Legendary loot into your saved run history, Live Session, Loot Window, Ghost Peek Toasts, and Browse history — without suppressing native raid loot chat or double-recording normal Group Loot wins.",
+      "Loot rolls — Multiple Identical-Item Drop Fix (e.g. multiple Righteous Orbs in one run): fixed roll-history cross-contamination, duplicate display-cache/expansion keys, shared lootHistoryID reuse, encounter-replay overwrites, /reload rollID resets, and Ghost Toast collisions when multiple copies of the same item drop in the same run.",
+    },
+  },
+  {
     version = "2.6.0",
     newModule = false,
     notes = {

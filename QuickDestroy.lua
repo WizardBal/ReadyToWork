@@ -189,7 +189,13 @@ function Destroy.FreeSlots()
 end
 
 function Destroy.ShouldShow(found)
-  if not settings.enabled or not found then
+  if not settings.enabled then
+    return false
+  end
+  if settings.mode == "pinned" then
+    return true
+  end
+  if not found then
     return false
   end
   -- While the choices are out the button stays, even once there is room.
@@ -827,12 +833,23 @@ function Destroy.Refresh()
     return
   end
   target = found
-  button.Icon:SetTexture(dragging and DROP_ICON or found.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+  local emptyPinned = (not dragging) and (not found)
+  local iconTex = (dragging or not found) and DROP_ICON or (found.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+  button.Icon:SetTexture(iconTex)
+  if button.Icon.SetDesaturated then
+    button.Icon:SetDesaturated(emptyPinned)
+  end
+  if button.Icon.SetAlpha then
+    button.Icon:SetAlpha(emptyPinned and 0.65 or 1)
+  end
   button.Count:SetText(found and (found.total or (found.count > 1 and found.count or "")) or "")
   button:Show()
   SyncFanScale()
   if fanOpen and not dragging then
-    FillFan()
+    if FillFan() == 0 then
+      Destroy.CloseFan()
+      return
+    end
     PlaceSlots(GetTime() - openedAt)
   end
   if found and not settings.fanHint then
@@ -855,7 +872,9 @@ function Destroy.Click()
   end
   if fanOpen then
     Destroy.CloseFan()
-  elseif settings.click == "destroy" and target and not target.included then
+  elseif not target then
+    return
+  elseif settings.click == "destroy" and not target.included then
     Destroy.DestroyItem(target)
   else
     Destroy.OpenFan()
@@ -1001,6 +1020,9 @@ local function BuildButton()
     else
       GameTooltip:SetOwner(self, TooltipAnchor(self, false))
       GameTooltip:SetText("Destroy button")
+      if not target and not (Helper.CursorBagItem and Helper.CursorBagItem() ~= nil) then
+        GameTooltip:AddLine("No eligible junk in your bags right now.", 0.72, 0.78, 0.86, true)
+      end
       GameTooltip:AddLine(DROP_HINT, 1, 1, 1, true)
       if target then
         GameTooltip:AddLine("Click: choose a stack to destroy.", 1, 1, 1, true)
@@ -1085,7 +1107,10 @@ Helper.Feature(function()
 
   Helper.commands.destroy = function(rest)
     local word, argument = rest:match("^(%S*)%s*(.-)$")
-    if word == "always" then
+    if word == "pinned" or word == "alwaysshow" or word == "keepopen" then
+      settings.mode = "pinned"
+      Helper.Print("The destroy button always stays visible, even with no junk in your bags.")
+    elseif word == "always" or word == "junk" then
       settings.mode = "always"
       Helper.Print("The destroy button shows whenever there is something to destroy.")
     elseif word == "full" or word == "slots" then
@@ -1137,7 +1162,7 @@ Helper.Feature(function()
     Destroy.Refresh()
   end
   Helper.help[#Helper.help + 1] = "/rtw destroy [on|off] - a button that fans out your least valuable junk to destroy (Alt-drag moves it)"
-  Helper.help[#Helper.help + 1] = "/rtw destroy full [slots] | always | reset - show it when bags are nearly full (default 2 free), always, or put it back"
+  Helper.help[#Helper.help + 1] = "/rtw destroy full [slots] | junk | pinned | reset - show when bags are nearly full (default 2 free), when junk exists, always, or put it back"
   Helper.help[#Helper.help + 1] = "/rtw destroy click fan|destroy | show 8 - what a click does, and how many items the fan shows"
   Helper.help[#Helper.help + 1] = "/rtw destroy food | water [on|off] | keep [clear] - conjured food/water and the never-destroy list"
 end)

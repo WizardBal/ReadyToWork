@@ -19,7 +19,8 @@ Helper.LootRollDrawer = Drawer
 local HANDLE_W, HANDLE_H = 40, 116
 local BAR_H = 38
 local MIN_WIDTH, MAX_WIDTH, DEFAULT_WIDTH = 340, 580, 420
-local MIN_DRAWER_H, MAX_DRAWER_H = 176, 440
+local CHROME_H = 124
+local MIN_DRAWER_H, MAX_DRAWER_H = 204, 468
 local CARD_BASE_H = 50
 local CARD_GAP = 6
 local MAX_POOL_CARDS = 8
@@ -96,13 +97,13 @@ local CARD_HINTS_COMPACT = {
   { "|cff7d8ca0Icon|r |cff66c8ffItem|r",    " " },
 }
 local TOAST_HINTS = {
-  { "|cff7d8ca0Click|r |cff66c8ffDrawer|r", "|cff7d8ca0R-Click|r |cff66c8ffRule|r" },
+  { "|cff7d8ca0Click|r |cff66c8ffWindow|r", "|cff7d8ca0R-Click|r |cff66c8ffRule|r" },
   { "|cff7d8ca0M-Click|r |cff66c8ffHide|r", "|cff7d8ca0Shift|r |cff66c8ffLink|r" },
 }
 
 local settings
 local anchor, sideHandle, edgeBar, drawer, toastStack
-local hdr, runBtn, pinBtn, tuckBtn, filterBar, listArea, emptyFS, footer, statusFS, hintFS
+local hdr, runBtn, pinBtn, tuckBtn, filterBar, searchBar, searchEdit, searchClear, listArea, emptyFS, footer, statusFS, hintFS
 local filterButtons = {}
 local cardPool = {}
 local toastPool = {}
@@ -115,6 +116,8 @@ local pendingToastRec = nil
 local activeMenu
 local tucked = true
 local activeFilter = "all"
+local searchQuery = ""
+local syncingSearch = false
 local selectedRun = "live"
 local scrollOffset = 0
 local unreadCount = 0
@@ -129,6 +132,22 @@ local scratchFiltered = {}
 local displayCache = {}
 local ClearGhostToasts, RenderGhostToasts, PushGhostToast, AnchorToastStack
 local EnsureUI, RenderAll
+local AutoTuck = {
+  DELAY = 4.0,
+  POLL = 0.5,
+  timer = nil,
+  gen = 0,
+  awaySince = nil,
+}
+local Slide = {
+  OPEN_SEC = 0.18,
+  CLOSE_SEC = 0.16,
+  DIST = 44,
+  driver = nil,
+  active = false,
+  dir = 0,
+  progress = 0,
+}
 
 -- Secret-safe & Forever-safe helpers ----------------------------------------------------------------------
 
@@ -301,6 +320,212 @@ local function CloseActiveMenu()
   activeMenuOwnerIsToast = false
 end
 
+local function ClearSearchFocus()
+  if searchEdit and type(searchEdit.ClearFocus) == "function" then
+    pcall(searchEdit.ClearFocus, searchEdit)
+  end
+end
+
+local function IsFrameMouseOver(f)
+  return f ~= nil and f.IsShown and f:IsShown() == true and f.IsMouseOver and Read(f.IsMouseOver, f) == true
+end
+
+function AutoTuck.Cancel()
+  AutoTuck.gen = AutoTuck.gen + 1
+  AutoTuck.awaySince = nil
+  if AutoTuck.timer and type(AutoTuck.timer.Cancel) == "function" then
+    pcall(AutoTuck.timer.Cancel, AutoTuck.timer)
+  end
+  AutoTuck.timer = nil
+end
+
+function AutoTuck.IsBlocked()
+  if tucked or not drawer or not drawer:IsShown() then return true end
+  if settings and settings.drawerPinned == true then return true end
+  if activeMenu ~= nil then return true end
+  if searchEdit and type(searchEdit.HasFocus) == "function" and Read(searchEdit.HasFocus, searchEdit) == true then
+    return true
+  end
+  if anchor and (anchor.moving == true or anchor._dragging == true) then return true end
+  if Helper.Frames and type(Helper.Frames.IsUnlocked) == "function" and Helper.Frames.IsUnlocked() == true then
+    return true
+  end
+  if IsFrameMouseOver(drawer) or IsFrameMouseOver(sideHandle) or IsFrameMouseOver(edgeBar) then
+    return true
+  end
+  return false
+end
+
+function AutoTuck.Arm(resetAway)
+  if tucked or not drawer or not drawer:IsShown() or (settings and settings.drawerPinned == true) then
+    AutoTuck.Cancel()
+    return
+  end
+  if resetAway then
+    AutoTuck.awaySince = nil
+  end
+  if AutoTuck.timer and type(AutoTuck.timer.Cancel) == "function" then
+    pcall(AutoTuck.timer.Cancel, AutoTuck.timer)
+  end
+  AutoTuck.timer = nil
+  AutoTuck.gen = AutoTuck.gen + 1
+  local gen = AutoTuck.gen
+
+  local delay
+  if AutoTuck.IsBlocked() then
+    AutoTuck.awaySince = nil
+    delay = AutoTuck.POLL
+  else
+    if not AutoTuck.awaySince then
+      AutoTuck.awaySince = (type(GetTime) == "function" and GetTime()) or 0
+    end
+    local now = (type(GetTime) == "function" and GetTime()) or 0
+    local rem = AutoTuck.DELAY - (now - AutoTuck.awaySince)
+    if rem <= 0.05 then
+      AutoTuck.Cancel()
+      Drawer.SetTucked(true)
+      return
+    end
+    delay = math.max(0.1, rem)
+  end
+
+  local cb = function()
+    if gen ~= AutoTuck.gen then return end
+    AutoTuck.timer = nil
+    AutoTuck.Arm(false)
+  end
+  if C_Timer and type(C_Timer.NewTimer) == "function" then
+    AutoTuck.timer = C_Timer.NewTimer(delay, cb)
+  elseif C_Timer and type(C_Timer.After) == "function" then
+    AutoTuck.timer = { _after = true }
+    C_Timer.After(delay, cb)
+  end
+end
+
+function Slide.Apply(p)
+  if not (anchor and drawer) then return end
+  local clamped = math.max(0, math.min(1, tonumber(p) or 1))
+  local eased
+  if Slide.dir < 0 then
+    eased = clamped * clamped * (3 - 2 * clamped)
+  else
+    local inv = 1 - clamped
+    eased = 1 - inv * inv * inv
+  end
+  local shift = math.floor((1 - eased) * Slide.DIST + 0.5)
+  local edge = Drawer.GetEdge()
+  drawer:ClearAllPoints()
+  if edge == "left" then
+    drawer:SetPoint("LEFT", anchor, "RIGHT", 6 - shift, 0)
+  elseif edge == "right" then
+    drawer:SetPoint("RIGHT", anchor, "LEFT", -6 + shift, 0)
+  elseif edge == "top" then
+    drawer:SetPoint("TOP", anchor, "BOTTOM", 0, -6 + shift)
+  else
+    drawer:SetPoint("BOTTOM", anchor, "TOP", 0, 6 - shift)
+  end
+  if drawer.SetAlpha then
+    drawer:SetAlpha(math.max(0, math.min(1, eased)))
+  end
+end
+
+function Slide.EnsureDriver()
+  if Slide.driver or not anchor then return Slide.driver end
+  local f = CreateFrame("Frame", nil, anchor)
+  f:Hide()
+  Slide.driver = f
+  return f
+end
+
+function Slide.Stop(snapOpen)
+  Slide.active = false
+  Slide.dir = 0
+  Slide.pendingExpand = nil
+  Slide.progress = snapOpen and 1 or 0
+  if Slide.driver then
+    Slide.driver:SetScript("OnUpdate", nil)
+    Slide.driver:Hide()
+  end
+  if drawer then
+    if drawer.SetClampedToScreen then drawer:SetClampedToScreen(true) end
+    if snapOpen then
+      if drawer.EnableMouse then drawer:EnableMouse(true) end
+      Slide.Apply(1)
+      drawer:Show()
+    else
+      Slide.Apply(1)
+      if drawer.SetAlpha then drawer:SetAlpha(1) end
+      drawer:Hide()
+      if drawer.EnableMouse then drawer:EnableMouse(true) end
+    end
+  end
+end
+
+function Slide.OnUpdate(_, elapsed)
+  if not Slide.active or not drawer then
+    Slide.Stop(not tucked)
+    return
+  end
+  local dt = math.min(0.25, math.max(0, tonumber(elapsed) or 0))
+  local dur = (Slide.dir > 0) and Slide.OPEN_SEC or Slide.CLOSE_SEC
+  Slide.progress = Slide.progress + (Slide.dir * dt / dur)
+  if Slide.dir > 0 and Slide.progress >= 1 then
+    Slide.Stop(true)
+  elseif Slide.dir < 0 and Slide.progress <= 0 then
+    Slide.Stop(false)
+  else
+    Slide.Apply(Slide.progress)
+  end
+end
+
+function Slide.HideOwnedTooltip()
+  if not (GameTooltip and type(GameTooltip.Hide) == "function" and type(GameTooltip.IsOwned) == "function") then
+    return
+  end
+  if pinBtn and Read(GameTooltip.IsOwned, GameTooltip, pinBtn) == true then
+    pcall(GameTooltip.Hide, GameTooltip)
+    return
+  end
+  for i = 1, #cardPool do
+    local c = cardPool[i]
+    if c and (Read(GameTooltip.IsOwned, GameTooltip, c) == true
+        or (c.iconBorder and Read(GameTooltip.IsOwned, GameTooltip, c.iconBorder) == true)) then
+      pcall(GameTooltip.Hide, GameTooltip)
+      return
+    end
+  end
+end
+
+function Slide.Play(opening)
+  if not (anchor and drawer) then return end
+  local drv = Slide.EnsureDriver()
+  if opening then
+    if not Slide.active then Slide.progress = 0 end
+    Slide.dir = 1
+    Slide.active = true
+    if drawer.SetClampedToScreen then drawer:SetClampedToScreen(false) end
+    if drawer.EnableMouse then drawer:EnableMouse(true) end
+    drawer:Show()
+    Slide.Apply(Slide.progress)
+  else
+    if not drawer:IsShown() then
+      Slide.Stop(false)
+      return
+    end
+    Slide.HideOwnedTooltip()
+    if not Slide.active then Slide.progress = 1 end
+    Slide.dir = -1
+    Slide.active = true
+    if drawer.SetClampedToScreen then drawer:SetClampedToScreen(false) end
+    if drawer.EnableMouse then drawer:EnableMouse(false) end
+    Slide.Apply(Slide.progress)
+  end
+  if drv then
+    drv:SetScript("OnUpdate", Slide.OnUpdate)
+    drv:Show()
+  end
+end
+
 -- Record normalization, merging & filtering ---------------------------------------------------------------
 
 local function NormalizeRecord(raw, keyPrefix, idx)
@@ -330,83 +555,151 @@ local function NormalizeRecord(raw, keyPrefix, idx)
     end
   end
 
+  local uid = Plain(raw.uid)
+  local dropKey = Plain(raw.dropKey)
   local key = raw.key
+    or (uid and ("uid:" .. tostring(uid)))
     or (raw.id and ("chat:" .. tostring(raw.id)))
-    or (raw.rollID and ("roll:" .. tostring(raw.rollID)))
-    or (keyPrefix .. ":" .. tostring(idx) .. ":" .. tostring(itemID or name))
+    or (keyPrefix .. ":" .. tostring(idx) .. ":" .. tostring(raw.rollID or itemID or name))
 
   local winner = Plain(raw.winner)
   local allPassed = Plain(raw.allPassed) == true
-  local resolved = (raw.resolved == true) or allPassed or (type(winner) == "string" and winner ~= "")
+  local directLoot = raw.directLoot == true
+  local resolved = (raw.resolved == true) or directLoot or allPassed or (type(winner) == "string" and winner ~= "")
   local clockAt = tonumber(Plain(raw.clockAt)) or tonumber(Plain(raw.resolvedAt)) or tonumber(Plain(raw.createdAt)) or 0
+  local resolvedClock = tonumber(Plain(raw.resolvedClock)) or tonumber(Plain(raw.resolvedAt)) or 0
 
   return {
     key = key,
+    uid = uid,
     id = raw.id,
     rollID = raw.rollID,
     lhID = raw.lhID or raw.lootHistoryID,
+    dropKey = dropKey,
     itemID = itemID,
     link = link,
     name = name,
     icon = Plain(raw.icon) or Plain(raw.texture),
     quality = tonumber(Plain(raw.quality)),
+    count = tonumber(Plain(raw.count)),
     rolls = rolls,
     winner = winner,
     winnerIsMe = Plain(raw.winnerIsMe) == true,
+    winnerClass = Plain(raw.winnerClass),
     winnerChoice = Plain(raw.winnerChoice),
     winnerRoll = tonumber(Plain(raw.winnerRoll)),
     myChoice = Plain(raw.myChoice),
     myRoll = tonumber(Plain(raw.myRoll)),
     allPassed = allPassed,
+    directLoot = directLoot,
     resolved = resolved,
     isWorld = Plain(raw.isWorld) == true,
     inDungeon = raw.inDungeon == true,
     zone = Plain(raw.zone),
     clockAt = clockAt,
+    resolvedClock = resolvedClock,
     at = tonumber(Plain(raw.resolvedAt)) or tonumber(Plain(raw.at)) or clockAt,
   }
 end
 
 local function CountNumericRolls(list)
-  local n = 0
+  local n, sum = 0, 0
   for i = 1, #(list or {}) do
-    if type(list[i].roll) == "number" and list[i].roll > 0 then n = n + 1 end
+    local rv = list[i].roll
+    if type(rv) == "number" and rv > 0 then
+      n = n + 1
+      sum = sum + rv
+    end
   end
-  return n
+  return n, sum
+end
+
+local function SamePlayerCI(a, b)
+  if type(a) ~= "string" or type(b) ~= "string" then return false end
+  return a:lower() == b:lower()
+end
+
+local function OutcomesConflict(a, b)
+  if not (a.resolved and b.resolved) then return false end
+  if a.allPassed ~= b.allPassed then return true end
+  if a.directLoot ~= b.directLoot then return true end
+  if a.winner and b.winner and not SamePlayerCI(a.winner, b.winner) then return true end
+  if a.winnerRoll and b.winnerRoll and a.winnerRoll ~= b.winnerRoll then return true end
+  if a.myRoll and b.myRoll and a.myRoll ~= b.myRoll then return true end
+  return false
 end
 
 local function SameDrop(a, b)
   if a.itemID and b.itemID and a.itemID ~= b.itemID then return false end
-  if a.rollID and b.rollID and a.rollID == b.rollID then return true end
-  if a.lhID and b.lhID and a.lhID == b.lhID then return true end
+  if a.uid and b.uid and a.uid ~= b.uid then return false end
+  if a.dropKey and b.dropKey and a.dropKey ~= b.dropKey then return false end
+  if a.rollID and b.rollID and a.rollID ~= b.rollID then return false end
+  if OutcomesConflict(a, b) then return false end
+
+  if a.uid and b.uid and a.uid == b.uid then return true end
+  if a.dropKey and b.dropKey and a.dropKey == b.dropKey then return true end
+
+  local function sameScaleDiff(t1, t2)
+    if (t1 or 0) <= 0 or (t2 or 0) <= 0 then return nil end
+    if (t1 > 1000000000) ~= (t2 > 1000000000) then return nil end
+    return math.abs(t1 - t2)
+  end
+
+  if a.rollID and b.rollID and a.rollID == b.rollID then
+    local cd = sameScaleDiff(a.clockAt, b.clockAt)
+    if cd ~= nil then return cd <= 120 end
+    local ad = sameScaleDiff(a.at, b.at)
+    if ad ~= nil then return ad <= 120 end
+    return true
+  end
+
+  local useRes = (a.resolvedClock or 0) > 0 and (b.resolvedClock or 0) > 0
+  local ca = useRes and a.resolvedClock or (a.clockAt or 0)
+  local cb = useRes and b.resolvedClock or (b.clockAt or 0)
+  local cd = sameScaleDiff(ca, cb)
+  local ad = sameScaleDiff(a.at, b.at)
+
+  if a.lhID and b.lhID and a.lhID == b.lhID then
+    if cd ~= nil then return cd <= 25 end
+    if ad ~= nil then return ad <= 25 end
+    return true
+  end
+
   if a.itemID and b.itemID and a.itemID == b.itemID then
-    if a.resolved and b.resolved and a.allPassed == b.allPassed
-        and a.winner == b.winner and a.winnerRoll == b.winnerRoll and a.winnerChoice == b.winnerChoice then
-      if (a.clockAt or 0) == 0 or (b.clockAt or 0) == 0 or math.abs(a.clockAt - b.clockAt) <= 180 then
-        return true
-      end
-    end
-    if a.rollID and b.rollID and a.rollID ~= b.rollID then return false end
     if a.lhID and b.lhID and a.lhID ~= b.lhID then return false end
-    if a.clockAt > 0 and b.clockAt > 0 and math.abs(a.clockAt - b.clockAt) <= 180 then
-      return true
+    if a.resolved and b.resolved and a.allPassed == b.allPassed
+        and ((a.allPassed and b.allPassed)
+          or (a.winner and b.winner and SamePlayerCI(a.winner, b.winner)
+            and (not a.winnerChoice or not b.winnerChoice or a.winnerChoice == b.winnerChoice)
+            and (not a.winnerRoll or not b.winnerRoll or a.winnerRoll == b.winnerRoll))) then
+      if cd ~= nil then return cd <= 25 end
+      if ad ~= nil then return ad <= 25 end
+      return false
     end
-    if a.at > 0 and b.at > 0 and math.abs(a.at - b.at) <= 15 then
-      return true
+    if (not a.resolved) or (not b.resolved) then
+      if cd ~= nil then return cd <= 15 end
+      if ad ~= nil then return ad <= 15 end
     end
   end
   return false
 end
 
 local function MergeDrop(dst, src)
+  if not dst.uid and src.uid then dst.uid = src.uid end
+  if not dst.id and src.id then dst.id = src.id end
   if not dst.rollID and src.rollID then dst.rollID = src.rollID end
   if not dst.lhID and src.lhID then dst.lhID = src.lhID end
+  if not dst.dropKey and src.dropKey then dst.dropKey = src.dropKey end
   if (dst.clockAt or 0) == 0 and (src.clockAt or 0) > 0 then dst.clockAt = src.clockAt end
+  if (dst.resolvedClock or 0) == 0 and (src.resolvedClock or 0) > 0 then dst.resolvedClock = src.resolvedClock end
   if not dst.link and src.link then dst.link = src.link end
   if not dst.icon and src.icon then dst.icon = src.icon end
   if not dst.quality and src.quality then dst.quality = src.quality end
+  if not dst.count and src.count then dst.count = src.count end
+  if src.directLoot then dst.directLoot = true end
   if src.resolved and not dst.resolved then dst.resolved = true end
   if not dst.winner and src.winner then dst.winner = src.winner end
+  if not dst.winnerClass and src.winnerClass then dst.winnerClass = src.winnerClass end
   if src.winnerIsMe then dst.winnerIsMe = true end
   if not dst.winnerChoice and src.winnerChoice then dst.winnerChoice = src.winnerChoice end
   if not dst.winnerRoll and src.winnerRoll then dst.winnerRoll = src.winnerRoll end
@@ -416,8 +709,29 @@ local function MergeDrop(dst, src)
   if src.isWorld then dst.isWorld = true end
   if src.inDungeon then dst.inDungeon = true end
   if src.allPassed and #dst.rolls == 0 then dst.allPassed = true end
-  if #src.rolls > #dst.rolls or (#src.rolls == #dst.rolls and CountNumericRolls(src.rolls) > CountNumericRolls(dst.rolls)) then
+  local srcNums = CountNumericRolls(src.rolls)
+  local dstNums = CountNumericRolls(dst.rolls)
+  local prevRolls = dst.rolls
+  local otherRolls = src.rolls
+  if srcNums > dstNums or (srcNums == dstNums and #src.rolls > #dst.rolls) then
     dst.rolls = src.rolls
+    otherRolls = prevRolls
+  end
+  if type(dst.rolls) == "table" and type(otherRolls) == "table" and #otherRolls > 0 then
+    local classByName = {}
+    for i = 1, #otherRolls do
+      local o = otherRolls[i]
+      if type(o) == "table" and type(o.name) == "string" and type(o.classFile) == "string" and o.classFile ~= "" then
+        classByName[o.name:lower()] = o.classFile
+      end
+    end
+    for i = 1, #dst.rolls do
+      local r = dst.rolls[i]
+      if type(r) == "table" and type(r.name) == "string" and (not r.classFile or r.classFile == "") then
+        local c = classByName[r.name:lower()]
+        if c then r.classFile = c end
+      end
+    end
   end
 end
 
@@ -583,6 +897,29 @@ local function MatchesFilter(rec, filter)
   return true
 end
 
+local function MatchesSearch(rec, needle)
+  if type(needle) ~= "string" or needle == "" then return true end
+  if type(rec.name) == "string" and rec.name:lower():find(needle, 1, true) then return true end
+  if type(rec.winner) == "string" and rec.winner:lower():find(needle, 1, true) then return true end
+  if rec.winnerIsMe and ("you"):find(needle, 1, true) then return true end
+  if type(rec.zone) == "string" and rec.zone:lower():find(needle, 1, true) then return true end
+  if rec.itemID and tostring(rec.itemID):find(needle, 1, true) then return true end
+  if rec.directLoot and ("looted"):find(needle, 1, true) then return true end
+  if rec.allPassed and ("all passed"):find(needle, 1, true) then return true end
+  if type(rec.link) == "string" then
+    local plain = rec.link:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|H[^|]+|h", ""):gsub("|h", ""):gsub("|r", "")
+    if plain:lower():find(needle, 1, true) then return true end
+  end
+  for i = 1, #(rec.rolls or {}) do
+    local r = rec.rolls[i]
+    if r then
+      if r.isMe and ("you"):find(needle, 1, true) then return true end
+      if type(r.name) == "string" and r.name:lower():find(needle, 1, true) then return true end
+    end
+  end
+  return false
+end
+
 local function ActiveRunTitle(totalCount)
   if selectedRun == "demo" then
     return ("Preview (%d)"):format(totalCount)
@@ -618,11 +955,14 @@ local function OpenHandleMenu(owner)
   activeMenu = MenuUtil.CreateContextMenu(owner or anchor or UIParent, function(_, root)
     if root.AddMenuReleasedCallback then
       root:AddMenuReleasedCallback(function(released)
-        if released == activeMenu then activeMenu = nil end
+        if released == activeMenu then
+          activeMenu = nil
+          if not tucked then AutoTuck.Arm(true) end
+        end
       end)
     end
     if root.SetMinimumWidth then root:SetMinimumWidth(210) end
-    root:CreateTitle("Loot History Drawer")
+    root:CreateTitle("Loot Window")
 
     local edgeChoices = {
       { "left",   "Left edge (expand right)" },
@@ -644,7 +984,7 @@ local function OpenHandleMenu(owner)
     local curMode = GetOnLootMode()
     local modeChoices = {
       { "toast",  "On loot: Ghost toast" },
-      { "expand", "On loot: Full drawer" },
+      { "expand", "On loot: Full window" },
       { "badge",  "On loot: Badge only" },
     }
     for i = 1, #modeChoices do
@@ -691,10 +1031,10 @@ local function OpenHandleMenu(owner)
     root:CreateButton("Reset position", function()
       Drawer.ResetPosition()
     end)
-    root:CreateButton("Hide drawer", function()
+    root:CreateButton("Hide window", function()
       if settings then
         if Helper.Store and Helper.Store.Edit then
-          Helper.Store.Edit("lootRoll", "Hide loot history drawer", function()
+          Helper.Store.Edit("lootRoll", "Hide loot window", function()
             settings.historyDrawer = false
           end)
         else
@@ -712,7 +1052,10 @@ local function OpenRunMenu(owner)
   activeMenu = MenuUtil.CreateContextMenu(owner or runBtn or UIParent, function(_, root)
     if root.AddMenuReleasedCallback then
       root:AddMenuReleasedCallback(function(released)
-        if released == activeMenu then activeMenu = nil end
+        if released == activeMenu then
+          activeMenu = nil
+          if not tucked then AutoTuck.Arm(true) end
+        end
       end)
     end
     if root.SetMinimumWidth then root:SetMinimumWidth(200) end
@@ -733,11 +1076,27 @@ local function OpenRunMenu(owner)
     end
     local runs = Helper.LootRoll and type(Helper.LootRoll.Runs) == "function" and Helper.LootRoll.Runs() or {}
     if #runs > 0 then
-      root:CreateDivider()
+      local hasScroll = type(root.SetScrollMode) == "function"
+      if #runs > 12 and hasScroll then
+        pcall(root.SetScrollMode, root, 360)
+      end
+      local nameCounts = {}
       for i = 1, #runs do
+        local r = runs[i]
+        if r and r.dungeon then
+          nameCounts[r.dungeon] = (nameCounts[r.dungeon] or 0) + 1
+        end
+      end
+      root:CreateDivider()
+      local limit = hasScroll and #runs or math.min(#runs, 20)
+      for i = 1, limit do
         local run = runs[i]
         if run and run.id then
-          local label = ("%s (%d)"):format(run.dungeon or "Run", type(run.items) == "table" and #run.items or 0)
+          local dName = run.dungeon or "Run"
+          local label = ("%s (%d)"):format(dName, type(run.items) == "table" and #run.items or 0)
+          if (nameCounts[dName] or 0) > 1 and type(run.startedAt) == "number" and type(date) == "function" then
+            label = label .. " · " .. date("%b %d", run.startedAt)
+          end
           local rid = run.id
           root:CreateRadio(label, function() return selectedRun == rid end, function()
             Drawer.SelectRun(rid)
@@ -773,6 +1132,7 @@ local function OpenCardMenu(owner, rec, fromToast)
         if released == activeMenu then
           activeMenu = nil
           activeMenuOwnerIsToast = false
+          if not tucked then AutoTuck.Arm(true) end
         end
       end)
     end
@@ -985,17 +1345,31 @@ local function FormatCardSubline(rec, buckets, colorByKey)
   local Chat = Helper.LootRollChat
   local hasZone = rec.isWorld and type(rec.zone) == "string" and rec.zone ~= ""
   local needers = OtherNeeders(rec)
+  local isDirect = rec.directLoot == true or (rec.winnerChoice == "loot" and #(rec.rolls or {}) == 0)
   if not Chat then
-    local base = rec.allPassed and "All passed"
-      or (rec.winnerIsMe and "You won")
-      or (not rec.resolved and (#needers > 0 and ("Need: " .. needers[1]) or "Rolling..."))
-      or (rec.winner or "Rolling...")
+    local base
+    if isDirect then
+      base = rec.winnerIsMe and "You received" or ((rec.winner or "Player") .. " (Looted)")
+    else
+      base = rec.allPassed and "All passed"
+        or (rec.winnerIsMe and "You won")
+        or (not rec.resolved and (#needers > 0 and ("Need: " .. needers[1]) or "Rolling..."))
+        or (rec.winner or "Rolling...")
+    end
     return hasZone and (base .. " · " .. rec.zone) or base
   end
   local C = Chat.Constants
   local zoneTail = hasZone and (" %s·|r %s%s|r"):format(C.SEP_COLOR, C.MUTED_COLOR, rec.zone) or ""
   buckets = buckets or Chat.BuildGroupedRolls(rec)
   colorByKey = colorByKey or Chat.AssignRollColors(rec, buckets)
+  if isDirect then
+    if rec.winnerIsMe then
+      return "|cff5ee89cYou received|r" .. zoneTail
+    end
+    local winnerName = rec.winner or "Player"
+    local wCol = Chat.ColorForRoll(colorByKey, winnerName, false)
+    return ("%s%s|r %s(|r|cff7cc4ffLooted|r%s)|r%s"):format(wCol, winnerName, C.SEP_COLOR, C.SEP_COLOR, zoneTail)
+  end
   local rollCount = Chat.CountParticipants(rec)
   if rec.allPassed and rollCount == 0 then
     return C.MUTED_COLOR .. "All passed|r" .. zoneTail
@@ -1040,9 +1414,12 @@ end
 local function GetDisplayData(rec)
   local key = rec.key
   local n = #rec.rolls
+  local numN, rollSum = CountNumericRolls(rec.rolls)
   local needN = #OtherNeeders(rec)
   local cached = key and displayCache[key] or nil
-  if cached and cached.n == n and cached.needN == needN and cached.winner == rec.winner and cached.wRoll == rec.winnerRoll
+  if cached and cached.n == n and cached.numN == numN and cached.rollSum == rollSum
+      and cached.needN == needN and cached.winner == rec.winner and cached.wRoll == rec.winnerRoll
+      and cached.wChoice == rec.winnerChoice and cached.directLoot == rec.directLoot
       and cached.myChoice == rec.myChoice and cached.myRoll == rec.myRoll
       and cached.allPassed == rec.allPassed and cached.resolved == rec.resolved and cached.zone == rec.zone then
     return cached.buckets, cached.colorByKey, cached.subline
@@ -1057,9 +1434,13 @@ local function GetDisplayData(rec)
   if key then
     displayCache[key] = {
       n = n,
+      numN = numN,
+      rollSum = rollSum,
       needN = needN,
       winner = rec.winner,
       wRoll = rec.winnerRoll,
+      wChoice = rec.winnerChoice,
+      directLoot = rec.directLoot,
       myChoice = rec.myChoice,
       myRoll = rec.myRoll,
       allPassed = rec.allPassed,
@@ -1197,6 +1578,7 @@ local function EnsureCard(idx)
   card.detailBox:Hide()
 
   card:SetScript("OnClick", function(self, button)
+    ClearSearchFocus()
     local rec = self.rec
     if not rec then return end
     if button == "RightButton" then
@@ -1323,16 +1705,7 @@ local function ApplyEdgeGeometry()
   lastGeomEdge = edge
   lastGeomWidth = w
 
-  drawer:ClearAllPoints()
-  if edge == "left" then
-    drawer:SetPoint("LEFT", anchor, "RIGHT", 6, 0)
-  elseif edge == "right" then
-    drawer:SetPoint("RIGHT", anchor, "LEFT", -6, 0)
-  elseif edge == "top" then
-    drawer:SetPoint("TOP", anchor, "BOTTOM", 0, -6)
-  else
-    drawer:SetPoint("BOTTOM", anchor, "TOP", 0, 6)
-  end
+  Slide.Apply(Slide.active and Slide.progress or 1)
   if AnchorToastStack then AnchorToastStack(edge) end
 
   local innerW = w - 20
@@ -1357,34 +1730,45 @@ end
 RenderAll = function()
   if not (anchor and drawer) then return end
   local all = BuildRunRecords()
+  local totalAll, totalWon, totalNeed = #all, 0, 0
+  local needle = type(searchQuery) == "string" and searchQuery:gsub("^%s+", ""):gsub("%s+$", ""):lower() or ""
   local counts = scratchCounts
-  counts.all, counts.won, counts.need, counts.greed, counts.pass = #all, 0, 0, 0, 0
+  counts.all, counts.won, counts.need, counts.greed, counts.pass = 0, 0, 0, 0, 0
   local filtered = scratchFiltered
   local fCount = 0
-  for i = 1, #all do
+  for i = 1, totalAll do
     local rec = all[i]
-    if MatchesFilter(rec, "won") then counts.won = counts.won + 1 end
-    if MatchesFilter(rec, "need") then counts.need = counts.need + 1 end
-    if MatchesFilter(rec, "greed") then counts.greed = counts.greed + 1 end
-    if MatchesFilter(rec, "pass") then counts.pass = counts.pass + 1 end
-    if MatchesFilter(rec, activeFilter) then
-      fCount = fCount + 1
-      filtered[fCount] = rec
+    local isWon = MatchesFilter(rec, "won")
+    local isNeed = MatchesFilter(rec, "need")
+    if isWon then totalWon = totalWon + 1 end
+    if isNeed then totalNeed = totalNeed + 1 end
+    if MatchesSearch(rec, needle) then
+      counts.all = counts.all + 1
+      if isWon then counts.won = counts.won + 1 end
+      if isNeed then counts.need = counts.need + 1 end
+      if MatchesFilter(rec, "greed") then counts.greed = counts.greed + 1 end
+      if MatchesFilter(rec, "pass") then counts.pass = counts.pass + 1 end
+      if MatchesFilter(rec, activeFilter) then
+        fCount = fCount + 1
+        filtered[fCount] = rec
+      end
     end
   end
   for i = fCount + 1, #filtered do filtered[i] = nil end
 
   ApplyEdgeGeometry()
-  ApplyHandleVisuals(counts.all, counts.won, counts.need)
+  ApplyHandleVisuals(totalAll, totalWon, totalNeed)
 
   if tucked then
-    drawer:Hide()
+    if not (Slide.active and Slide.dir < 0) then
+      drawer:Hide()
+    end
     return
   end
 
   local w = ClampWidth(settings and settings.drawerWidth)
   local innerW = w - 20
-  runBtn.label:SetText(ActiveRunTitle(counts.all))
+  runBtn.label:SetText(ActiveRunTitle(totalAll))
   local isPinned = settings and settings.drawerPinned == true
   pinBtn.label:SetText(isPinned and "Pinned" or "Pin")
   SetTexColor(pinBtn.border, isPinned and COL_BORDER_PIN_ON or COL_BORDER_PIN_OFF)
@@ -1404,19 +1788,30 @@ RenderAll = function()
   if scrollOffset > maxScroll then scrollOffset = maxScroll end
   if scrollOffset < 0 then scrollOffset = 0 end
 
-  local maxListH = MAX_DRAWER_H - 96
+  local maxListH = MAX_DRAWER_H - CHROME_H
   local yOff = 0
   local rendered = 0
   local Chat = Helper.LootRollChat
 
   if fCount == 0 then
     for i = 1, #cardPool do cardPool[i]:Hide() end
-    emptyFS:SetText(counts.all == 0
-      and "No loot rolls recorded yet. Use /rtw rolls drawer test to preview."
-      or "No drops match this filter.")
+    if needle ~= "" then
+      local shownQ = #searchQuery > 28 and (searchQuery:sub(1, 27) .. "...") or searchQuery
+      emptyFS:SetText(('No drops match "%s".'):format(shownQ))
+      statusFS:SetText("Esc or X to clear search")
+    elseif totalAll == 0 then
+      emptyFS:SetText("No loot drops recorded yet. Use /rtw rolls window test to preview.")
+      statusFS:SetText("Right-click any drop for Auto-rule")
+    else
+      emptyFS:SetText("No drops match this filter.")
+      statusFS:SetText("Right-click any drop for Auto-rule")
+    end
     emptyFS:Show()
     drawer:SetSize(w, MIN_DRAWER_H)
-    statusFS:SetText("Right-click any drop for Auto-rule")
+    if not Slide.active then
+      if drawer.EnableMouse then drawer:EnableMouse(true) end
+      if drawer.SetAlpha then drawer:SetAlpha(1) end
+    end
     drawer:Show()
     return
   end
@@ -1429,7 +1824,9 @@ RenderAll = function()
     card.rec = rec
     local rollCount = Chat and Chat.CountParticipants and Chat.CountParticipants(rec) or #rec.rolls
     local canExpand
-    if Chat and Chat.HasExpandableDetails then
+    if rec.directLoot and #rec.rolls == 0 then
+      canExpand = false
+    elseif Chat and Chat.HasExpandableDetails then
       canExpand = Chat.HasExpandableDetails(rec, rollCount)
     else
       canExpand = (not rec.allPassed) and (#rec.rolls > 1)
@@ -1530,17 +1927,27 @@ RenderAll = function()
   end
 
   local contentH = math.max(60, yOff - (rendered > 0 and CARD_GAP or 0))
-  local drawerH = math.max(MIN_DRAWER_H, math.min(MAX_DRAWER_H, contentH + 96))
+  local drawerH = math.max(MIN_DRAWER_H, math.min(MAX_DRAWER_H, contentH + CHROME_H))
   drawer:SetSize(w, drawerH)
 
   local firstIdx = scrollOffset + 1
   local lastIdx = math.min(fCount, scrollOffset + rendered)
-  if fCount > rendered then
+  if needle ~= "" then
+    if fCount > rendered then
+      statusFS:SetText(("Showing %d-%d of %d matching search"):format(firstIdx, lastIdx, fCount))
+    else
+      statusFS:SetText(("Showing %d of %d matching search"):format(rendered, fCount))
+    end
+  elseif fCount > rendered then
     statusFS:SetText(("Showing %d-%d of %d · wheel to scroll"):format(firstIdx, lastIdx, fCount))
   else
     statusFS:SetText(("Showing %d of %d · right-click card for Auto-rule"):format(rendered, fCount))
   end
 
+  if not Slide.active then
+    if drawer.EnableMouse then drawer:EnableMouse(true) end
+    if drawer.SetAlpha then drawer:SetAlpha(1) end
+  end
   drawer:Show()
 end
 
@@ -1580,6 +1987,7 @@ local function WireHandleScripts(btn)
   end)
 
   btn:SetScript("OnClick", function(self, button)
+    ClearSearchFocus()
     if anchor and anchor.suppressNextClick then
       anchor.suppressNextClick = nil
       dragMoved = false
@@ -1598,8 +2006,8 @@ local function WireHandleScripts(btn)
     SetTexColor(self.border, COL_BORDER_PIN_ON)
     if GameTooltip and type(GameTooltip.SetOwner) == "function" then
       pcall(GameTooltip.SetOwner, GameTooltip, self, TooltipAnchorForEdge(Drawer.GetEdge()))
-      pcall(GameTooltip.SetText, GameTooltip, "Loot History Drawer", 1, 1, 1)
-      pcall(GameTooltip.AddLine, GameTooltip, "Left-click: expand or tuck drawer", 0.78, 0.84, 0.90)
+      pcall(GameTooltip.SetText, GameTooltip, "Loot Window", 1, 1, 1)
+      pcall(GameTooltip.AddLine, GameTooltip, "Left-click: expand or tuck window", 0.78, 0.84, 0.90)
       pcall(GameTooltip.AddLine, GameTooltip, "Right-click: flip side, dock edge & options", 0.40, 0.78, 1.0)
       pcall(GameTooltip.AddLine, GameTooltip, "Alt-drag: move handle", 0.60, 0.64, 0.68)
       pcall(GameTooltip.Show, GameTooltip)
@@ -1613,6 +2021,9 @@ local function WireHandleScripts(btn)
       if type(GameTooltip.IsOwned) ~= "function" or Read(GameTooltip.IsOwned, GameTooltip, self) == true then
         pcall(GameTooltip.Hide, GameTooltip)
       end
+    end
+    if not tucked and not AutoTuck.IsBlocked() then
+      AutoTuck.Arm(true)
     end
   end)
 end
@@ -1695,7 +2106,7 @@ EnsureUI = function()
   edgeBar.titleFS:SetSize(84, 16)
   edgeBar.titleFS:SetPoint("LEFT", edgeBar.iconTex, "RIGHT", 8, 0)
   edgeBar.titleFS:SetJustifyH("LEFT")
-  edgeBar.titleFS:SetText("Loot History")
+  edgeBar.titleFS:SetText("Loot Window")
 
   edgeBar.chevTex = MakeGlyph(edgeBar, "icon_chevron.png", 12, { 0.40, 0.78, 1.0, 1 })
   edgeBar.chevTex:SetPoint("RIGHT", edgeBar, "RIGHT", -10, 0)
@@ -1714,14 +2125,31 @@ EnsureUI = function()
   if edgeBar.summaryFS.SetWordWrap then edgeBar.summaryFS:SetWordWrap(false) end
   WireHandleScripts(edgeBar)
 
-  -- Expandable drawer panel (anchored outward from fixed anchor)
+  -- Expandable drawer panel (anchored outward from fixed anchor; sits behind edge handle/bar while sliding)
   drawer = CreateFrame("Frame", "ReadyToWorkLootDrawerPanel", anchor)
   drawer:SetFrameStrata("MEDIUM")
   drawer:SetClampedToScreen(true)
   drawer:EnableMouse(true)
+  local baseLvl = (anchor.GetFrameLevel and anchor:GetFrameLevel()) or 1
+  if drawer.SetFrameLevel then drawer:SetFrameLevel(baseLvl + 2) end
+  if sideHandle.SetFrameLevel then sideHandle:SetFrameLevel(baseLvl + 6) end
+  if edgeBar.SetFrameLevel then edgeBar:SetFrameLevel(baseLvl + 6) end
   drawer:SetSize(w, MIN_DRAWER_H)
   if W and W.Shadow then W.Shadow(drawer, 14, 0.48) end
   drawer.bg, drawer.border = ApplySurface(drawer, "lg", winBg, borderCol)
+  drawer:SetScript("OnHide", function()
+    ClearSearchFocus()
+    AutoTuck.Cancel()
+    if Slide.active then Slide.Stop(false) end
+  end)
+  drawer:SetScript("OnEnter", function()
+    AutoTuck.awaySince = nil
+  end)
+  drawer:SetScript("OnLeave", function()
+    if not tucked and not AutoTuck.IsBlocked() then
+      AutoTuck.Arm(true)
+    end
+  end)
 
   -- Header inside drawer
   hdr = CreateFrame("Frame", nil, drawer)
@@ -1741,6 +2169,7 @@ EnsureUI = function()
   tuckBtn.chevTex = MakeGlyph(tuckBtn, "icon_chevron.png", 10, { 0.40, 0.78, 1.0, 1 })
   tuckBtn.chevTex:SetPoint("CENTER", tuckBtn, "CENTER", 0, 0)
   tuckBtn:SetScript("OnClick", function(self, button)
+    ClearSearchFocus()
     if button == "RightButton" then
       OpenHandleMenu(self)
     else
@@ -1759,7 +2188,26 @@ EnsureUI = function()
   pinBtn.label:SetJustifyH("CENTER")
   pinBtn.label:SetText("Pin")
   pinBtn:SetScript("OnClick", function()
+    ClearSearchFocus()
     Drawer.SetPinned(not (settings and settings.drawerPinned == true))
+  end)
+  pinBtn:SetScript("OnEnter", function(self)
+    if not (GameTooltip and type(GameTooltip.SetOwner) == "function") then return end
+    local isPinned = settings and settings.drawerPinned == true
+    GameTooltip:SetOwner(self, TooltipAnchorForEdge(Drawer.GetEdge()))
+    GameTooltip:SetText(isPinned and "Pinned open" or "Pin open", 1, 1, 1)
+    GameTooltip:AddLine(isPinned
+      and "Click to unpin so the Loot Window auto-tucks 4s after your pointer leaves."
+      or "Keep the Loot Window open. When unpinned, it auto-tucks 4s after your pointer leaves.",
+      0.78, 0.84, 0.90, true)
+    GameTooltip:Show()
+  end)
+  pinBtn:SetScript("OnLeave", function(self)
+    if GameTooltip and type(GameTooltip.Hide) == "function" then
+      if type(GameTooltip.IsOwned) ~= "function" or Read(GameTooltip.IsOwned, GameTooltip, self) == true then
+        pcall(GameTooltip.Hide, GameTooltip)
+      end
+    end
   end)
 
   runBtn = CreateFrame("Button", nil, hdr)
@@ -1777,6 +2225,7 @@ EnsureUI = function()
   runBtn.label:SetJustifyH("LEFT")
   if runBtn.label.SetWordWrap then runBtn.label:SetWordWrap(false) end
   runBtn:SetScript("OnClick", function(self, button)
+    ClearSearchFocus()
     if button == "RightButton" then
       OpenHandleMenu(self)
     else
@@ -1802,14 +2251,86 @@ EnsureUI = function()
     b.label:SetJustifyH("CENTER")
     b.label:SetText(f.label)
     b:SetScript("OnClick", function()
+      ClearSearchFocus()
       Drawer.SetFilter(f.key)
     end)
     filterButtons[i] = b
   end
 
+  -- Live search bar (strictly SetAutoFocus(false), zero idle OnUpdate)
+  searchBar = CreateFrame("Frame", nil, drawer)
+  searchBar:SetPoint("TOPLEFT", drawer, "TOPLEFT", 10, -66)
+  searchBar:SetPoint("TOPRIGHT", drawer, "TOPRIGHT", -10, -66)
+  searchBar:SetHeight(24)
+  local inputBg = (W and W.colors.input) or { 0.045, 0.049, 0.058, 0.96 }
+  searchBar.bg, searchBar.border = ApplySurface(searchBar, "md", inputBg, COL_BORDER_SUBTLE)
+  searchBar.icon = MakeGlyph(searchBar, "icon_search.png", 12, { 0.58, 0.62, 0.68, 0.90 })
+  searchBar.icon:SetPoint("LEFT", searchBar, "LEFT", 8, 0)
+
+  searchClear = CreateFrame("Button", nil, searchBar)
+  searchClear:SetSize(18, 18)
+  searchClear:SetPoint("RIGHT", searchBar, "RIGHT", -4, 0)
+  searchClear:RegisterForClicks("LeftButtonUp")
+  searchClear:EnableMouse(true)
+  searchClear.glyph = MakeGlyph(searchClear, "icon_close.png", 10, { 0.62, 0.68, 0.76, 0.95 })
+  searchClear.glyph:SetPoint("CENTER", searchClear, "CENTER", 0, 0)
+  searchClear:Hide()
+  searchClear:SetScript("OnClick", function()
+    Drawer.SetSearch("")
+    ClearSearchFocus()
+  end)
+
+  searchEdit = CreateFrame("EditBox", "ReadyToWorkLootWindowSearch", searchBar)
+  if searchEdit.SetAutoFocus then searchEdit:SetAutoFocus(false) end
+  if searchEdit.SetFontObject then searchEdit:SetFontObject("GameFontHighlightSmall") end
+  if searchEdit.GetFont and searchEdit.SetFont then
+    local face, _, flags = searchEdit:GetFont()
+    if face then pcall(searchEdit.SetFont, searchEdit, face, 11, flags or "") end
+  end
+  if searchEdit.SetTextColor then searchEdit:SetTextColor(0.92, 0.94, 0.97, 1) end
+  searchEdit:SetPoint("TOPLEFT", searchBar, "TOPLEFT", 26, 0)
+  searchEdit:SetPoint("BOTTOMRIGHT", searchBar, "BOTTOMRIGHT", -24, 0)
+
+  searchEdit.placeholder = MakeFont(searchBar, "micro")
+  searchEdit.placeholder:SetHeight(14)
+  searchEdit.placeholder:SetPoint("LEFT", searchBar, "LEFT", 26, 0)
+  searchEdit.placeholder:SetPoint("RIGHT", searchBar, "RIGHT", -24, 0)
+  searchEdit.placeholder:SetJustifyH("LEFT")
+  searchEdit.placeholder:SetTextColor(0.50, 0.54, 0.60, 1)
+  if searchEdit.placeholder.SetWordWrap then searchEdit.placeholder:SetWordWrap(false) end
+  searchEdit.placeholder:SetText("Search item, player, zone...")
+
+  searchEdit:SetScript("OnEditFocusGained", function()
+    SetTexColor(searchBar.border, COL_BORDER_PIN_ON)
+    AutoTuck.awaySince = nil
+  end)
+  searchEdit:SetScript("OnEditFocusLost", function()
+    SetTexColor(searchBar.border, COL_BORDER_SUBTLE)
+    if not tucked then AutoTuck.Arm(true) end
+  end)
+  searchEdit:SetScript("OnTextChanged", function(self)
+    if syncingSearch then return end
+    local text = Plain(self:GetText())
+    searchQuery = type(text) == "string" and text or ""
+    local empty = (searchQuery == "")
+    if searchEdit.placeholder then searchEdit.placeholder:SetShown(empty) end
+    if searchClear then searchClear:SetShown(not empty) end
+    scrollOffset = 0
+    RenderAll()
+  end)
+  searchEdit:SetScript("OnEscapePressed", function(self)
+    if searchQuery ~= "" then
+      Drawer.SetSearch("")
+    end
+    if self.ClearFocus then self:ClearFocus() end
+  end)
+  searchEdit:SetScript("OnEnterPressed", function(self)
+    if self.ClearFocus then self:ClearFocus() end
+  end)
+
   -- Scrollable cards area
   listArea = CreateFrame("Frame", nil, drawer)
-  listArea:SetPoint("TOPLEFT", drawer, "TOPLEFT", 10, -68)
+  listArea:SetPoint("TOPLEFT", drawer, "TOPLEFT", 10, -96)
   listArea:SetPoint("BOTTOMRIGHT", drawer, "BOTTOMRIGHT", -10, 26)
   listArea:EnableMouseWheel(true)
   listArea:SetScript("OnMouseWheel", function(_, delta)
@@ -2027,6 +2548,7 @@ local function EnsureToastCard(idx)
   end)
 
   card:SetScript("OnClick", function(self, button)
+    ClearSearchFocus()
     local rec = self.rec
     if not rec then return end
     if button == "MiddleButton" then
@@ -2282,8 +2804,18 @@ PushGhostToast = function(rawRec, forceShow)
   local existingIdx
   for i = 1, #ghostToasts do
     local ex = ghostToasts[i]
-    if SameDrop(ex.rec, norm)
-        or (ex.rec.itemID and norm.itemID and ex.rec.itemID == norm.itemID and ex.elapsed <= 3.0) then
+    local noIdConflict = not (ex.rec.rollID and norm.rollID and ex.rec.rollID ~= norm.rollID)
+      and not (ex.rec.uid and norm.uid and ex.rec.uid ~= norm.uid)
+      and not (ex.rec.dropKey and norm.dropKey and ex.rec.dropKey ~= norm.dropKey)
+      and not (ex.rec.lhID and norm.lhID and ex.rec.lhID ~= norm.lhID)
+    local sameItem = ex.rec.itemID and norm.itemID and ex.rec.itemID == norm.itemID
+    local upgradeUnresolved = sameItem and noIdConflict and (not ex.rec.resolved) and norm.resolved
+    local sameMomentDup = sameItem and noIdConflict and ex.elapsed <= 3.0 and not OutcomesConflict(ex.rec, norm)
+      and ex.rec.resolved and norm.resolved
+      and ((ex.rec.allPassed and norm.allPassed)
+        or (ex.rec.winner and norm.winner and SamePlayerCI(ex.rec.winner, norm.winner)
+          and (not ex.rec.winnerRoll or not norm.winnerRoll or ex.rec.winnerRoll == norm.winnerRoll)))
+    if SameDrop(ex.rec, norm) or upgradeUnresolved or sameMomentDup then
       existingIdx = i
       break
     end
@@ -2332,17 +2864,36 @@ function Drawer.GetWidth()
   return ClampWidth(settings and settings.drawerWidth)
 end
 
-function Drawer.SetTucked(wantTucked)
+function Drawer.SetTucked(wantTucked, instant)
+  local prevTucked = tucked
   local nextTucked = wantTucked == true
   tucked = nextTucked
-  if not tucked then
+  if tucked then
+    ClearSearchFocus()
+    AutoTuck.Cancel()
+  else
     unreadCount = 0
     ClearGhostToasts()
   end
   if Drawer.IsEnabled() or demoRecords then
     EnsureUI()
     anchor:Show()
-    RenderAll()
+    if not instant and prevTucked ~= tucked then
+      if not tucked then
+        RenderAll()
+        Slide.Play(true)
+        AutoTuck.Arm(true)
+      else
+        Slide.Play(false)
+        RenderAll()
+      end
+    else
+      Slide.Stop(not tucked)
+      RenderAll()
+      if not tucked then
+        AutoTuck.Arm(true)
+      end
+    end
   end
 end
 
@@ -2362,6 +2913,7 @@ function Drawer.SetEdge(edge, keepPos)
     Helper.db.positions.lootRollDrawer = nil
   end
   if anchor then
+    Slide.Stop(not tucked)
     ApplyEdgeGeometry()
     if Helper.RestorePlacement then
       Helper.RestorePlacement("lootRollDrawer")
@@ -2401,6 +2953,28 @@ function Drawer.SetFilter(filterKey)
   return false
 end
 
+function Drawer.SetSearch(text)
+  local nextQ = type(text) == "string" and text or ""
+  searchQuery = nextQ
+  scrollOffset = 0
+  if searchEdit then
+    syncingSearch = true
+    if type(searchEdit.SetText) == "function" then
+      pcall(searchEdit.SetText, searchEdit, nextQ)
+    end
+    syncingSearch = false
+    local empty = (nextQ == "")
+    if searchEdit.placeholder then searchEdit.placeholder:SetShown(empty) end
+    if searchClear then searchClear:SetShown(not empty) end
+  end
+  if anchor then RenderAll() end
+  return searchQuery
+end
+
+function Drawer.GetSearch()
+  return searchQuery
+end
+
 function Drawer.SelectRun(runKey)
   selectedRun = runKey or "live"
   scrollOffset = 0
@@ -2436,6 +3010,11 @@ end
 
 function Drawer.SetPinned(on)
   if settings then settings.drawerPinned = (on == true) end
+  if on == true then
+    AutoTuck.Cancel()
+  elseif not tucked then
+    AutoTuck.Arm(true)
+  end
   if anchor then RenderAll() end
   if Helper.RefreshSettings then Helper.RefreshSettings("lootRoll") end
 end
@@ -2472,6 +3051,7 @@ function Drawer.OnLootEvent(isNewDrop, rawRec)
       if mode == "expand" then
         tucked = false
         unreadCount = 0
+        Slide.pendingExpand = true
         ClearGhostToasts()
       elseif mode == "toast" then
         unreadCount = unreadCount + 1
@@ -2490,11 +3070,17 @@ function Drawer.OnLootEvent(isNewDrop, rawRec)
   local function flush()
     refreshPending = false
     local wantFallbackToast = pendingToastRec
+    local wantExpandSlide = Slide.pendingExpand
     pendingToastRec = nil
+    Slide.pendingExpand = nil
     if Drawer.IsEnabled() then
       EnsureUI()
       anchor:Show()
       RenderAll()
+      if wantExpandSlide and not tucked then
+        Slide.Play(true)
+        AutoTuck.Arm(true)
+      end
       if wantFallbackToast and tucked and GetOnLootMode() == "toast" then
         local latest = BuildRunRecords()[1]
         if latest then PushGhostToast(latest) end
@@ -2554,7 +3140,7 @@ function Drawer.TestGhostToast()
     name = "Cruel Barb",
     icon = "Interface\\Icons\\INV_Sword_04",
     quality = 3,
-    winner = "Tank Guy",
+    winner = "Sir Cleavesalot",
     winnerIsMe = false,
     winnerChoice = "need",
     winnerRoll = 87,
@@ -2562,9 +3148,9 @@ function Drawer.TestGhostToast()
     myRoll = 42,
     resolved = true,
     rolls = {
-      { name = "Tank Guy", choice = "need", roll = 87, classFile = "WARRIOR" },
+      { name = "Sir Cleavesalot", choice = "need", roll = 87, classFile = "WARRIOR" },
       { name = player, choice = "need", roll = 42, isMe = true },
-      { name = "Healer Pal", choice = "greed", roll = 91, classFile = "PALADIN" },
+      { name = "Bubble Hearth", choice = "greed", roll = 91, classFile = "PALADIN" },
     },
   }, true)
   PushGhostToast({
@@ -2583,8 +3169,8 @@ function Drawer.TestGhostToast()
     resolved = true,
     rolls = {
       { name = player, choice = "need", roll = 94, isMe = true },
-      { name = "Aldrassil Bowman", choice = "need", roll = 68, classFile = "HUNTER" },
-      { name = "Brother Talmage", choice = "greed", roll = 55, classFile = "PRIEST" },
+      { name = "Feign Naptime", choice = "need", roll = 68, classFile = "HUNTER" },
+      { name = "Heal Ordeal", choice = "greed", roll = 55, classFile = "PRIEST" },
     },
   }, true)
   return #ghostToasts
@@ -2593,6 +3179,10 @@ end
 function Drawer.Apply(changed)
   if not settings then return end
   if not Drawer.IsEnabled() then
+    tucked = true
+    Slide.Stop(false)
+    AutoTuck.Cancel()
+    ClearSearchFocus()
     ClearGhostToasts()
     CloseActiveMenu()
     if anchor then
@@ -2627,7 +3217,7 @@ function Drawer.AddDemoData()
     local classes = { "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST", "SHAMAN", "MAGE", "WARLOCK", "DRUID" }
     for i = 1, greedCount do
       list[#list + 1] = {
-        name = ("Raider %02d"):format(i),
+        name = ("Goblin %02d"):format(i),
         choice = "greed",
         roll = math.max(1, 95 - i * 4),
         classFile = classes[((i - 1) % #classes) + 1],
@@ -2635,7 +3225,7 @@ function Drawer.AddDemoData()
     end
     for i = 1, passCount do
       list[#list + 1] = {
-        name = ("Passer %02d"):format(i),
+        name = ("Snoozer %02d"):format(i),
         choice = "pass",
         classFile = classes[((i + 2) % #classes) + 1],
       }
@@ -2651,7 +3241,7 @@ function Drawer.AddDemoData()
       name = "Cruel Barb",
       icon = "Interface\\Icons\\INV_Sword_04",
       quality = 3,
-      winner = "Tank Guy",
+      winner = "Sir Cleavesalot",
       winnerIsMe = false,
       winnerChoice = "need",
       winnerRoll = 87,
@@ -2659,11 +3249,11 @@ function Drawer.AddDemoData()
       myRoll = 42,
       resolved = true,
       rolls = {
-        { name = "Tank Guy", choice = "need", roll = 87, classFile = "WARRIOR" },
+        { name = "Sir Cleavesalot", choice = "need", roll = 87, classFile = "WARRIOR" },
         { name = player, choice = "need", roll = 42, isMe = true },
-        { name = "Healer Pal", choice = "greed", roll = 91, classFile = "PALADIN" },
-        { name = "Mage Buddy", choice = "greed", roll = 18, classFile = "MAGE" },
-        { name = "Rogue Guy", choice = "pass", classFile = "ROGUE" },
+        { name = "Bubble Hearth", choice = "greed", roll = 91, classFile = "PALADIN" },
+        { name = "Sheep Happens", choice = "greed", roll = 18, classFile = "MAGE" },
+        { name = "Vanish Onpull", choice = "pass", classFile = "ROGUE" },
       },
     },
     {
@@ -2682,9 +3272,9 @@ function Drawer.AddDemoData()
       resolved = true,
       rolls = {
         { name = player, choice = "need", roll = 94, isMe = true },
-        { name = "Aldrassil Bowman", choice = "need", roll = 68, classFile = "HUNTER" },
-        { name = "Brother Talmage", choice = "greed", roll = 55, classFile = "PRIEST" },
-        { name = "Paranoia Shadowarden", choice = "pass", classFile = "ROGUE" },
+        { name = "Feign Naptime", choice = "need", roll = 68, classFile = "HUNTER" },
+        { name = "Heal Ordeal", choice = "greed", roll = 55, classFile = "PRIEST" },
+        { name = "Stabby McGee", choice = "pass", classFile = "ROGUE" },
       },
     },
     {
@@ -2699,8 +3289,8 @@ function Drawer.AddDemoData()
       resolved = true,
       rolls = {
         { name = player, choice = "pass", isMe = true },
-        { name = "Tank Guy", choice = "pass", classFile = "WARRIOR" },
-        { name = "Healer Pal", choice = "pass", classFile = "PALADIN" },
+        { name = "Sir Cleavesalot", choice = "pass", classFile = "WARRIOR" },
+        { name = "Bubble Hearth", choice = "pass", classFile = "PALADIN" },
       },
     },
     {
@@ -2710,7 +3300,7 @@ function Drawer.AddDemoData()
       name = "Robe of Volatile Power",
       icon = "Interface\\Icons\\INV_Chest_Cloth_18",
       quality = 4,
-      winner = "Frosty Mage",
+      winner = "Conjure Muffins",
       winnerIsMe = false,
       winnerChoice = "need",
       winnerRoll = 96,
@@ -2718,13 +3308,13 @@ function Drawer.AddDemoData()
       myRoll = 54,
       resolved = true,
       rolls = mkRaidRolls({
-        { name = "Frosty Mage", choice = "need", roll = 96, classFile = "MAGE" },
-        { name = "Arcane Scholar", choice = "need", roll = 84, classFile = "MAGE" },
-        { name = "Shadow Weaver", choice = "need", roll = 77, classFile = "WARLOCK" },
-        { name = "Holy Light", choice = "need", roll = 61, classFile = "PRIEST" },
-        { name = "Void Caller", choice = "need", roll = 48, classFile = "WARLOCK" },
-        { name = "Smite Priest", choice = "need", roll = 39, classFile = "PRIEST" },
-        { name = "Ember Mage", choice = "need", roll = 22, classFile = "MAGE" },
+        { name = "Conjure Muffins", choice = "need", roll = 96, classFile = "MAGE" },
+        { name = "Blink Offcliff", choice = "need", roll = 84, classFile = "MAGE" },
+        { name = "Dots Fired", choice = "need", roll = 77, classFile = "WARLOCK" },
+        { name = "Wand Spec", choice = "need", roll = 61, classFile = "PRIEST" },
+        { name = "Tap Todie", choice = "need", roll = 48, classFile = "WARLOCK" },
+        { name = "Fade Tofloor", choice = "need", roll = 39, classFile = "PRIEST" },
+        { name = "Pyro Oopsie", choice = "need", roll = 22, classFile = "MAGE" },
         { name = player, choice = "greed", roll = 54, isMe = true },
       }, 5, 7),
     },
@@ -2735,7 +3325,7 @@ function Drawer.AddDemoData()
       name = "Neltharion's Tear",
       icon = "Interface\\Icons\\INV_Stone_15",
       quality = 4,
-      winner = "Thanerus Luminar",
+      winner = "Oom Again",
       winnerIsMe = false,
       winnerChoice = "need",
       winnerRoll = 99,
@@ -2743,14 +3333,14 @@ function Drawer.AddDemoData()
       myRoll = 71,
       resolved = true,
       rolls = mkRaidRolls({
-        { name = "Thanerus Luminar", choice = "need", roll = 99, classFile = "MAGE" },
-        { name = "Kaelen Ironhide", choice = "need", roll = 88, classFile = "WARLOCK" },
-        { name = "Lyra Starfall", choice = "need", roll = 83, classFile = "MAGE" },
+        { name = "Oom Again", choice = "need", roll = 99, classFile = "MAGE" },
+        { name = "Soulstone Whoops", choice = "need", roll = 88, classFile = "WARLOCK" },
+        { name = "Frostbolt McGee", choice = "need", roll = 83, classFile = "MAGE" },
         { name = player, choice = "need", roll = 71, isMe = true },
-        { name = "Dorian Ashveil", choice = "need", roll = 65, classFile = "WARLOCK" },
-        { name = "Vespera Frost", choice = "need", roll = 52, classFile = "MAGE" },
-        { name = "Malakor Dread", choice = "need", roll = 41, classFile = "WARLOCK" },
-        { name = "Orin Spellbind", choice = "need", roll = 19, classFile = "MAGE" },
+        { name = "Imp Possible", choice = "need", roll = 65, classFile = "WARLOCK" },
+        { name = "Arcane Slap", choice = "need", roll = 52, classFile = "MAGE" },
+        { name = "Fear Intoextra", choice = "need", roll = 41, classFile = "WARLOCK" },
+        { name = "Portal Tofloor", choice = "need", roll = 19, classFile = "MAGE" },
       }, 12, 20),
     },
   }
@@ -2766,20 +3356,31 @@ function Drawer.AddDemoData()
     Helper.Frames.SetMovableActive("lootRollDrawer", true)
   end
   anchor:Show()
+  Slide.Stop(true)
   RenderAll()
+  AutoTuck.Arm(true)
   return demoRecords
 end
 
 function Drawer.ClearDemoData()
+  AutoTuck.Cancel()
   demoRecords = nil
   displayCache = {}
   if selectedRun == "demo" then selectedRun = "live" end
   scrollOffset = 0
   if Drawer.IsEnabled() and anchor then
+    Slide.Stop(not tucked)
     RenderAll()
-  elseif anchor then
-    drawer:Hide()
-    anchor:Hide()
+    if not tucked then
+      AutoTuck.Arm(true)
+    end
+  else
+    tucked = true
+    Slide.Stop(false)
+    if anchor then
+      drawer:Hide()
+      anchor:Hide()
+    end
   end
 end
 
@@ -2789,6 +3390,7 @@ function Drawer.GetFrames()
     sideHandle = sideHandle,
     edgeBar = edgeBar,
     drawer = drawer,
+    slideDriver = Slide.driver,
     toastStack = toastStack,
     toasts = toastPool,
     header = hdr,
@@ -2797,6 +3399,9 @@ function Drawer.GetFrames()
     tuckBtn = tuckBtn,
     filterBar = filterBar,
     filterButtons = filterButtons,
+    searchBar = searchBar,
+    searchEdit = searchEdit,
+    searchClear = searchClear,
     listArea = listArea,
     cards = cardPool,
     footer = footer,
@@ -2813,20 +3418,35 @@ function Drawer.GetState()
     width = Drawer.GetWidth(),
     onLootMode = GetOnLootMode(),
     filter = activeFilter,
+    search = searchQuery,
     run = selectedRun,
     scrollOffset = scrollOffset,
     unreadCount = unreadCount,
     ghostToastCount = #ghostToasts,
     toastOnUpdateActive = (toastStack ~= nil and toastStack:GetScript("OnUpdate") ~= nil),
+    autoTuckPending = (AutoTuck.timer ~= nil),
+    slideActive = Slide.active,
+    slideProgress = Slide.progress,
     dragMoved = dragMoved,
   }
 end
 
 function Drawer.ResetForTests()
+  Slide.Stop(false)
+  AutoTuck.Cancel()
+  ClearSearchFocus()
   ClearGhostToasts()
   CloseActiveMenu()
   tucked = true
   activeFilter = "all"
+  searchQuery = ""
+  if searchEdit then
+    syncingSearch = true
+    if type(searchEdit.SetText) == "function" then pcall(searchEdit.SetText, searchEdit, "") end
+    syncingSearch = false
+    if searchEdit.placeholder then searchEdit.placeholder:Show() end
+    if searchClear then searchClear:Hide() end
+  end
   selectedRun = "live"
   scrollOffset = 0
   unreadCount = 0
@@ -2864,7 +3484,7 @@ Helper.Feature(function()
         if norm then
           for i = 1, #ghostToasts do
             local ex = ghostToasts[i]
-            if SameDrop(ex.rec, norm) or (ex.rec.itemID and norm.itemID and ex.rec.itemID == norm.itemID) then
+            if SameDrop(ex.rec, norm) then
               MergeDrop(ex.rec, norm)
               displayCache[ex.rec.key] = nil
               RenderGhostToasts()

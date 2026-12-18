@@ -39,6 +39,62 @@ W.colors = {
   dangerBorder = { .95, .44, .46, .42 },
 }
 
+-- Semantic & category accent tones for Option C (Warm Open Gutter + Caution Cues + Zero-Redundancy Hub).
+W.tones = {
+  gold = {
+    accent = { .92, .70, .03, 1 },
+    bg = { .92, .70, .03, .15 },
+    border = { .92, .70, .03, .38 },
+    text = { .98, .86, .42, 1 },
+  },
+  violet = {
+    accent = { .65, .55, .98, 1 },
+    bg = { .65, .55, .98, .15 },
+    border = { .65, .55, .98, .38 },
+    text = { .82, .76, 1.00, 1 },
+  },
+  emerald = {
+    accent = { .13, .77, .37, 1 },
+    bg = { .13, .77, .37, .15 },
+    border = { .13, .77, .37, .38 },
+    text = { .52, .94, .68, 1 },
+  },
+  sky = {
+    accent = { .22, .74, .97, 1 },
+    bg = { .22, .74, .97, .15 },
+    border = { .22, .74, .97, .38 },
+    text = { .62, .88, 1.00, 1 },
+  },
+  caution = {
+    accent = { .98, .45, .09, 1 },
+    bg = { .98, .45, .09, .14 },
+    border = { .98, .45, .09, .52 },
+    text = { 1.00, .82, .60, 1 },
+  },
+  dim = {
+    accent = { .55, .59, .66, 1 },
+    bg = { .16, .18, .22, .80 },
+    border = { 1, 1, 1, .14 },
+    text = { .72, .76, .84, 1 },
+  },
+}
+
+W.categoryColors = {
+  ["Bags & Vendors"] = W.tones.gold,
+  ["Action bars"] = W.tones.violet,
+  ["World"] = W.tones.emerald,
+  ["Interface"] = W.tones.sky,
+}
+
+function W.Tone(name, fallbackGroup)
+  if type(name) == "table" and name.accent then return name end
+  if type(name) == "string" and W.tones[name] then return W.tones[name] end
+  if type(fallbackGroup) == "string" and W.categoryColors[fallbackGroup] then
+    return W.categoryColors[fallbackGroup]
+  end
+  return W.tones.emerald
+end
+
 local FONT_OBJECTS = {
   title = "GameFontNormalLarge",
   brand = "GameFontNormalLarge",
@@ -317,6 +373,10 @@ function W.Style(button, style)
     W.SetColor(button.bg, unpack(W.colors.accentBgStrong))
     if button.border then W.SetColor(button.border, unpack(W.colors.accentBorder)) end
     button.label:SetTextColor(.90, .99, .95, 1)
+  elseif style == "warm" then
+    W.SetColor(button.bg, .56, .40, .06, .82)
+    if button.border then W.SetColor(button.border, .96, .74, .18, .68) end
+    button.label:SetTextColor(1, .95, .80, 1)
   elseif style == "info" then
     W.SetColor(button.bg, .11, .23, .40, .82)
     if button.border then W.SetColor(button.border, .35, .64, .98, .55) end
@@ -361,11 +421,16 @@ function W.Switch(parent)
   local state = { pos = 0, target = 0, initialized = false, parent = parent, place = place }
   place(0)
 
-  return function(on)
+  return function(on, accentRGB)
     local want = on and 1 or 0
     if on then
-      W.SetColor(rail, .14, .76, .50, 1)
-      W.SetColor(border, .24, .90, .62, .45)
+      if type(accentRGB) == "table" and accentRGB[1] then
+        W.SetColor(rail, accentRGB[1] * .85, accentRGB[2] * .85, accentRGB[3] * .85, 1)
+        W.SetColor(border, math.min(1, accentRGB[1] * 1.08), math.min(1, accentRGB[2] * 1.08), math.min(1, accentRGB[3] * 1.08), .55)
+      else
+        W.SetColor(rail, .14, .76, .50, 1)
+        W.SetColor(border, .24, .90, .62, .45)
+      end
       W.SetColor(knob, 1, 1, 1, 1)
     else
       W.SetColor(rail, unpack(W.colors.offTrack))

@@ -350,6 +350,10 @@ local lootHistoryMgr = Manager.Create({
             if item.allPassed then
               outcome = "All passed"
               metaColor = { 0.56, 0.60, 0.68, 1 }
+            elseif item.directLoot or item.winnerChoice == "loot" then
+              local who = item.winnerIsMe and "You" or tostring(item.winner or "Player")
+              outcome = ("Looted: %s"):format(who)
+              metaColor = item.winnerIsMe and { 0.28, 0.90, 0.64, 1 } or { 0.48, 0.77, 1.0, 1 }
             elseif item.winner then
               local who = item.winnerIsMe and "You" or tostring(item.winner)
               outcome = (type(item.winnerRoll) == "number" and item.winnerRoll > 0)
@@ -413,11 +417,15 @@ local lootHistoryMgr = Manager.Create({
       end
     end
 
+    local maxRuns = (lr and lr.MaxHistoryRuns and lr.MaxHistoryRuns())
+      or (Helper.db and Helper.db.lootRoll and tonumber(Helper.db.lootRoll.maxHistoryRuns)) or 10
+    maxRuns = math.max(5, math.min(100, math.floor(maxRuns + 0.5)))
+
     return {
       title = ("Loot roll history (%d %s)"):format(#items, #items == 1 and "roll" or "rolls"),
       subtitle = hasWorld
-        and ("Showing %d of 10 dungeon/raid runs + World Loot. Right-click any item to cycle Auto-Greed / Auto-Pass."):format(dungeonRunCount)
-        or ("Showing %d of 10 saved dungeon/raid runs. Right-click any item to cycle Auto-Greed / Auto-Pass."):format(dungeonRunCount),
+        and ("Showing %d of %d dungeon/raid runs + World Loot. Right-click any item to cycle Auto-Greed / Auto-Pass."):format(dungeonRunCount, maxRuns)
+        or ("Showing %d of %d saved dungeon/raid runs. Right-click any item to cycle Auto-Greed / Auto-Pass."):format(dungeonRunCount, maxRuns),
       items = items,
       counts = { all = #items, won = wonCount, need = needCount, auto = autoCount },
       showClear = true,

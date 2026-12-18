@@ -19,7 +19,7 @@ Helper.LootRollChat = Chat
 local MAX_RECORDS = 80
 local MAX_LINE_CACHE = 64
 local LOOT_ABSORB_WINDOW_SEC = 8
-local LATE_ROLL_WINDOW_SEC = 3
+local LATE_ROLL_WINDOW_SEC = 8
 local LINK_PREFIX = "addon:ReadyToWork:roll:"
 local SEP_COLOR = "|cff7f8794"
 local NUM_COLOR = "|cfff3f5f8"
@@ -53,18 +53,21 @@ local CLASS_SHADES = {
   EVOKER      = { "|cff33937f", "|cff52b8a2", "|cff237564", "|cff7ad4c1" },
 }
 
+-- Neutral slate/silver shades used ONLY when a player's real class is genuinely unavailable
+-- (e.g., pre-fix saved history, secret values, or a player who left before lookup).
+-- Never mimics another WoW class color (no pink/green/blue/yellow/purple/orange).
 local FALLBACK_COLORS = {
-  "|cff8ad4ff", "|cffffb88a", "|cffb5e89a", "|cffe2a8ff",
-  "|cffffe082", "|cff9ae6e6", "|cffff9eb5", "|cffd2c4ff",
+  "|cffc8d2de", "|cffb2bfcf", "|cffdce4ee", "|cff9fb0c4",
 }
 
 local CHOICE_META = {
-  need       = { label = "Need",  color = "|cff5ee89c" },
-  greed      = { label = "Greed", color = "|cfff7d060" },
-  disenchant = { label = "DE",    color = "|cffc78aff" },
-  transmog   = { label = "Tmog",  color = "|cfff48cba" },
-  pass       = { label = "Pass",  color = "|cff9aa3ad" },
-  autopass   = { label = "Pass",  color = "|cff9aa3ad" },
+  need       = { label = "Need",   color = "|cff5ee89c" },
+  greed      = { label = "Greed",  color = "|cfff7d060" },
+  disenchant = { label = "DE",     color = "|cffc78aff" },
+  transmog   = { label = "Tmog",   color = "|cfff48cba" },
+  pass       = { label = "Pass",   color = "|cff9aa3ad" },
+  autopass   = { label = "Pass",   color = "|cff9aa3ad" },
+  loot       = { label = "Looted", color = "|cff7cc4ff" },
 }
 
 local EXPAND_GROUPS = {
@@ -91,6 +94,7 @@ local records = {}
 local recordsByID = {}
 local recordsByLhID = {}
 local recordsByRollID = {}
+local recordsByDropKey = {}
 local lineDecisions = {}
 local lineOrder = {}
 local zeroLineCache = {}
@@ -148,7 +152,7 @@ local function PlayerName()
 end
 
 -- Exact match, "You", or cross-realm "Name-Realm" match; never space-prefix matches
--- Forever two-word character names like "Bal" vs "Bal Gore".
+-- Forever two-word character names like "Sir" vs "Sir Cleavesalot".
 local function IsMe(name)
   name = Plain(name)
   if type(name) ~= "string" or name == "" then return false end
@@ -411,6 +415,9 @@ local function PruneRecords()
       if old.rollID and recordsByRollID[old.rollID] == old then
         recordsByRollID[old.rollID] = nil
       end
+      if old.dropKey and recordsByDropKey[old.dropKey] == old then
+        recordsByDropKey[old.dropKey] = nil
+      end
     end
   end
 end
@@ -430,7 +437,7 @@ local function InTrackedInstance()
   return false
 end
 
-local function CreateRecord(link, lhID, rollID)
+local function CreateRecord(link, lhID, rollID, dropKey)
   nextSeq = nextSeq + 1
   local inDungeon = InTrackedInstance()
   local zone = nil
@@ -449,6 +456,7 @@ local function CreateRecord(link, lhID, rollID)
     id = nextSeq,
     lhID = lhID,
     rollID = rollID,
+    dropKey = dropKey,
     itemID = ItemIDOf(link),
     itemKey = ItemKeyOf(link),
     link = link,
@@ -475,6 +483,7 @@ local function CreateRecord(link, lhID, rollID)
   recordsByID[rec.id] = rec
   if lhID then recordsByLhID[lhID] = rec end
   if rollID then recordsByRollID[rollID] = rec end
+  if dropKey then recordsByDropKey[dropKey] = rec end
   PruneRecords()
   return rec
 end
@@ -482,6 +491,22 @@ end
 local function LinkMatchesRecord(rec, key, id)
   if key and rec.itemKey and rec.itemKey == key then return true end
   return id ~= nil and rec.itemID == id
+end
+
+local function PlayerRollState(rec, playerName)
+  if type(rec) ~= "table" or type(rec.rolls) ~= "table" or type(playerName) ~= "string" or playerName == "" then
+    return false, false
+  end
+  local targetIsMe = IsMe(playerName)
+  local targetKey = (targetIsMe and PlayerName() or playerName):lower()
+  for i = 1, #rec.rolls do
+    local r = rec.rolls[i]
+    if type(r) == "table" and ((targetIsMe and r.isMe)
+        or (type(r.name) == "string" and r.name:lower() == targetKey)) then
+      return true, (type(r.roll) == "number" and r.roll > 0)
+    end
+  end
+  return false, false
 end
 
 local function HasPendingVisibleRoll(itemID, rollID)
@@ -492,7 +517,7 @@ local function HasPendingVisibleRoll(itemID, rollID)
   return false
 end
 
-local function FindRecord(link, lhID, mode)
+local function FindRecord(link, lhID, mode, playerName, dropKey)
   local key = ItemKeyOf(link)
   local id = ItemIDOf(link)
   if mode == "lootAbsorb" then
@@ -521,93 +546,219 @@ local function FindRecord(link, lhID, mode)
     end
     return nil
   end
-  if lhID and recordsByLhID[lhID] then
-    local rec = recordsByLhID[lhID]
+
+  local function fillLink(rec)
+    if link and (not rec.link or rec.link == "") then
+      rec.link = link
+      rec.itemID = rec.itemID or id
+      rec.itemKey = rec.itemKey or key
+    end
+    return rec
+  end
+
+  local function playerAlreadyRolled(rec)
+    if not (mode == "recent" and playerName) then return false end
+    local _, hasNum = PlayerRollState(rec, playerName)
+    return hasNum
+  end
+
+  -- Pass 0: exact encounter dropKey match
+  if dropKey and recordsByDropKey[dropKey] then
+    local rec = recordsByDropKey[dropKey]
     if (not key and not id) or LinkMatchesRecord(rec, key, id) then
-      if link and (not rec.link or rec.link == "") then
-        rec.link = link
-        rec.itemID = rec.itemID or id
-        rec.itemKey = rec.itemKey or key
-      end
-      return rec
+      return fillLink(rec)
     end
   end
+
+  -- Pass 1: exact lhID on an UNRESOLVED record (never blindly return a resolved Orb #1 when Orb #2 is active)
+  if lhID then
+    for i = 1, #records do
+      local rec = records[i]
+      if not rec.resolved and rec.lhID == lhID
+          and ((not key and not id) or LinkMatchesRecord(rec, key, id))
+          and (not dropKey or not rec.dropKey) and not playerAlreadyRolled(rec) then
+        return fillLink(rec)
+      end
+    end
+  end
+
+  -- Pass 2: late numeric roll for a JUST-resolved record where this player already selected without a roll number
+  if mode == "recent" and playerName and (key or id) then
+    local now = Clock()
+    if lhID then
+      for i = #records, 1, -1 do
+        local rec = records[i]
+        if rec.resolved and rec.lhID == lhID and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
+            and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey) then
+          local found, hasNum = PlayerRollState(rec, playerName)
+          if found and not hasNum then return fillLink(rec) end
+        end
+      end
+    end
+    for i = #records, 1, -1 do
+      local rec = records[i]
+      if rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
+          and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey) then
+        local found, hasNum = PlayerRollState(rec, playerName)
+        if found and not hasNum then return fillLink(rec) end
+      end
+    end
+  end
+
   if not key and not id then return nil end
+
+  -- Pass 3: oldest UNRESOLVED record matching the item (rebinds reused lhID from resolved Orb #1 -> unresolved Orb #2)
   for i = 1, #records do
     local rec = records[i]
-    if not rec.resolved and LinkMatchesRecord(rec, key, id) and (not lhID or not rec.lhID) then
+    if not rec.resolved and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
+        and (not lhID or not rec.lhID or rec.lhID == lhID) and not playerAlreadyRolled(rec) then
       if lhID then
         rec.lhID = lhID
         recordsByLhID[lhID] = rec
       end
-      if link and (not rec.link or rec.link == "") then rec.link = link end
-      return rec
+      return fillLink(rec)
     end
   end
+
+  -- Pass 4: upgrade fallback LOOT_ITEM resolution when real win line arrives
   if mode == "resolve" then
     local now = Clock()
     for i = #records, 1, -1 do
       local rec = records[i]
       if rec.resolvedByLootItem == true and rec.resolvedAt and (now - rec.resolvedAt) <= 10
-        and LinkMatchesRecord(rec, key, id) and (not lhID or not rec.lhID or rec.lhID == lhID) then
+          and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
+          and (not lhID or not rec.lhID or rec.lhID == lhID) then
         if lhID and not rec.lhID then
           rec.lhID = lhID
           recordsByLhID[lhID] = rec
         end
-        return rec
+        return fillLink(rec)
       end
     end
   end
+
+  -- Pass 5: late numeric roll fallback on recent resolved record without overwriting existing roll numbers
   if mode == "recent" then
     local now = Clock()
     for i = #records, 1, -1 do
       local rec = records[i]
       if rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
-        and LinkMatchesRecord(rec, key, id) and (not lhID or not rec.lhID or rec.lhID == lhID) then
+          and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
+          and not playerAlreadyRolled(rec) then
         if lhID and not rec.lhID then
           rec.lhID = lhID
           recordsByLhID[lhID] = rec
         end
-        return rec
+        return fillLink(rec)
       end
     end
   end
   return nil
 end
 
-local function GetOrCreateRecord(link, lhID, allowRecent)
+local function GetOrCreateRecord(link, lhID, allowRecent, playerName)
   local mode = (type(allowRecent) == "string" and allowRecent) or (allowRecent and "recent" or "unresolved")
-  local rec = FindRecord(link, lhID, mode)
+  local rec = FindRecord(link, lhID, mode, playerName)
   if rec then return rec end
   return CreateRecord(link, lhID, nil)
 end
 
+local function NormalizeClassFile(cls)
+  cls = Plain(cls)
+  if type(cls) ~= "string" or cls == "" then return nil end
+  local upper = cls:upper()
+  return CLASS_SHADES[upper] and upper or nil
+end
+
 local function UnitClassFile(unit)
-  if type(UnitClass) ~= "function" then return nil end
-  local ok, _, classFile = pcall(UnitClass, unit)
-  if not ok then return nil end
-  classFile = Plain(classFile)
-  return type(classFile) == "string" and classFile ~= "" and classFile or nil
+  if type(UnitClass) == "function" then
+    local ok, _, classFile = pcall(UnitClass, unit)
+    if ok then
+      local norm = NormalizeClassFile(classFile)
+      if norm then return norm end
+    end
+  end
+  if type(UnitClassBase) == "function" then
+    local ok, classFile = pcall(UnitClassBase, unit)
+    if ok then
+      local norm = NormalizeClassFile(classFile)
+      if norm then return norm end
+    end
+  end
+  return nil
+end
+
+local function ClassFromRollInfo(r)
+  if type(r) ~= "table" then return nil end
+  local cls = NormalizeClassFile(r.playerClass)
+  if cls then return cls end
+  local guid = Plain(r.playerGUID)
+  if type(guid) == "string" and guid ~= "" and type(GetPlayerInfoByGUID) == "function" then
+    local ok, _, engClass = pcall(GetPlayerInfoByGUID, guid)
+    if ok then
+      cls = NormalizeClassFile(engClass)
+      if cls then return cls end
+    end
+  end
+  return nil
+end
+
+local function StoreNameClass(rawName, classFile)
+  local norm = NormalizeClassFile(classFile)
+  rawName = Plain(rawName)
+  if not norm or type(rawName) ~= "string" or rawName == "" then return end
+  local lower = rawName:lower()
+  rosterClasses[lower] = norm
+  local short = lower:match("^([^%-]+)%-")
+  if short and short ~= "" then
+    rosterClasses[short] = norm
+  end
+end
+
+local function IndexNamePair(first, second, classFile)
+  first, second = Plain(first), Plain(second)
+  if type(first) ~= "string" or first == "" then return end
+  if first:find(" ", 1, true) then
+    StoreNameClass(first, classFile)
+    if type(second) == "string" and second ~= "" then
+      StoreNameClass(first .. "-" .. second, classFile)
+    end
+  elseif type(second) == "string" and second ~= "" then
+    -- Forever 1.60.1 returns (firstName, surname) from UnitFullName/UnitName for two-word names;
+    -- index both "first last" (space) and "first-last" (hyphen) without stomping bare single-word keys.
+    rosterClasses[(first .. " " .. second):lower()] = classFile
+    rosterClasses[(first .. "-" .. second):lower()] = classFile
+  else
+    StoreNameClass(first, classFile)
+  end
 end
 
 local function RecordUnitClass(unit)
-  if type(UnitName) ~= "function" then return end
   local classFile = UnitClassFile(unit)
   if not classFile then return end
-  local name, realm
-  if type(UnitFullName) == "function" then
-    local ok, n, r = pcall(UnitFullName, unit)
-    if ok then
-      name, realm = Plain(n), Plain(r)
+  if Helper.UnitDisplayName then
+    local ok, disp = pcall(Helper.UnitDisplayName, unit)
+    if ok and type(disp) == "string" and disp ~= "" then
+      StoreNameClass(disp, classFile)
     end
   end
-  if type(name) ~= "string" or name == "" then
-    name = Read(UnitName, unit)
+  if type(UnitFullName) == "function" then
+    local ok, n, r = pcall(UnitFullName, unit)
+    if ok then IndexNamePair(n, r, classFile) end
   end
-  if type(name) ~= "string" or name == "" then return end
-  rosterClasses[name:lower()] = classFile
-  if type(realm) == "string" and realm ~= "" then
-    rosterClasses[(name .. "-" .. realm):lower()] = classFile
+  if type(UnitName) == "function" then
+    local ok, n, r = pcall(UnitName, unit)
+    if ok then IndexNamePair(n, r, classFile) end
+  end
+  if type(GetUnitName) == "function" then
+    local ok, uName = pcall(GetUnitName, unit, true)
+    uName = ok and Plain(uName) or nil
+    if type(uName) == "string" and uName ~= "" then
+      local clean = uName:gsub("%s*%([^%)]+%)$", "")
+      if clean:find(" ", 1, true) then
+        StoreNameClass(clean, classFile)
+      end
+    end
   end
 end
 
@@ -623,6 +774,23 @@ local function RefreshRosterClasses()
       RecordUnitClass("party" .. i)
     end
   end
+  if type(GetRaidRosterInfo) == "function" and type(GetNumGroupMembers) == "function" then
+    local count = tonumber(Read(GetNumGroupMembers)) or 0
+    for i = 1, math.min(40, math.max(0, count)) do
+      local ok, rName, _, _, _, _, rFile = pcall(GetRaidRosterInfo, i)
+      if ok then
+        local norm = NormalizeClassFile(rFile)
+        rName = Plain(rName)
+        if norm and type(rName) == "string" and rName ~= "" then
+          StoreNameClass(rName, norm)
+        end
+      end
+    end
+  end
+end
+
+function Chat.RecordPlayerClass(name, classFile)
+  StoreNameClass(name, classFile)
 end
 
 local function LookupClass(name, isSelf)
@@ -665,12 +833,25 @@ local function UpsertRoll(rec, name, choice, rollNum, isSelf, explicitClass)
   elseif not entry.classFile then
     entry.classFile = LookupClass(displayName, mine)
   end
-  if choice then entry.choice = choice end
-  if type(rollNum) == "number" and rollNum > 0 then entry.roll = rollNum end
+  local lockedFinal = (rec.resolved == true and rec.resolvedByLootItem ~= true)
+  if choice and not (lockedFinal and entry.choice and entry.roll and entry.roll > 0) then
+    entry.choice = choice
+  end
+  if type(rollNum) == "number" and rollNum > 0 then
+    if not (lockedFinal and type(entry.roll) == "number" and entry.roll > 0) then
+      entry.roll = rollNum
+    end
+  end
   if mine then
     entry.isMe = true
-    if choice then rec.myChoice = choice end
-    if type(rollNum) == "number" and rollNum > 0 then rec.myRoll = rollNum end
+    if choice and not (lockedFinal and rec.myChoice and rec.myRoll and rec.myRoll > 0) then
+      rec.myChoice = choice
+    end
+    if type(rollNum) == "number" and rollNum > 0 then
+      if not (lockedFinal and type(rec.myRoll) == "number" and rec.myRoll > 0) then
+        rec.myRoll = rollNum
+      end
+    end
   end
 end
 
@@ -681,6 +862,7 @@ local function SyncWinnerFromRolls(rec)
     if SamePlayer(r.name, rec.winner) or (rec.winnerIsMe and r.isMe) then
       if r.roll and not rec.winnerRoll then rec.winnerRoll = r.roll end
       if r.choice and not rec.winnerChoice then rec.winnerChoice = r.choice end
+      if r.classFile and not rec.winnerClass then rec.winnerClass = r.classFile end
       break
     end
   end
@@ -826,7 +1008,7 @@ local function AssignRollColors(rec, buckets)
     end
   end
   if type(rec.winner) == "string" and rec.winner ~= "" then
-    assignOne(rec.winner, nil, rec.winnerIsMe == true)
+    assignOne(rec.winner, rec.winnerClass, rec.winnerIsMe == true)
   end
   if rec.myChoice or (type(rec.myRoll) == "number" and rec.myRoll > 0) then
     assignOne(PlayerName(), nil, true)
@@ -1498,7 +1680,7 @@ local function IngestChatMessage(text, lineID)
   local function handleRolled(kind, args)
     local link, num, name = ExtractRollArgs(args)
     if not link or not name then return nil end
-    local rec = GetOrCreateRecord(link, lhID, true)
+    local rec = GetOrCreateRecord(link, lhID, true, name)
     UpsertRoll(rec, name, kind, num)
     if not IsMe(name) then
       ForwardLiveVote(link, rec.rollID, lhID, name, kind, num)
@@ -1528,7 +1710,7 @@ local function IngestChatMessage(text, lineID)
     local link, num, choiceWord = ExtractRollArgs(a)
     if link then
       local kind = NormalizeChoiceWord(choiceWord) or "greed"
-      local rec = GetOrCreateRecord(link, lhID, true)
+      local rec = GetOrCreateRecord(link, lhID, true, PlayerName())
       UpsertRoll(rec, PlayerName(), kind, num, true)
       if rec.resolved then
         SyncWinnerFromRolls(rec)
@@ -1708,7 +1890,7 @@ end
 function Chat.PrintSample(targetFrame)
   if IsDrawerRedirecting() then
     if Helper.Print then
-      Helper.Print("Loot history drawer is on, so loot rolls are hidden from chat. Use /rtw rolls drawer test to preview the drawer, or /rtw rolls drawer off to use compact rolls in chat.")
+      Helper.Print("Loot window is on, so loot rolls are hidden from chat. Use /rtw rolls window test to preview the window, or /rtw rolls window off to use compact rolls in chat.")
     end
     return false
   end
@@ -1717,12 +1899,12 @@ function Chat.PrintSample(targetFrame)
   local info = (type(_G.ChatTypeInfo) == "table" and _G.ChatTypeInfo.LOOT) or { r = 0, g = 0.67, b = 0 }
 
   local rec1 = CreateRecord("|cff0070dd|Hitem:5191::::::::60:::::::|h[Cruel Barb]|h|r", nil, nil)
-  UpsertRoll(rec1, "Tank Guy", "need", 87, false, "WARRIOR")
+  UpsertRoll(rec1, "Sir Cleavesalot", "need", 87, false, "WARRIOR")
   UpsertRoll(rec1, PlayerName(), "need", 42, true)
-  UpsertRoll(rec1, "Healer Pal", "greed", 91, false, "PALADIN")
-  UpsertRoll(rec1, "Mage Buddy", "greed", 18, false, "MAGE")
-  UpsertRoll(rec1, "Rogue Guy", "pass", nil, false, "ROGUE")
-  rec1.winner = "Tank Guy"
+  UpsertRoll(rec1, "Bubble Hearth", "greed", 91, false, "PALADIN")
+  UpsertRoll(rec1, "Sheep Happens", "greed", 18, false, "MAGE")
+  UpsertRoll(rec1, "Vanish Onpull", "pass", nil, false, "ROGUE")
+  rec1.winner = "Sir Cleavesalot"
   rec1.winnerIsMe = false
   rec1.winnerChoice = "need"
   rec1.winnerRoll = 87
@@ -1737,8 +1919,8 @@ function Chat.PrintSample(targetFrame)
 
   local rec2 = CreateRecord("|cff1eff00|Hitem:4794::::::::60:::::::|h[Green Bracers]|h|r", nil, nil)
   UpsertRoll(rec2, PlayerName(), "pass", nil, true)
-  UpsertRoll(rec2, "Tank Guy", "pass", nil, false, "WARRIOR")
-  UpsertRoll(rec2, "Healer Pal", "pass", nil, false, "PALADIN")
+  UpsertRoll(rec2, "Sir Cleavesalot", "pass", nil, false, "WARRIOR")
+  UpsertRoll(rec2, "Bubble Hearth", "pass", nil, false, "PALADIN")
   rec2.allPassed = true
   rec2.resolved = true
   rec2.resolvedAt = Clock()
@@ -1759,6 +1941,7 @@ function Chat.ResetForTests()
   recordsByID = {}
   recordsByLhID = {}
   recordsByRollID = {}
+  recordsByDropKey = {}
   lineDecisions = {}
   lineOrder = {}
   zeroLineCache = {}
@@ -1871,11 +2054,19 @@ Helper.Feature(function()
   Helper.On("LOOT_HISTORY_UPDATE_DROP", function(encounterID, lootListKey)
     if not IsActive() then return end
     if not (C_LootHistory and type(C_LootHistory.GetSortedInfoForDrop) == "function") then return end
-    local ok, info = pcall(C_LootHistory.GetSortedInfoForDrop, Plain(encounterID), Plain(lootListKey))
+    local enc = Plain(encounterID)
+    local llk = Plain(lootListKey)
+    local ok, info = pcall(C_LootHistory.GetSortedInfoForDrop, enc, llk)
     if not (ok and type(info) == "table") then return end
     local link = Plain(info.itemHyperlink)
     if type(link) ~= "string" or link == "" then return end
-    local rec = FindRecord(link, nil, "resolve") or FindRecord(link, nil, "recent")
+    local dropKey = (enc ~= nil or llk ~= nil or Plain(info.lootListID) ~= nil)
+      and (tostring(enc or "") .. ":" .. tostring(llk or Plain(info.lootListID) or "")) or nil
+    local rec = FindRecord(link, nil, "resolve", nil, dropKey) or FindRecord(link, nil, "recent", nil, dropKey)
+    if rec and dropKey and not rec.dropKey then
+      rec.dropKey = dropKey
+      recordsByDropKey[dropKey] = rec
+    end
     local S = Enum and Enum.EncounterLootDropRollState or {}
     local function mapState(st)
       if st == (S.NeedMainSpec or 0) or st == (S.NeedOffSpec or 1) then return "need" end
@@ -1907,8 +2098,10 @@ Helper.Feature(function()
           local rollVal = tonumber(Plain(r.roll))
           local isSelf = Plain(r.isSelf) == true
           local who = isSelf and PlayerName() or Plain(r.playerName)
+          local rCls = ClassFromRollInfo(r)
+          if rCls and who then StoreNameClass(who, rCls) end
           if who and (choice or rollVal) then
-            UpsertRoll(rec, who, choice, rollVal, isSelf)
+            UpsertRoll(rec, who, choice, rollVal, isSelf, rCls)
             if not isSelf and choice then
               ForwardLiveVote(link, rec.rollID, nil, who, choice, rollVal)
             end
@@ -1927,6 +2120,13 @@ Helper.Feature(function()
       if type(wName) == "string" and wName ~= "" then
         rec.winner = wName
         rec.winnerIsMe = wSelf or IsMe(wName)
+        local wCls = ClassFromRollInfo(info.winner)
+        if wCls then
+          StoreNameClass(wName, wCls)
+          rec.winnerClass = wCls
+        elseif not rec.winnerClass then
+          rec.winnerClass = LookupClass(wName, rec.winnerIsMe)
+        end
         local wRoll = tonumber(Plain(info.winner.roll))
         if wRoll and wRoll > 0 then rec.winnerRoll = wRoll end
         local wChoice = mapState(Plain(info.winner.state))
