@@ -1,5 +1,9 @@
 # ReadyToWork Changelog
 
+## 2.7.1 (2026-12-18)
+- **Loot Window deduplication:** Fixed an issue where dungeon and raid drops could appear twice in Live Session and saved runs, while keeping multiple copies of the same item (like Righteous Orbs) cleanly separated.
+- **Bar profiles trinkets:** Trinkets and other items now restore reliably when switching specs or loading bar profiles—whether equipped, in your bags, or in your bank—and automatically slot in as soon as they are equipped or pulled out.
+
 ## 2.7.0 (2026-12-17)
 - **Settings redesign:** Fresh, cleaner layout across every page with color-coded categories, warning highlights on destructive options, tabs on **Loot rolls**, and one-click buttons to open each full manager list.
 - **Quick destroy:** Added an **Always show** option so the destroy button stays on screen even when your bags have no junk, ready for drag-and-drop.

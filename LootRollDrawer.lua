@@ -615,8 +615,11 @@ local function CountNumericRolls(list)
 end
 
 local function SamePlayerCI(a, b)
-  if type(a) ~= "string" or type(b) ~= "string" then return false end
-  return a:lower() == b:lower()
+  if type(a) ~= "string" or type(b) ~= "string" or a == "" or b == "" then return false end
+  local la, lb = a:lower(), b:lower()
+  if la == lb then return true end
+  if la:sub(1, #lb + 1) == lb .. "-" then return true end
+  return lb:sub(1, #la + 1) == la .. "-"
 end
 
 local function OutcomesConflict(a, b)
@@ -631,7 +634,6 @@ end
 
 local function SameDrop(a, b)
   if a.itemID and b.itemID and a.itemID ~= b.itemID then return false end
-  if a.uid and b.uid and a.uid ~= b.uid then return false end
   if a.dropKey and b.dropKey and a.dropKey ~= b.dropKey then return false end
   if a.rollID and b.rollID and a.rollID ~= b.rollID then return false end
   if OutcomesConflict(a, b) then return false end
@@ -645,23 +647,37 @@ local function SameDrop(a, b)
     return math.abs(t1 - t2)
   end
 
-  if a.rollID and b.rollID and a.rollID == b.rollID then
-    local cd = sameScaleDiff(a.clockAt, b.clockAt)
-    if cd ~= nil then return cd <= 120 end
-    local ad = sameScaleDiff(a.at, b.at)
-    if ad ~= nil then return ad <= 120 end
-    return true
-  end
-
   local useRes = (a.resolvedClock or 0) > 0 and (b.resolvedClock or 0) > 0
   local ca = useRes and a.resolvedClock or (a.clockAt or 0)
   local cb = useRes and b.resolvedClock or (b.clockAt or 0)
   local cd = sameScaleDiff(ca, cb)
   local ad = sameScaleDiff(a.at, b.at)
 
+  if a.uid and b.uid and a.uid ~= b.uid then
+    if a.lhID and b.lhID and a.lhID ~= b.lhID then return false end
+    if not (a.resolved and b.resolved) or a.directLoot or b.directLoot then return false end
+    if a.myChoice and b.myChoice and a.myChoice ~= b.myChoice then return false end
+    local sameWin = (a.allPassed and b.allPassed)
+      or (a.winner and b.winner and SamePlayerCI(a.winner, b.winner)
+        and (not a.winnerChoice or not b.winnerChoice or a.winnerChoice == b.winnerChoice)
+        and (not a.winnerRoll or not b.winnerRoll or a.winnerRoll == b.winnerRoll))
+    if not sameWin then return false end
+    local dt = cd or ad
+    return dt ~= nil and dt <= 15
+  end
+
+  if a.rollID and b.rollID and a.rollID == b.rollID then
+    local rcd = sameScaleDiff(a.clockAt, b.clockAt)
+    if rcd ~= nil then return rcd <= 120 end
+    if ad ~= nil then return ad <= 120 end
+    return true
+  end
+
+  local winSec = useRes and 30 or 90
+
   if a.lhID and b.lhID and a.lhID == b.lhID then
-    if cd ~= nil then return cd <= 25 end
-    if ad ~= nil then return ad <= 25 end
+    if cd ~= nil then return cd <= winSec end
+    if ad ~= nil then return ad <= winSec end
     return true
   end
 
@@ -672,8 +688,8 @@ local function SameDrop(a, b)
           or (a.winner and b.winner and SamePlayerCI(a.winner, b.winner)
             and (not a.winnerChoice or not b.winnerChoice or a.winnerChoice == b.winnerChoice)
             and (not a.winnerRoll or not b.winnerRoll or a.winnerRoll == b.winnerRoll))) then
-      if cd ~= nil then return cd <= 25 end
-      if ad ~= nil then return ad <= 25 end
+      if cd ~= nil then return cd <= winSec end
+      if ad ~= nil then return ad <= winSec end
       return false
     end
     if (not a.resolved) or (not b.resolved) then
@@ -829,7 +845,7 @@ local function BuildRunRecords()
         local out = {}
         for j = #run.items, 1, -1 do
           local rec = NormalizeRecord(run.items[j], "run:" .. tostring(run.id), j)
-          if rec then out[#out + 1] = rec end
+          if rec then InsertOrMerge(out, rec) end
         end
         return out
       end
@@ -842,6 +858,16 @@ local function BuildRunRecords()
   end
 
   local merged = {}
+  if Helper.LootRoll and type(Helper.LootRoll.History) == "function" then
+    local hist = Helper.LootRoll.History()
+    if hist and type(hist.items) == "table" then
+      for i = #hist.items, 1, -1 do
+        local rec = NormalizeRecord(hist.items[i], "hist", i)
+        if rec then InsertOrMerge(merged, rec) end
+      end
+    end
+  end
+
   local Chat = Helper.LootRollChat
   if Chat and type(Chat.RecentRecords) == "function" then
     local recent = Chat.RecentRecords()
@@ -852,16 +878,6 @@ local function BuildRunRecords()
           local rec = NormalizeRecord(raw, "chat", i)
           if rec then InsertOrMerge(merged, rec) end
         end
-      end
-    end
-  end
-
-  if Helper.LootRoll and type(Helper.LootRoll.History) == "function" then
-    local hist = Helper.LootRoll.History()
-    if hist and type(hist.items) == "table" then
-      for i = #hist.items, 1, -1 do
-        local rec = NormalizeRecord(hist.items[i], "hist", i)
-        if rec then InsertOrMerge(merged, rec) end
       end
     end
   end

@@ -14,6 +14,14 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.1",
+    newModule = false,
+    notes = {
+      "Loot Window deduplication: fixed an issue where dungeon and raid drops could appear twice in Live Session and saved runs, while keeping multiple copies of the same item cleanly separated.",
+      "Bar profiles trinkets: trinkets and other items now restore reliably across specs and profiles—whether equipped, in your bags, or in your bank—and slot in automatically once equipped or pulled out.",
+    },
+  },
+  {
     version = "2.7.0",
     newModule = false,
     notes = {

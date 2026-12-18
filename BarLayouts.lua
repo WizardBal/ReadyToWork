@@ -327,6 +327,133 @@ local function ItemName(id)
   end
 end
 
+local ItemUtil = {
+  EQUIP_SLOTS = { 13, 14, 16, 17, 18, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 19 },
+}
+
+function ItemUtil.IsCached(id)
+  if not T.Number(id) or id <= 0 then return false end
+  if C_Item and type(C_Item.IsItemDataCachedByID) == "function" then
+    local ok, cached = pcall(C_Item.IsItemDataCachedByID, id)
+    if ok and not T.Secret(cached) then
+      return cached == true
+    end
+  end
+  return true
+end
+
+function ItemUtil.RequestLoad(id)
+  if not T.Number(id) or id <= 0 then return end
+  if C_Item and type(C_Item.RequestLoadItemDataByID) == "function" then
+    pcall(C_Item.RequestLoadItemDataByID, id)
+  end
+end
+
+function ItemUtil.FindEquippedSlot(id)
+  if not T.Number(id) or id <= 0 or type(GetInventoryItemID) ~= "function" then return nil end
+  for i = 1, #ItemUtil.EQUIP_SLOTS do
+    local invSlot = ItemUtil.EQUIP_SLOTS[i]
+    local ok, equippedID = pcall(GetInventoryItemID, "player", invSlot)
+    if ok and not T.Secret(equippedID) and equippedID == id then
+      return invSlot
+    end
+  end
+  return nil
+end
+
+function ItemUtil.FindBagSlot(id)
+  if not T.Number(id) or id <= 0 or not C_Container then return nil, nil end
+  if type(C_Container.GetContainerNumSlots) ~= "function"
+      or type(C_Container.GetContainerItemID) ~= "function" then
+    return nil, nil
+  end
+  local maxBag = tonumber(NUM_BAG_SLOTS) or 4
+  for bag = 0, maxBag do
+    local slotsOK, numSlots = pcall(C_Container.GetContainerNumSlots, bag)
+    if slotsOK and T.Number(numSlots) and numSlots > 0 then
+      for bagSlot = 1, numSlots do
+        local idOK, itemID = pcall(C_Container.GetContainerItemID, bag, bagSlot)
+        if idOK and not T.Secret(itemID) and itemID == id then
+          return bag, bagSlot
+        end
+      end
+    end
+  end
+  return nil, nil
+end
+
+function ItemUtil.IsOwned(id)
+  if not T.Number(id) or id <= 0 then return false end
+  if C_Item and type(C_Item.GetItemCount) == "function" then
+    local ok, count = pcall(C_Item.GetItemCount, id, true, false, true)
+    if ok and T.Number(count) and count > 0 then return true end
+  end
+  if C_Item and type(C_Item.IsEquippedItem) == "function" then
+    local ok, worn = pcall(C_Item.IsEquippedItem, id)
+    if ok and not T.Secret(worn) and worn == true then return true end
+  end
+  if ItemUtil.FindEquippedSlot(id) ~= nil then return true end
+  local bag = ItemUtil.FindBagSlot(id)
+  return bag ~= nil
+end
+
+function ItemUtil.CanPickupNow(id)
+  if not T.Number(id) or id <= 0 then return false end
+  if ItemUtil.IsOwned(id) then return true end
+  return C_Item ~= nil and type(C_Item.PickupItem) == "function" and ItemUtil.IsCached(id)
+end
+
+function ItemUtil.Pickup(id)
+  if not T.Number(id) or id <= 0 then
+    return nil, "the game didn't pick it up"
+  end
+  if not ItemUtil.IsCached(id) then
+    ItemUtil.RequestLoad(id)
+  end
+  local function checkCursor()
+    local kind, cursorID = CursorKind()
+    if kind == "item" and cursorID == id then
+      return true
+    end
+    if kind ~= nil then
+      pcall(ClearCursor)
+    end
+    return false
+  end
+  if C_Item and type(C_Item.PickupItem) == "function" and pcall(C_Item.PickupItem, id) then
+    if checkCursor() then
+      return { kind = "item", id = id }
+    end
+  end
+  local invSlot = ItemUtil.FindEquippedSlot(id)
+  if invSlot and type(PickupInventoryItem) == "function" then
+    local locked = false
+    if type(IsInventoryItemLocked) == "function" then
+      local lockOK, isLocked = pcall(IsInventoryItemLocked, invSlot)
+      if lockOK and not T.Secret(isLocked) and isLocked == true then
+        locked = true
+      end
+    end
+    if not locked and pcall(PickupInventoryItem, invSlot) and checkCursor() then
+      return { kind = "item", id = id }
+    end
+  end
+  local bag, bagSlot = ItemUtil.FindBagSlot(id)
+  if bag ~= nil and bagSlot ~= nil then
+    local pickupBag = (C_Container and C_Container.PickupContainerItem) or PickupContainerItem
+    if type(pickupBag) == "function" and pcall(pickupBag, bag, bagSlot) and checkCursor() then
+      return { kind = "item", id = id }
+    end
+  end
+  if not ItemUtil.IsCached(id) then
+    return nil, "item data is still loading (will place once ready)"
+  end
+  if not ItemUtil.IsOwned(id) then
+    return nil, "not in your bags or bank (will place once available)"
+  end
+  return nil, "the game didn't pick it up"
+end
+
 local function EquipmentSetName(entry)
   if type(entry) ~= "table" then return nil end
   if entry.kind == "equipmentset" then
@@ -541,9 +668,7 @@ local function CanLoad(want)
   elseif want.kind == "macro" then
     return resolveMacro(want) ~= nil
   elseif want.kind == "item" then
-    local countOK, count = pcall(C_Item.GetItemCount, want.id)
-    local wornOK, worn = pcall(C_Item.IsEquippedItem, want.id)
-    return (countOK and T.Number(count) and count > 0) or (wornOK and worn == true)
+    return ItemUtil.CanPickupNow(want.id)
   elseif EquipmentSetName(want) then
     return ResolveEquipmentSet(EquipmentSetName(want)) ~= nil
   end
@@ -557,11 +682,11 @@ local function Restorable(entry)
   return entry == nil or (Placeable(entry) and CanLoad(entry))
 end
 
--- Unlearned spells left behind by a respec or spec change are dead buttons; a profile load may replace or
--- clear them (their real home stays in the saved profile that knows them). Mounts/pets ("other"), missing
--- items, missing macros and unreadable slots stay protected.
+-- Unlearned spells and uncarried/banked items left behind by a respec or spec change are dead buttons; a
+-- profile load may replace or clear them (their real home stays in the saved profile). Mounts/pets ("other"),
+-- missing macros and unreadable slots stay protected.
 local function Replaceable(entry)
-  return Restorable(entry) or (type(entry) == "table" and entry.kind == "spell")
+  return Restorable(entry) or (type(entry) == "table" and (entry.kind == "spell" or entry.kind == "item"))
 end
 
 -- Changing slots ------------------------------------------------------------------------------------------
@@ -599,19 +724,7 @@ local function PickUp(want, maxRanks)
     end
     return macroAt(index)
   elseif want.kind == "item" then
-    local countOK, count = pcall(C_Item.GetItemCount, want.id)
-    local wornOK, worn = pcall(C_Item.IsEquippedItem, want.id)
-    if not (countOK and T.Number(count) and count > 0) and not (wornOK and worn == true) then
-      return nil, "not in your bags"
-    end
-    local kind, cursorID
-    if pcall(C_Item.PickupItem, want.id) then
-      kind, cursorID = CursorKind()
-    end
-    if kind ~= "item" or cursorID ~= want.id then
-      return nil, "the game didn't pick it up"
-    end
-    return { kind = "item", id = want.id }
+    return ItemUtil.Pickup(want.id)
   elseif EquipmentSetName(want) then
     local name = EquipmentSetName(want)
     local setID = ResolveEquipmentSet(name)
@@ -988,6 +1101,9 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
     local want, have = layout.slots[slot], current.slots[slot]
     local wantSpellID = (want and want.kind == "spell") and LoadSpellID(want, layoutMax) or nil
     local wantUnlearnedSpell = trackPending and want ~= nil and want.kind == "spell" and wantSpellID == nil
+    if want and want.kind == "item" and not ItemUtil.IsCached(want.id) then
+      ItemUtil.RequestLoad(want.id)
+    end
     if want and want.kind == "unknown" then
       -- not readable when saved: left as it is
     elseif want == nil and T.IsTotemSlot(slot) then
@@ -1103,6 +1219,9 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
           if done then
             placed = placed + 1
           else
+            if trackPending and step.want.kind == "item" then
+              pendingSlots[step.slot] = true
+            end
             problems[#problems + 1] = ("%s (slot %d): %s"):format(Label(step.want), step.slot, reason)
           end
         end
@@ -1352,7 +1471,8 @@ function Bars.UpdateActive(forSpec, forName)
     for slot, on in pairs(oldPending) do
       if on and changed[slot] == nil then
         local entry = slots[slot]
-        if entry and entry.kind == "spell" and not LoadSpellID(entry, updatedMax) then
+        if entry and ((entry.kind == "spell" and not LoadSpellID(entry, updatedMax))
+            or (entry.kind == "item" and not Matches(entry, Bars.ReadSlot(slot), updatedMax))) then
           remainingPending = remainingPending or {}
           remainingPending[slot] = true
         end
@@ -1713,7 +1833,7 @@ local function PendingSlotsList(character, spec)
   for slot, on in pairs(pending.slots) do
     if on and T.Number(slot) then
       local entry = layout.slots[slot]
-      if type(entry) == "table" and entry.kind == "spell" then
+      if type(entry) == "table" and (entry.kind == "spell" or entry.kind == "item") then
         ordered[#ordered + 1] = slot
       end
     end
@@ -1845,8 +1965,28 @@ SyncPendingSlots = function(forSpec)
         break
       end
       local want = layout.slots[slot]
-      if not want or want.kind ~= "spell" then
+      if not want or (want.kind ~= "spell" and want.kind ~= "item") then
         pending.slots[slot] = nil
+      elseif want.kind == "item" then
+        local now = Bars.ReadSlot(slot)
+        if Matches(want, now, layoutMax) then
+          if hasBase then state.base.slots[slot] = now end
+          pending.slots[slot] = nil
+        elseif ItemUtil.CanPickupNow(want.id) then
+          local was = hasBase and state.base.slots[slot] or nil
+          local untouched = now == nil or Matches(was, now, recordMax)
+            or (now.kind == "item" and not ItemUtil.IsOwned(now.id))
+          if untouched and Replaceable(now) then
+            local done, _, _, nowSlot = Put(slot, want, layoutMax)
+            if done then
+              if hasBase then state.base.slots[slot] = nowSlot or Bars.ReadSlot(slot) end
+              pending.slots[slot] = nil
+              placed[#placed + 1] = ("%s (slot %d)"):format(Label(want), slot)
+            end
+          elseif not untouched then
+            pending.slots[slot] = nil
+          end
+        end
       else
         local learnedID = LoadSpellID(want, layoutMax)
         if learnedID ~= nil then
@@ -1971,7 +2111,9 @@ function Bars.PendingSpells(forSpec)
   local list = {}
   for _, slot in ipairs(ordered) do
     local entry = layout.slots[slot]
-    list[#list + 1] = { slot = slot, label = Label(entry), entry = entry }
+    if entry and entry.kind == "spell" then
+      list[#list + 1] = { slot = slot, label = Label(entry), entry = entry }
+    end
   end
   return list
 end
@@ -2512,6 +2654,21 @@ Helper.Feature(function()
     SchedulePendingSync()
   end)
   Helper.On("PLAYER_REGEN_ENABLED", function() SyncPendingSlots() end)
+  Helper.On("GET_ITEM_INFO_RECEIVED", function(_, success)
+    if not T.Secret(success) and success ~= false and HasPendingWork() then
+      SchedulePendingSync()
+    end
+  end)
+  Helper.On("PLAYER_EQUIPMENT_CHANGED", function()
+    if HasPendingWork() then
+      SchedulePendingSync()
+    end
+  end)
+  Helper.On("BAG_UPDATE_DELAYED", function()
+    if HasPendingWork() then
+      SchedulePendingSync()
+    end
+  end)
   Helper.On("ACTIONBAR_SLOT_CHANGED", function(slot)
     -- while the bars are arriving, each change pushes the quiet time back (up to the limit)
     if Unsettling() then

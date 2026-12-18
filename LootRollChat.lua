@@ -495,18 +495,16 @@ end
 
 local function PlayerRollState(rec, playerName)
   if type(rec) ~= "table" or type(rec.rolls) ~= "table" or type(playerName) ~= "string" or playerName == "" then
-    return false, false
+    return false, false, nil
   end
   local targetIsMe = IsMe(playerName)
-  local targetKey = (targetIsMe and PlayerName() or playerName):lower()
   for i = 1, #rec.rolls do
     local r = rec.rolls[i]
-    if type(r) == "table" and ((targetIsMe and r.isMe)
-        or (type(r.name) == "string" and r.name:lower() == targetKey)) then
-      return true, (type(r.roll) == "number" and r.roll > 0)
+    if type(r) == "table" and ((targetIsMe and r.isMe) or SamePlayer(r.name, playerName)) then
+      return true, (type(r.roll) == "number" and r.roll > 0), r
     end
   end
-  return false, false
+  return false, false, nil
 end
 
 local function HasPendingVisibleRoll(itemID, rollID)
@@ -517,9 +515,10 @@ local function HasPendingVisibleRoll(itemID, rollID)
   return false
 end
 
-local function FindRecord(link, lhID, mode, playerName, dropKey)
+local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
   local key = ItemKeyOf(link)
   local id = ItemIDOf(link)
+  extra = type(extra) == "table" and extra or nil
   if mode == "lootAbsorb" then
     if not key and not id then return nil end
     local now = Clock()
@@ -635,6 +634,64 @@ local function FindRecord(link, lhID, mode, playerName, dropKey)
         return fillLink(rec)
       end
     end
+    -- Pass 4b: post-resolution dedupe (e.g., C_LootHistory or duplicate win line already finalized this drop)
+    if extra and (extra.winnerName or extra.allPassed) then
+      for i = #records, 1, -1 do
+        local rec = records[i]
+        if rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= 15
+            and LinkMatchesRecord(rec, key, id)
+            and (not lhID or not rec.lhID or rec.lhID == lhID) then
+          local sameOutcome = (extra.allPassed and rec.allPassed)
+            or (extra.winnerName and rec.winner and SamePlayer(rec.winner, extra.winnerName)
+              and (not extra.winnerRoll or not rec.winnerRoll or rec.winnerRoll == extra.winnerRoll))
+          if sameOutcome then
+            if lhID and not rec.lhID then
+              rec.lhID = lhID
+              recordsByLhID[lhID] = rec
+            end
+            return fillLink(rec)
+          end
+        end
+      end
+    end
+  end
+
+  -- Pass 4c: late/replayed selection or identical numeric roll after C_LootHistory / won already finalized this drop
+  if extra and playerName then
+    local now = Clock()
+    if extra.isSelection then
+      for i = #records, 1, -1 do
+        local rec = records[i]
+        if rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= 15
+            and LinkMatchesRecord(rec, key, id)
+            and ((lhID and rec.lhID == lhID) or (not rec.lhID and rec.dropKey ~= nil)) then
+          local found, _, existingRoll = PlayerRollState(rec, playerName)
+          if (not found) or (existingRoll and extra.choice and existingRoll.choice == extra.choice) then
+            if lhID and not rec.lhID then
+              rec.lhID = lhID
+              recordsByLhID[lhID] = rec
+            end
+            return fillLink(rec)
+          end
+        end
+      end
+    elseif mode == "recent" and extra.rollNum then
+      for i = #records, 1, -1 do
+        local rec = records[i]
+        if rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= 15
+            and LinkMatchesRecord(rec, key, id)
+            and ((lhID and rec.lhID == lhID) or (not rec.lhID and rec.dropKey ~= nil)) then
+          local found, _, existingRoll = PlayerRollState(rec, playerName)
+          if found and existingRoll and existingRoll.roll == extra.rollNum then
+            if lhID and not rec.lhID then
+              rec.lhID = lhID
+              recordsByLhID[lhID] = rec
+            end
+            return fillLink(rec)
+          end
+        end
+      end
+    end
   end
 
   -- Pass 5: late numeric roll fallback on recent resolved record without overwriting existing roll numbers
@@ -656,9 +713,9 @@ local function FindRecord(link, lhID, mode, playerName, dropKey)
   return nil
 end
 
-local function GetOrCreateRecord(link, lhID, allowRecent, playerName)
+local function GetOrCreateRecord(link, lhID, allowRecent, playerName, extra)
   local mode = (type(allowRecent) == "string" and allowRecent) or (allowRecent and "recent" or "unresolved")
-  local rec = FindRecord(link, lhID, mode, playerName)
+  local rec = FindRecord(link, lhID, mode, playerName, nil, extra)
   if rec then return rec end
   return CreateRecord(link, lhID, nil)
 end
@@ -1575,7 +1632,7 @@ local function IngestChatMessage(text, lineID)
   if not hasLineID then
     for i = #zeroLineCache, 1, -1 do
       local entry = zeroLineCache[i]
-      if entry and entry.text == text and (nowClock - entry.at) <= 0.05 then
+      if entry and entry.text == text and (nowClock - entry.at) <= 0.5 then
         return entry.decision
       end
     end
@@ -1591,7 +1648,7 @@ local function IngestChatMessage(text, lineID)
       CacheLineDecision(lineID, decision)
     else
       zeroLineCache[#zeroLineCache + 1] = { text = text, at = nowClock, decision = decision }
-      while #zeroLineCache > 8 do
+      while #zeroLineCache > MAX_LINE_CACHE do
         table.remove(zeroLineCache, 1)
       end
     end
@@ -1601,11 +1658,15 @@ local function IngestChatMessage(text, lineID)
     return decision
   end
 
-  local function finishResolved(rec)
+  local function finishResolved(rec, wasFinal)
     local upgraded = (rec.resolvedByLootItem == true)
     rec.resolvedByLootItem = nil
     rec.resolved = true
-    rec.resolvedAt = Clock()
+    rec.resolvedAt = rec.resolvedAt or Clock()
+    if wasFinal then
+      UpdateRenderedFrames(rec)
+      return finish("suppress", rec)
+    end
     if upgraded then
       UpdateRenderedFrames(rec)
       NotifyListeners(rec, "resolved")
@@ -1624,13 +1685,15 @@ local function IngestChatMessage(text, lineID)
       local link, num, name = ExtractRollArgs(a)
       if link then
         if ns.me or not name then name = PlayerName() end
-        local rec = GetOrCreateRecord(link, lhID, "resolve")
+        local winName = (ns.me or IsMe(name)) and PlayerName() or name
+        local rec = GetOrCreateRecord(link, lhID, "resolve", nil, { winnerName = winName, winnerRoll = num })
+        local wasFinal = (rec.resolved == true and rec.resolvedByLootItem ~= true)
         UpsertRoll(rec, name, ns.kind, num, ns.me)
-        rec.winner = ns.me and PlayerName() or name
+        rec.winner = winName
         rec.winnerIsMe = ns.me or IsMe(name)
         if num then rec.winnerRoll = num end
         rec.winnerChoice = ns.kind
-        return finishResolved(rec)
+        return finishResolved(rec, wasFinal)
       end
     end
   end
@@ -1640,13 +1703,14 @@ local function IngestChatMessage(text, lineID)
   if a then
     local link = ExtractRollArgs(a)
     if link then
-      local rec = GetOrCreateRecord(link, lhID, "resolve")
+      local rec = GetOrCreateRecord(link, lhID, "resolve", nil, { winnerName = PlayerName() })
+      local wasFinal = (rec.resolved == true and rec.resolvedByLootItem ~= true)
       rec.winner = PlayerName()
       rec.winnerIsMe = true
       rec.winnerRoll = rec.myRoll or rec.winnerRoll
       rec.winnerChoice = rec.myChoice or rec.winnerChoice
       SyncWinnerFromRolls(rec)
-      return finishResolved(rec)
+      return finishResolved(rec, wasFinal)
     end
   end
 
@@ -1655,11 +1719,13 @@ local function IngestChatMessage(text, lineID)
   if a then
     local link, _, name = ExtractRollArgs(a)
     if link and name then
-      local rec = GetOrCreateRecord(link, lhID, "resolve")
-      rec.winner = IsMe(name) and PlayerName() or name
+      local winName = IsMe(name) and PlayerName() or name
+      local rec = GetOrCreateRecord(link, lhID, "resolve", nil, { winnerName = winName })
+      local wasFinal = (rec.resolved == true and rec.resolvedByLootItem ~= true)
+      rec.winner = winName
       rec.winnerIsMe = IsMe(name)
       SyncWinnerFromRolls(rec)
-      return finishResolved(rec)
+      return finishResolved(rec, wasFinal)
     end
   end
 
@@ -1668,11 +1734,10 @@ local function IngestChatMessage(text, lineID)
   if a then
     local link = ExtractRollArgs(a)
     if link then
-      local rec = GetOrCreateRecord(link, lhID, false)
+      local rec = GetOrCreateRecord(link, lhID, "resolve", nil, { allPassed = true })
+      local wasFinal = (rec.resolved == true and rec.resolvedByLootItem ~= true)
       rec.allPassed = true
-      rec.resolved = true
-      rec.resolvedAt = Clock()
-      return finish("replace", rec)
+      return finishResolved(rec, wasFinal)
     end
   end
 
@@ -1680,7 +1745,7 @@ local function IngestChatMessage(text, lineID)
   local function handleRolled(kind, args)
     local link, num, name = ExtractRollArgs(args)
     if not link or not name then return nil end
-    local rec = GetOrCreateRecord(link, lhID, true, name)
+    local rec = GetOrCreateRecord(link, lhID, true, name, { rollNum = num })
     UpsertRoll(rec, name, kind, num)
     if not IsMe(name) then
       ForwardLiveVote(link, rec.rollID, lhID, name, kind, num)
@@ -1724,7 +1789,7 @@ local function IngestChatMessage(text, lineID)
   local function handleSelfSelection(kind, args)
     local link = ExtractRollArgs(args)
     if not link then return nil end
-    local rec = GetOrCreateRecord(link, lhID, false)
+    local rec = GetOrCreateRecord(link, lhID, false, PlayerName(), { isSelection = true, choice = kind })
     UpsertRoll(rec, PlayerName(), kind, nil, true)
     return finish("suppress", rec)
   end
@@ -1748,7 +1813,9 @@ local function IngestChatMessage(text, lineID)
   if a then
     local link, _, name = ExtractRollArgs(a)
     if link then
-      local rec = GetOrCreateRecord(link, lhID, false)
+      local who = (not name or IsMe(name)) and PlayerName() or name
+      local ch = (not name or IsMe(name)) and "autopass" or "pass"
+      local rec = GetOrCreateRecord(link, lhID, false, who, { isSelection = true, choice = ch })
       if not name or IsMe(name) then
         UpsertRoll(rec, PlayerName(), "autopass", nil, true)
       else
@@ -1762,7 +1829,7 @@ local function IngestChatMessage(text, lineID)
   local function handleOtherSelection(kind, args)
     local link, _, name = ExtractRollArgs(args)
     if not link or not name then return nil end
-    local rec = GetOrCreateRecord(link, lhID, false)
+    local rec = GetOrCreateRecord(link, lhID, false, name, { isSelection = true, choice = kind })
     UpsertRoll(rec, name, kind)
     if not IsMe(name) then
       ForwardLiveVote(link, rec.rollID, lhID, name, kind)
@@ -1789,7 +1856,8 @@ local function IngestChatMessage(text, lineID)
   if lhID and text:find("|Hitem:", 1, true) then
     local fLink, fNum, fWho, fChoice, fIsMe = MatchFallbackWon(text)
     if fLink and fWho then
-      local rec = GetOrCreateRecord(fLink, lhID, "resolve")
+      local rec = GetOrCreateRecord(fLink, lhID, "resolve", nil, { winnerName = fWho, winnerRoll = fNum })
+      local wasFinal = (rec.resolved == true and rec.resolvedByLootItem ~= true)
       if fChoice or fNum then
         UpsertRoll(rec, fWho, fChoice, fNum, fIsMe)
       end
@@ -1798,7 +1866,7 @@ local function IngestChatMessage(text, lineID)
       if fNum then rec.winnerRoll = fNum end
       if fChoice then rec.winnerChoice = fChoice end
       SyncWinnerFromRolls(rec)
-      return finishResolved(rec)
+      return finishResolved(rec, wasFinal)
     end
     local bareLink = ExtractBareItemLink(text)
     if bareLink then
@@ -2021,6 +2089,17 @@ Helper.Feature(function()
       end
     end
     if type(link) == "string" and link ~= "" then
+      local lk, lid = ItemKeyOf(link), ItemIDOf(link)
+      local nowClk = Clock()
+      for i = #records, 1, -1 do
+        local rec = records[i]
+        if rec and rec.rollID == nil and not rec.resolved
+            and (nowClk - (rec.createdAt or 0)) <= 15 and LinkMatchesRecord(rec, lk, lid) then
+          rec.rollID = id
+          recordsByRollID[id] = rec
+          return
+        end
+      end
       CreateRecord(link, nil, id)
     end
   end)
@@ -2060,9 +2139,22 @@ Helper.Feature(function()
     if not (ok and type(info) == "table") then return end
     local link = Plain(info.itemHyperlink)
     if type(link) ~= "string" or link == "" then return end
-    local dropKey = (enc ~= nil or llk ~= nil or Plain(info.lootListID) ~= nil)
-      and (tostring(enc or "") .. ":" .. tostring(llk or Plain(info.lootListID) or "")) or nil
-    local rec = FindRecord(link, nil, "resolve", nil, dropKey) or FindRecord(link, nil, "recent", nil, dropKey)
+    local keyPart = llk
+    if keyPart == nil then
+      keyPart = Plain(info.lootListKey)
+      if keyPart == nil then keyPart = Plain(info.lootListID) end
+    end
+    local dropKey = (enc ~= nil or keyPart ~= nil)
+      and (tostring(enc or "") .. ":" .. tostring(keyPart or "")) or nil
+    local infoAllPassed = Plain(info.allPassed) == true
+    local infoWName, infoWRoll
+    if type(info.winner) == "table" then
+      local wSelf = Plain(info.winner.isSelf) == true
+      infoWName = wSelf and PlayerName() or Plain(info.winner.playerName)
+      infoWRoll = tonumber(Plain(info.winner.roll))
+    end
+    local extra = (infoWName or infoAllPassed) and { winnerName = infoWName, winnerRoll = infoWRoll, allPassed = infoAllPassed } or nil
+    local rec = FindRecord(link, nil, "resolve", nil, dropKey, extra) or FindRecord(link, nil, "recent", nil, dropKey, extra)
     if rec and dropKey and not rec.dropKey then
       rec.dropKey = dropKey
       recordsByDropKey[dropKey] = rec
