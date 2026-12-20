@@ -29,6 +29,7 @@ local function Read(func, ...)
   if type(func) ~= "function" then return nil end
   local ok, value = pcall(func, ...)
   if ok then return Plain(value) end
+  return nil
 end
 
 local function IsEditMode(frame)
@@ -112,13 +113,11 @@ local function RevealLootWindow()
     return
   end
   localSuppressed = false
-  if LootFrame and not (LootFrame.IsForbidden and LootFrame:IsForbidden()) and not IsEditMode(LootFrame) then
+  if LootFrame and not (LootFrame.IsForbidden and Read(LootFrame.IsForbidden, LootFrame) == true) then
     StopAnim(LootFrame.HideAnim)
     StopAnim(LootFrame.ShowAnim)
-    LootFrame:SetAlpha(1)
-    if type(LootFrame.EnableMouse) == "function" then
-      pcall(LootFrame.EnableMouse, LootFrame, true)
-    end
+    if type(LootFrame.SetAlpha) == "function" then pcall(LootFrame.SetAlpha, LootFrame, 1) end
+    if type(LootFrame.EnableMouse) == "function" then pcall(LootFrame.EnableMouse, LootFrame, true) end
   end
 end
 
@@ -287,16 +286,18 @@ local function PlanLootSlots(count)
   local anyBlocked = false
 
   for slot = count, 1, -1 do
-    local detail = ReadSlotDetails(slot)
-    if detail then
-      if detail.locked then
-        anyBlocked = true
-        plan[slot] = false
-      elseif detail.freeLoot then
-        plan[slot] = true
-      else
-        plan[slot] = true
-        itemOrder[#itemOrder + 1] = detail
+    if not attempted[slot] then
+      local detail = ReadSlotDetails(slot)
+      if detail then
+        if detail.locked then
+          anyBlocked = true
+          plan[slot] = false
+        elseif detail.freeLoot then
+          plan[slot] = true
+        else
+          plan[slot] = true
+          itemOrder[#itemOrder + 1] = detail
+        end
       end
     end
   end
@@ -442,6 +443,7 @@ local function PlanLootSlots(count)
 end
 
 local sessionAutoLoot = false
+local sessionDeclined = false
 
 local function Sweep(eventAutoLoot)
   if not settings or not settings.enabled then
@@ -457,7 +459,12 @@ local function Sweep(eventAutoLoot)
     RevealLootWindow()
     return
   end
+  if sessionDeclined then
+    ReleaseLootWindow()
+    return
+  end
   if not FastLoot.ShouldAutoLoot(eventAutoLoot) then
+    sessionDeclined = true
     ReleaseLootWindow()
     return
   end
@@ -486,6 +493,7 @@ local function Sweep(eventAutoLoot)
     end
   end
 
+  if not sessionActive or sessionToken ~= token then return end
   if blocked then
     RevealLootWindow()
   elseif settings.hideWindow ~= false then
@@ -551,6 +559,7 @@ Helper.Feature(function()
   local function ResetSession()
     sessionActive = false
     sessionAutoLoot = false
+    sessionDeclined = false
     blocked = false
     for k in pairs(attempted) do attempted[k] = nil end
     sessionToken = sessionToken + 1
@@ -577,8 +586,12 @@ Helper.Feature(function()
       Helper.Print("Fast loot when WoW Auto Loot is off: " .. (settings.always and "on." or "off."))
       return
     end
-    Helper.Toggle(settings, first, "Fast loot")
-    FastLoot.Apply()
+    if first == "" or first == "on" or first == "off" then
+      Helper.Toggle(settings, first, "Fast loot")
+      FastLoot.Apply()
+    else
+      Helper.Print("Usage: /rtw loot [on|off|hide|always]")
+    end
   end
 
   Helper.commands.loot = command

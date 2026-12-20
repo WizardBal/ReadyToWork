@@ -42,7 +42,9 @@ end
 
 -- 12345 -> "1g 23s 45c", with coin icons where the game can draw them.
 function Helper.Money(copper)
-  copper = math.max(0, math.floor((copper or 0) + 0.5))
+  local n = tonumber(copper)
+  if not n or n ~= n or n == math.huge or n == -math.huge then n = 0 end
+  copper = math.max(0, math.floor(n + 0.5))
   if type(GetMoneyString) == "function" then
     local ok, text = pcall(GetMoneyString, copper, true)
     if ok and type(text) == "string" and text ~= "" then
@@ -59,6 +61,7 @@ end
 
 -- "5s", "50c", "1g 20s" or a plain number of copper -> copper, or nil.
 function Helper.ParseMoney(text)
+  if issecretvalue and issecretvalue(text) then return nil end
   text = tostring(text or ""):lower():gsub("%s+", "")
   if text:match("^%d+$") then
     return tonumber(text)
@@ -76,7 +79,9 @@ end
 
 -- 151 -> "2:31"
 function Helper.Clock(seconds)
-  seconds = math.max(0, math.floor((seconds or 0) + 0.5))
+  local n = tonumber(seconds)
+  if not n or n ~= n or n == math.huge or n == -math.huge then n = 0 end
+  seconds = math.max(0, math.floor(n + 0.5))
   return ("%d:%02d"):format(math.floor(seconds / 60), seconds % 60)
 end
 
@@ -93,6 +98,7 @@ end
 -- Free slots in the ordinary bags: not the reagent bag (it only takes reagents, so its room doesn't help with
 -- loot or junk) and not quivers or other special bags.
 function Helper.FreeSlots()
+  if not (C_Container and type(C_Container.GetContainerNumFreeSlots) == "function") then return 0 end
   local reagentBag = Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag or 5
   local free = 0
   for _, bag in ipairs(Helper.Bags()) do
@@ -150,7 +156,11 @@ function Helper.ItemLinkKey(link)
 end
 
 function Helper.CursorBagItem()
-  local kind, itemID, link = GetCursorInfo()
+  if type(GetCursorInfo) ~= "function" then return end
+  local ok, kind, itemID, link = pcall(GetCursorInfo)
+  if not ok or (issecretvalue and (issecretvalue(kind) or issecretvalue(itemID) or issecretvalue(link))) then
+    return
+  end
   if kind ~= "item" or type(itemID) ~= "number" or itemID <= 0
       or not (C_Cursor and C_Cursor.GetCursorItem) then
     return
@@ -174,13 +184,18 @@ function Helper.BagItemGUID(bag, slot)
 end
 
 function Helper.CountBagItem(itemID, guid)
+  if not (C_Container and type(C_Container.GetContainerNumSlots) == "function"
+      and type(C_Container.GetContainerItemInfo) == "function") then
+    return 0, 0
+  end
   local count, sameStack = 0, 0
   for _, bag in ipairs(Helper.Bags()) do
     for slot = 1, C_Container.GetContainerNumSlots(bag) or 0 do
       local info = C_Container.GetContainerItemInfo(bag, slot)
       if info and info.itemID == itemID then
-        count = count + info.stackCount
-        if guid and Helper.BagItemGUID(bag, slot) == guid then sameStack = info.stackCount end
+        local stack = tonumber(info.stackCount) or 1
+        count = count + stack
+        if guid and Helper.BagItemGUID(bag, slot) == guid then sameStack = stack end
       end
     end
   end
@@ -194,8 +209,12 @@ function Helper.SellPrice(link)
   if not getInfo or not link then
     return nil
   end
+  if issecretvalue and issecretvalue(link) then return nil end
   local ok, name, _, _, _, _, _, _, _, _, _, price = pcall(getInfo, link)
-  if not ok or name == nil then
+  if not ok or name == nil or (issecretvalue and issecretvalue(name)) then
+    return nil
+  end
+  if (issecretvalue and issecretvalue(price)) or (canaccessvalue and not canaccessvalue(price)) then
     return nil
   end
   return tonumber(price) or 0
@@ -620,7 +639,7 @@ function Helper.Characters.List()
     if key ~= current and type(info) == "table" then
       list[#list + 1] = {
         key = key,
-        name = info.name,
+        name = ReadableText(info.name) and info.name or nil,
         realm = info.realm,
         faction = info.faction,
         class = info.class,
@@ -631,7 +650,7 @@ function Helper.Characters.List()
     end
   end
   table.sort(list, function(a, b)
-    local al, bl = (a.name or a.key):lower(), (b.name or b.key):lower()
+    local al, bl = tostring(a.name or a.key):lower(), tostring(b.name or b.key):lower()
     if al ~= bl then return al < bl end
     return tostring(a.key) < tostring(b.key)
   end)
@@ -761,8 +780,12 @@ function Helper.PrepareSaved(saved)
   return saved, saved
 end
 
+local addonLoaded, started
+
 Helper.On("ADDON_LOADED", function(name)
   if name == ADDON then
+    if addonLoaded then return end
+    addonLoaded = true
     local db, saved = Helper.PrepareSaved(ReadyToWorkDB)
     ReadyToWorkDB = saved
     Helper.saved = db
@@ -771,9 +794,10 @@ Helper.On("ADDON_LOADED", function(name)
 end)
 
 Helper.On("PLAYER_LOGIN", function()
+  if started then return end
   if not Helper.saved then
     if Helper.savedTooNew then
-      Helper.Print(("Your saved settings come from a newer ReadyToWork (saved-data version %d; this one reads up to %d), so ReadyToWork stays off and leaves them untouched. Install the newer version again."):format(Helper.savedTooNew, Helper.SCHEMA))
+      Helper.Print(("Your saved settings come from a newer ReadyToWork (saved-data version %s; this one reads up to %d), so ReadyToWork stays off and leaves them untouched. Install the newer version again."):format(tostring(Helper.savedTooNew), Helper.SCHEMA))
     end
     return
   end
@@ -785,6 +809,7 @@ Helper.On("PLAYER_LOGIN", function()
     Helper.saved, Helper.db, Helper.charKey = nil, nil, nil
     return
   end
+  started = true
   Helper.BindCharacter(Helper.saved)
   for _, start in ipairs(starters) do
     Call(start)
@@ -812,12 +837,12 @@ local function FindCharacter(query)
   local needle = (query or ""):lower():match("^%s*(.-)%s*$")
   if needle == "" then return nil, list end
   for _, entry in ipairs(list) do
-    if (entry.name and entry.name:lower() == needle) or entry.key:lower() == needle then
+    if (entry.name and tostring(entry.name):lower() == needle) or tostring(entry.key):lower() == needle then
       return entry, list
     end
   end
   for _, entry in ipairs(list) do
-    if (entry.name and entry.name:lower():sub(1, #needle) == needle) or entry.label:lower():find(needle, 1, true) then
+    if (entry.name and tostring(entry.name):lower():sub(1, #needle) == needle) or tostring(entry.label or ""):lower():find(needle, 1, true) then
       return entry, list
     end
   end

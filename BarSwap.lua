@@ -71,7 +71,11 @@ local function BuildBox()
     box.Input = W.Input(box, nil, "Profile name...")
     if box.Input.searchIcon then box.Input.searchIcon:Hide() end
     box.Input:SetTextInsets(10, 24, 0, 0)
-    if box.Input.hint then box.Input.hint:SetPoint("LEFT", 10, 0) end
+    if box.Input.hint then
+      box.Input.hint:ClearAllPoints()
+      box.Input.hint:SetPoint("LEFT", 10, 0)
+      box.Input.hint:SetPoint("RIGHT", -10, 0)
+    end
     box.Input:SetSize(284, 28)
     box.Input:SetPoint("TOP", box.Title, "BOTTOM", 0, -12)
     box.Input:SetMaxLetters(Bars.NAME_LIMIT)
@@ -668,6 +672,7 @@ local function ShowButtonTooltip(self)
 end
 
 local function BuildButton()
+  if button then return end
   local W = Helper.Widgets
   button = CreateFrame("Button", "ReadyToWorkBarProfilesButton", UIParent)
   button:SetFrameStrata("MEDIUM")

@@ -365,7 +365,7 @@ local function InspectCorpseLines(lines)
   local bossWord = _G and Plain(_G.BOSS)
   local bossToken = type(bossWord) == "string" and bossWord ~= "" and ("(" .. CleanText(bossWord) .. ")") or nil
   local unitLevelType = Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.UnitLevel
-  local skullPat = LevelPattern():gsub("%%(%d%+%)", "%%?%%?")
+  local skullPat = LevelPattern():gsub("%(%%d%+%)", "%%?%%?")
   for _, line in ipairs(lines) do
     local clean = CleanText(Text(line))
     if clean and clean ~= "" then
@@ -492,6 +492,11 @@ local function DetectCursorGatherKind(unit)
   return CursorKindFromAsset(rawTex, rawPath, rawID, rawAtlas)
 end
 
+local function ResolveLineIndex(line, i)
+  local idx = Readable(line) and type(line) == "table" and Plain(line.lineIndex) or nil
+  return (type(idx) == "number" and idx > 0) and idx or i
+end
+
 local function DetectSecretCorpseGather(lines, tooltip, unit)
   if not HasSecretUnitName(lines) then return nil end
   local cursorKind = DetectCursorGatherKind(unit)
@@ -506,7 +511,7 @@ local function DetectSecretCorpseGather(lines, tooltip, unit)
     local line = lines[i]
     if Readable(line) and type(line) == "table" and IsSecret(line.leftText)
       and Plain(line.type) == errorLineType then
-      return "red", false, cursorKind
+      return "red", false, cursorKind, line, ResolveLineIndex(line, i)
     end
   end
   local hasDeadLine = false
@@ -539,7 +544,7 @@ local function DetectSecretCorpseGather(lines, tooltip, unit)
         local r, g, b = CandidateRGB(line, i)
         local band, isAmbiguous = GatherBandFromRGB(r, g, b, true, true)
         if band then
-          return band, isAmbiguous, cursorKind
+          return band, isAmbiguous, cursorKind, line, ResolveLineIndex(line, i)
         end
       end
     end
@@ -560,7 +565,7 @@ local function DetectSecretCorpseGather(lines, tooltip, unit)
       local r, g, b = CandidateRGB(line, i)
       local band = GatherBandFromRGB(r, g, b, false, false)
       if band and not (hasDeadLine and band == "green") then
-        return band, false, cursorKind
+        return band, false, cursorKind, line, ResolveLineIndex(line, i)
       end
     end
   end
@@ -602,13 +607,15 @@ local function IsSkinnableCreatureFallback(lines, extra)
     return false
   end
   if isSkinType(extra.creatureType) then return true end
-  for _, line in ipairs(lines) do
-    local clean = CleanText(Text(line))
+  local sawSkinLine = false
+  for i = 2, #lines do
+    local clean = CleanText(Text(lines[i]))
     if clean then
       if IsExcludedCreatureType(clean) then return false end
-      if isSkinType(clean) then return true end
+      if isSkinType(clean) then sawSkinLine = true end
     end
   end
+  if sawSkinLine then return true end
   local name = extra.unitName or (lines[1] and CleanCorpseTitle(Text(lines[1]))) or nil
   if type(name) == "string" and name ~= "" then
     local low = name:lower()
@@ -781,15 +788,14 @@ end
 -- The fishing line for the zone you're in, nil when the zone's skill isn't known.
 function Gather.FishingLine(rank, bonus, name)
   local data = Helper.GatherData
+  if not data then return nil end
   local liveZone = GetRealZoneText and Call(GetRealZoneText) or nil
   local liveSub = GetSubZoneText and Call(GetSubZoneText) or nil
   local zone, sub
-  if type(liveZone) == "string" then
+  if type(liveZone) == "string" and liveZone ~= "" then
     zone = liveZone
     sub = type(liveSub) == "string" and liveSub or ""
-    if zone ~= "" then
-      cachedZone, cachedSub = zone, sub
-    end
+    cachedZone, cachedSub = zone, sub
   else
     zone, sub = cachedZone, cachedSub
   end
@@ -981,7 +987,125 @@ local function EntryMatchesBand(entry, need, band)
   return false
 end
 
-local function FormatSecretCorpseLine(lines, level, extra, observedBand, isAmbiguous, resolvedKind)
+local NON_NFC_MARKER = "e\204\129" -- decomposed e + combining acute accent (non-NFC)
+
+local function CanMatchSecretLine()
+  return type(Enum) == "table"
+    and type(Enum.CollationStrength) == "table" and Enum.CollationStrength.Identical ~= nil
+    and type(Enum.NormalizationForm) == "table" and Enum.NormalizationForm.Nfc ~= nil
+    and type(C_Intl) == "table" and type(C_Intl.CompareStrings) == "function" and type(C_Intl.IsNormalized) == "function"
+    and type(C_StringUtil) == "table" and type(C_StringUtil.TruncateWhenZero) == "function" and type(C_StringUtil.WrapString) == "function"
+    and type(C_CurveUtil) == "table" and type(C_CurveUtil.EvaluateColorValueFromBoolean) == "function"
+end
+
+local function SecretMismatchMarker(secretText, publicText)
+  local comparison = C_Intl.CompareStrings(secretText, publicText, Enum.CollationStrength.Identical)
+  if not IsSecret(comparison) and type(comparison) ~= "number" then
+    error("Secret gather text comparison unavailable")
+  end
+  return C_StringUtil.WrapString(C_StringUtil.TruncateWhenZero(comparison), NON_NFC_MARKER, "")
+end
+
+local function SecretDisplayFragment(gate, text)
+  local token = C_StringUtil.TruncateWhenZero(gate)
+  -- Matching "1" completes a zero-width color escape; empty "" suppresses the entire fragment.
+  return C_StringUtil.WrapString(token, "|c0000000", "|r" .. text)
+end
+
+local function ColorHex(color)
+  local rgb = COLORS[color] or COLORS.grey
+  return ("|cff%02x%02x%02x"):format(
+    math.floor(rgb[1] * 255 + 0.5),
+    math.floor(rgb[2] * 255 + 0.5),
+    math.floor(rgb[3] * 255 + 0.5)
+  )
+end
+
+local function CorpseLineCandidates(kind)
+  local out, seen = {}, {}
+  local function add(s)
+    local c = type(s) == "string" and CleanText(s) or nil
+    if c and c ~= "" and not seen[c] then
+      seen[c] = true
+      out[#out + 1] = c
+    end
+  end
+  for _, pair in ipairs(CORPSE_LINES) do
+    if pair[2] == kind then
+      add(_G and Plain(_G[pair[1]]))
+    end
+  end
+  if kind == "skin" then add("Skinnable") end
+  local sname = SKILL_NAMES[kind]
+  if sname then
+    add("Requires " .. sname)
+    local reqFmt = _G and Plain(_G.ITEM_REQ_SKILL)
+    if type(reqFmt) == "string" and reqFmt:find("%%s") then
+      local ok, formatted = pcall(string.format, reqFmt, sname)
+      if ok then add(formatted) end
+    end
+  end
+  return out
+end
+
+local function BuildSecretInlineSuffix(kind, lines, level, extra, observedBand, rank, bonus, name)
+  if rank == nil and observedBand ~= "red" then return nil end
+  local need, isSkull, playerLevel = ResolveCorpseNeed(lines, level, extra)
+  if rank ~= nil and need ~= nil and not EntryMatchesBand({ rank = rank, bonus = bonus }, need, observedBand) then
+    return nil
+  end
+  local lineText, lineColor = FormatCorpseResult(kind, lines, level, extra, observedBand, rank, bonus, name)
+  if not lineText then return nil end
+  local body
+  if need then
+    body = (" (%d · %s)"):format(need, You(rank, bonus))
+  elseif isSkull and playerLevel and playerLevel > 0 then
+    local minNeed = Gather.CorpseNeed(playerLevel + 10)
+    body = minNeed and (" (%d+ · %s)"):format(minNeed, You(rank, bonus))
+      or (" (level unknown · %s)"):format(You(rank, bonus))
+  else
+    body = (" (level unknown · %s)"):format(You(rank, bonus))
+  end
+  return ColorHex(lineColor) .. body .. "|r", lineColor
+end
+
+local function MatchSecretCorpseLine(rawText, lines, level, extra, observedBand, isAmbiguous)
+  local allowedKinds = AllowedCorpseKindsForInstance()
+  local auto = settings and settings.mode == "auto"
+  local candidates = {}
+  for _, kind in ipairs(SECRET_CORPSE_KINDS) do
+    if not allowedKinds or allowedKinds[kind] then
+      local rank, bonus, name = Gather.Skill(kind)
+      if not ((auto and not rank) or (isAmbiguous and not rank)) then
+        local suffix = BuildSecretInlineSuffix(kind, lines, level, extra, observedBand, rank, bonus, name)
+        if suffix then
+          local labels = CorpseLineCandidates(kind)
+          if #labels > 0 then
+            candidates[#candidates + 1] = { labels = labels, suffix = suffix }
+          end
+        end
+      end
+    end
+  end
+  if #candidates == 0 then return nil end
+  local compareText = (type(C_StringUtil.StripHyperlinks) == "function")
+    and C_StringUtil.StripHyperlinks(rawText, false, false, false, false, false)
+    or rawText
+  local picked = ""
+  local suffix = ""
+  for _, item in ipairs(candidates) do
+    for _, pubText in ipairs(item.labels) do
+      local mark = SecretMismatchMarker(compareText, pubText)
+      local first = C_Intl.IsNormalized(picked .. mark, Enum.NormalizationForm.Nfc)
+      local gate = C_CurveUtil.EvaluateColorValueFromBoolean(first, 1, 0)
+      suffix = suffix .. SecretDisplayFragment(gate, item.suffix)
+      picked = picked .. C_StringUtil.WrapString(C_StringUtil.TruncateWhenZero(gate), NON_NFC_MARKER, "")
+    end
+  end
+  return rawText .. suffix, observedBand
+end
+
+local function FormatSecretCorpseLine(lines, level, extra, observedBand, isAmbiguous, resolvedKind, matchedLine, matchedLineIdx)
   if type(resolvedKind) == "string" and SKILL_IDS[resolvedKind] then
     local rank, bonus, name = Gather.Skill(resolvedKind)
     if not rank then
@@ -991,6 +1115,16 @@ local function FormatSecretCorpseLine(lines, level, extra, observedBand, isAmbig
       return nil
     end
     return FormatCorpseResult(resolvedKind, lines, level, extra, observedBand, rank, bonus, name)
+  end
+  if observedBand ~= nil and type(matchedLine) == "table" and IsSecret(matchedLine.leftText)
+    and type(matchedLineIdx) == "number" and matchedLineIdx > 0 and CanMatchSecretLine() then
+    local ok, inlineText, inlineColor = pcall(
+      MatchSecretCorpseLine, matchedLine.leftText, lines, level, extra, observedBand, isAmbiguous
+    )
+    if ok and inlineText ~= nil then
+      return inlineText, inlineColor, matchedLineIdx
+    end
+    return nil
   end
   local allowedKinds = AllowedCorpseKindsForInstance()
   local learned = {}
@@ -1038,6 +1172,10 @@ local function FormatSecretCorpseLine(lines, level, extra, observedBand, isAmbig
     return FilterLine(("Gather: level unknown · %s"):format(skillSummary), observedBand)
   end
   if #learned == 0 then return nil end
+  if need ~= nil and observedBand == "red" and #byBand == 0 then return nil end
+  if observedBand == "red" and not hasSkin and (not allowedKinds or allowedKinds.skin) then
+    return nil
+  end
   local matched = (#learned > 1 and #byBand > 0) and byBand or learned
   if #matched == 1 then
     local entry = matched[1]
@@ -1086,9 +1224,9 @@ function Gather.CorpseLine(lines, level, extra)
     end
   end
   if type(extra) == "table" and extra.isDeadNpc == true then
-    local observedBand, isAmbiguous, resolvedKind = DetectSecretCorpseGather(lines, extra.tooltip, extra.unit)
+    local observedBand, isAmbiguous, resolvedKind, matchedLine, matchedLineIdx = DetectSecretCorpseGather(lines, extra.tooltip, extra.unit)
     if observedBand or resolvedKind then
-      return FormatSecretCorpseLine(lines, level, extra, observedBand, isAmbiguous, resolvedKind)
+      return FormatSecretCorpseLine(lines, level, extra, observedBand, isAmbiguous, resolvedKind, matchedLine, matchedLineIdx)
     end
     if IsSkinnableCreatureFallback(lines, extra) then
       return FormatCorpseResult("skin", lines, level, extra, "red", nil, nil, nil)
@@ -1338,7 +1476,7 @@ Helper.Feature(function()
     local maxPlayerLevel = GetMaxPlayerLevel and Call(GetMaxPlayerLevel)
     local creatureType = unit and UnitCreatureType and Call(UnitCreatureType, unit)
     local unitName = unit and UnitName and Call(UnitName, unit)
-    local text, color = Gather.CorpseLine(lines, level, {
+    local text, color, inlineIdx = Gather.CorpseLine(lines, level, {
       isBoss = isBoss,
       isSkull = rawLevel == -1,
       playerLevel = playerLevel,
@@ -1349,9 +1487,23 @@ Helper.Feature(function()
       tooltip = tooltip,
       unit = unit,
     })
-    if text and not HasLine(tooltip, text) then
-      Add(tooltip, text, color)
-      return true
+    if text then
+      if type(inlineIdx) == "number" and inlineIdx > 0 then
+        local region = TooltipLeftRegion(tooltip, TooltipPrefix(tooltip), inlineIdx)
+        if region and type(region.SetText) == "function" then
+          local ok = pcall(region.SetText, region, text)
+          if ok then
+            if tooltip.IsShown and Call(tooltip.IsShown, tooltip) == true and tooltip.Show then
+              pcall(tooltip.Show, tooltip)
+            end
+            return true
+          end
+        end
+        return false
+      elseif not HasLine(tooltip, text) then
+        Add(tooltip, text, color)
+        return true
+      end
     end
     return false
   end
@@ -1585,7 +1737,7 @@ Helper.Feature(function()
           local moClass = UnitClassification and Call(UnitClassification, "mouseover") or nil
           local moBoss = moClass == "worldboss" or (UnitIsBossMob and Call(UnitIsBossMob, "mouseover") == true)
           local secBand, secAmb, secKind = DetectSecretCorpseGather(dlines, GameTooltip, "mouseover")
-          local resText, resColor = Gather.CorpseLine(dlines, moLevel, {
+          local resText, resColor, resInlineIdx = Gather.CorpseLine(dlines, moLevel, {
             isBoss = moBoss,
             isSkull = moLevel == -1,
             playerLevel = UnitLevel and Call(UnitLevel, "player") or nil,
@@ -1608,11 +1760,11 @@ Helper.Feature(function()
               end
             end
           end
-          Helper.Print(("Gather probe eval: secretBand=%s(amb=%s kind=%s) interact=%s loot=%s result=%s color=%s objResult=%s objColor=%s"):format(
+          Helper.Print(("Gather probe eval: secretBand=%s(amb=%s kind=%s) interact=%s loot=%s result=%s color=%s inlineIdx=%s objResult=%s objColor=%s"):format(
             tostring(secBand), tostring(secAmb), tostring(secKind),
             DescribeCall(UnitIsInteractable, "mouseover"),
             DescribeCall(UnitHasLootInteraction, "mouseover"),
-            DescribeVal(resText), tostring(resColor),
+            DescribeVal(resText), tostring(resColor), tostring(resInlineIdx),
             DescribeVal(objText), tostring(objColor)))
         end
       end

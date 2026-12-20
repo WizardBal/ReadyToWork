@@ -159,13 +159,14 @@ local ViewCache = {
   lastStatusTotal = nil,
 }
 local ClearGhostToasts, RenderGhostToasts, PushGhostToast, AnchorToastStack
-local EnsureUI, RenderAll, RenderVisibleCards, InvalidateData, InvalidateFilter, IsSourceStale
+local EnsureUI, RenderAll, RenderVisibleCards, EnsureKeyInView, RebuildViewCache, RenderChrome, InvalidateData, InvalidateFilter, IsSourceStale
 local AutoTuck = {
-  DELAY = 4.0,
+  DELAY = 2.5,
   POLL = 0.5,
   timer = nil,
   gen = 0,
   awaySince = nil,
+  clickRegistered = false,
 }
 local Slide = {
   OPEN_SEC = 0.18,
@@ -364,7 +365,48 @@ local function IsFrameMouseOver(f)
   return f ~= nil and f.IsShown and f:IsShown() == true and f.IsMouseOver and Read(f.IsMouseOver, f) == true
 end
 
+function AutoTuck.SetClickAway(active)
+  local want = (active == true) and drawer ~= nil
+  if want == AutoTuck.clickRegistered then return end
+  AutoTuck.clickRegistered = want
+  if not drawer then return end
+  if want then
+    if type(drawer.RegisterEvent) == "function" then
+      pcall(drawer.RegisterEvent, drawer, "GLOBAL_MOUSE_DOWN")
+    end
+  else
+    if type(drawer.UnregisterEvent) == "function" then
+      pcall(drawer.UnregisterEvent, drawer, "GLOBAL_MOUSE_DOWN")
+    end
+  end
+end
+
+function AutoTuck.OnGlobalMouseDown()
+  if tucked or not drawer or not drawer:IsShown() then
+    AutoTuck.SetClickAway(false)
+    return
+  end
+  if settings and settings.drawerPinned == true then
+    AutoTuck.SetClickAway(false)
+    return
+  end
+  if activeMenu ~= nil then return end
+  if anchor and (anchor.moving == true or anchor._dragging == true) then return end
+  if Helper.Unlock and ((type(Helper.Unlock.Active) == "function" and Helper.Unlock.Active() == true)
+      or (type(Helper.Unlock.Previewing) == "function" and Helper.Unlock.Previewing() == true)) then
+    return
+  end
+  if Helper.Frames and type(Helper.Frames.IsUnlocked) == "function" and Helper.Frames.IsUnlocked() == true then
+    return
+  end
+  if IsFrameMouseOver(drawer) or IsFrameMouseOver(sideHandle) or IsFrameMouseOver(edgeBar) or IsFrameMouseOver(anchor) then
+    return
+  end
+  Drawer.SetTucked(true)
+end
+
 function AutoTuck.Cancel()
+  AutoTuck.SetClickAway(false)
   AutoTuck.gen = AutoTuck.gen + 1
   AutoTuck.awaySince = nil
   if AutoTuck.timer and type(AutoTuck.timer.Cancel) == "function" then
@@ -381,6 +423,10 @@ function AutoTuck.IsBlocked()
     return true
   end
   if anchor and (anchor.moving == true or anchor._dragging == true) then return true end
+  if Helper.Unlock and ((type(Helper.Unlock.Active) == "function" and Helper.Unlock.Active() == true)
+      or (type(Helper.Unlock.Previewing) == "function" and Helper.Unlock.Previewing() == true)) then
+    return true
+  end
   if Helper.Frames and type(Helper.Frames.IsUnlocked) == "function" and Helper.Frames.IsUnlocked() == true then
     return true
   end
@@ -395,6 +441,7 @@ function AutoTuck.Arm(resetAway)
     AutoTuck.Cancel()
     return
   end
+  AutoTuck.SetClickAway(true)
   if resetAway then
     AutoTuck.awaySince = nil
   end
@@ -1222,12 +1269,16 @@ local function OpenCardMenu(owner, rec, fromToast)
     if owner and owner.canExpand then
       local isExp = expandedKeys[rec.key] == true
       root:CreateButton(isExp and "Collapse rolls" or "Expand rolls", function()
-        expandedKeys[rec.key] = not isExp
-        if not ViewCache.dataDirty and not ViewCache.filterDirty and not IsSourceStale() then
-          RenderVisibleCards()
-        else
-          Drawer.Refresh()
+        local willExpand = not isExp
+        expandedKeys[rec.key] = willExpand and true or nil
+        if ViewCache.dataDirty or ViewCache.filterDirty or IsSourceStale() then
+          RebuildViewCache()
+          RenderChrome()
         end
+        if willExpand then
+          EnsureKeyInView(rec.key)
+        end
+        RenderVisibleCards()
       end)
     end
   end)
@@ -1681,12 +1732,16 @@ local function EnsureCard(idx)
       return
     end
     if self.canExpand then
-      expandedKeys[rec.key] = (expandedKeys[rec.key] ~= true)
-      if not ViewCache.dataDirty and not ViewCache.filterDirty and not IsSourceStale() then
-        RenderVisibleCards()
-      else
-        Drawer.Refresh()
+      local willExpand = (expandedKeys[rec.key] ~= true)
+      expandedKeys[rec.key] = willExpand and true or nil
+      if ViewCache.dataDirty or ViewCache.filterDirty or IsSourceStale() then
+        RebuildViewCache()
+        RenderChrome()
       end
+      if willExpand then
+        EnsureKeyInView(rec.key)
+      end
+      RenderVisibleCards()
     end
   end)
 
@@ -1920,7 +1975,7 @@ IsSourceStale = function()
     or srcRecentLast ~= ViewCache.srcRecentLast
 end
 
-local function RebuildViewCache()
+RebuildViewCache = function()
   if ViewCache.dataDirty or IsSourceStale() then
     local all = BuildRunRecords()
     ViewCache.buildCount = ViewCache.buildCount + 1
@@ -1969,7 +2024,7 @@ local function RebuildViewCache()
   end
 end
 
-local function RenderChrome()
+RenderChrome = function()
   ApplyEdgeGeometry()
   ApplyHandleVisuals(ViewCache.totalAll, ViewCache.totalWon, ViewCache.totalNeed)
   if tucked then return end
@@ -1992,6 +2047,112 @@ local function RenderChrome()
   end
 end
 
+local function EstimateExpandedCardH(rec, maxListH)
+  if not rec then return CARD_BASE_H end
+  local Chat = Helper.LootRollChat
+  local maxDetailH = math.max(60, maxListH - CARD_BASE_H - 4)
+  if not (Chat and Chat.Constants and Chat.Constants.EXPAND_GROUPS) then
+    return CARD_BASE_H + 64
+  end
+  local buckets = GetDisplayData(rec)
+  if type(buckets) ~= "table" then
+    return CARD_BASE_H + 64
+  end
+  local maxCols = ColumnsForWidth(ClampWidth(settings and settings.drawerWidth))
+  local ry = 6
+  local bodyLimit = math.max(32, maxDetailH - 22)
+  local truncated = 0
+  local groups = Chat.Constants.EXPAND_GROUPS
+  for i = 1, #groups do
+    local g = groups[i]
+    local list = buckets[g.key]
+    if list and #list > 0 then
+      if g.key == "pass" and #list > PASS_SUMMARY_THRESHOLD then
+        if ry + DETAIL_HDR_H <= bodyLimit then
+          ry = ry + DETAIL_HDR_H + 2
+        else
+          truncated = truncated + #list
+        end
+      else
+        if ry + DETAIL_HDR_H + DETAIL_ROW_H > bodyLimit then
+          truncated = truncated + #list
+        else
+          ry = ry + DETAIL_HDR_H
+          local cols = math.max(1, math.min(maxCols, #list))
+          local rows = math.ceil(#list / cols)
+          local fitRows = math.floor((bodyLimit - ry) / DETAIL_ROW_H)
+          if fitRows < rows then
+            truncated = truncated + (#list - fitRows * cols)
+            ry = ry + math.max(0, fitRows) * DETAIL_ROW_H
+          else
+            ry = ry + rows * DETAIL_ROW_H
+          end
+          ry = ry + 4
+        end
+      end
+    end
+  end
+  if truncated > 0 and ry + 15 <= maxDetailH - 4 then
+    ry = ry + 16
+  end
+  local detailH = math.min(maxDetailH, math.max(22, ry + 4))
+  return CARD_BASE_H + detailH
+end
+
+local function ComputeMaxScroll(filtered, fCount, maxListH)
+  if fCount <= 1 then return 0 end
+  if next(expandedKeys) == nil then
+    local pageSize = math.min(MAX_POOL_CARDS, math.max(1, math.floor((maxListH + CARD_GAP) / (CARD_BASE_H + CARD_GAP))))
+    return math.max(0, fCount - pageSize)
+  end
+  local usedH = 0
+  local fit = 0
+  for i = fCount, 1, -1 do
+    local rec = filtered[i]
+    local h = (rec and expandedKeys[rec.key] == true) and EstimateExpandedCardH(rec, maxListH) or CARD_BASE_H
+    local nextH = (fit == 0) and h or (usedH + CARD_GAP + h)
+    if fit > 0 and (fit >= MAX_POOL_CARDS or nextH > maxListH) then
+      break
+    end
+    usedH = nextH
+    fit = fit + 1
+  end
+  return math.max(0, fCount - math.max(1, fit))
+end
+
+EnsureKeyInView = function(key)
+  if not key then return end
+  local filtered = ViewCache.filtered
+  local fCount = ViewCache.fCount
+  local targetIdx
+  for i = 1, fCount do
+    if filtered[i] and filtered[i].key == key then
+      targetIdx = i
+      break
+    end
+  end
+  if not targetIdx then return end
+  if targetIdx <= scrollOffset then
+    scrollOffset = targetIdx - 1
+    return
+  end
+  local maxListH = MAX_DRAWER_H - CHROME_H
+  while scrollOffset + 1 < targetIdx do
+    local usedH = 0
+    local slots = 0
+    for i = scrollOffset + 1, targetIdx do
+      local rec = filtered[i]
+      local h = (rec and expandedKeys[rec.key] == true) and EstimateExpandedCardH(rec, maxListH) or CARD_BASE_H
+      usedH = (slots == 0) and h or (usedH + CARD_GAP + h)
+      slots = slots + 1
+    end
+    if slots <= MAX_POOL_CARDS and usedH <= maxListH then
+      break
+    end
+    scrollOffset = scrollOffset + 1
+  end
+end
+
 RenderVisibleCards = function()
   if not (anchor and drawer) then return end
   if tucked then
@@ -2008,11 +2169,10 @@ RenderVisibleCards = function()
   local totalAll = ViewCache.totalAll
   local needle = ViewCache.needle
 
-  local maxScroll = math.max(0, fCount - 1)
+  local maxListH = MAX_DRAWER_H - CHROME_H
+  local maxScroll = ComputeMaxScroll(filtered, fCount, maxListH)
   if scrollOffset > maxScroll then scrollOffset = maxScroll end
   if scrollOffset < 0 then scrollOffset = 0 end
-
-  local maxListH = MAX_DRAWER_H - CHROME_H
   local yOff = 0
   local rendered = 0
   local Chat = Helper.LootRollChat
@@ -2455,6 +2615,11 @@ EnsureUI = function()
     AutoTuck.Cancel()
     if Slide.active then Slide.Stop(false) end
   end)
+  drawer:SetScript("OnEvent", function(_, event)
+    if event == "GLOBAL_MOUSE_DOWN" then
+      AutoTuck.OnGlobalMouseDown()
+    end
+  end)
   drawer:SetScript("OnEnter", function()
     AutoTuck.awaySince = nil
   end)
@@ -2510,8 +2675,8 @@ EnsureUI = function()
     pcall(GameTooltip.SetOwner, GameTooltip, self, TooltipAnchorForEdge(Drawer.GetEdge()))
     pcall(GameTooltip.SetText, GameTooltip, isPinned and "Pinned open" or "Pin open", 1, 1, 1)
     pcall(GameTooltip.AddLine, GameTooltip, isPinned
-      and "Click to unpin so the Loot Window auto-tucks 4s after your pointer leaves."
-      or "Keep the Loot Window open. When unpinned, it auto-tucks 4s after your pointer leaves.",
+      and "Click to unpin so the Loot Window closes on click-away or 2.5s after your pointer leaves."
+      or "Keep the Loot Window open. When unpinned, it closes on click-away or 2.5s after your pointer leaves.",
       0.78, 0.84, 0.90, true)
     pcall(GameTooltip.Show, GameTooltip)
   end)
@@ -2654,7 +2819,7 @@ EnsureUI = function()
       RebuildViewCache()
       RenderChrome()
     end
-    local maxScroll = math.max(0, ViewCache.fCount - 1)
+    local maxScroll = ComputeMaxScroll(ViewCache.filtered, ViewCache.fCount, MAX_DRAWER_H - CHROME_H)
     local nextOff = math.max(0, math.min(maxScroll, scrollOffset - (d > 0 and 1 or -1)))
     if nextOff == scrollOffset then return end
     scrollOffset = nextOff
@@ -3369,6 +3534,20 @@ function Drawer.OnLootEvent(isNewDrop, rawRec)
   displayCache = {}
   ViewCache.displayCacheCount = 0
   InvalidateData()
+  if not isNewDrop and #ghostToasts > 0 and type(rawRec) == "table" then
+    local norm = NormalizeRecord(rawRec, "toast", toastSeq + 1)
+    if norm then
+      for i = 1, #ghostToasts do
+        local ex = ghostToasts[i]
+        if SameDrop(ex.rec, norm) then
+          MergeDrop(ex.rec, norm)
+          displayCache[ex.rec.key] = nil
+          RenderGhostToasts()
+          break
+        end
+      end
+    end
+  end
   if isNewDrop then
     if demoRecords then
       demoRecords = nil
@@ -3453,7 +3632,11 @@ function Drawer.DismissGhostToasts()
 end
 
 function Drawer.TestGhostToast()
-  tucked = true
+  if Drawer.SetTucked then
+    Drawer.SetTucked(true, true)
+  else
+    tucked = true
+  end
   EnsureUI()
   if Helper.Frames and Helper.Frames.SetMovableActive and Drawer.IsEnabled() then
     Helper.Frames.SetMovableActive("lootRollDrawer", true)

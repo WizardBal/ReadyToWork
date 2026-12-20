@@ -134,9 +134,15 @@ local function Count(list)
   return n
 end
 
+local function FiniteNum(v, fallback)
+  local n = tonumber(v)
+  if not n or n ~= n or n == math.huge or n == -math.huge then return fallback end
+  return n
+end
+
 local function FlightClock(seconds)
   if Helper.Flight and Helper.Flight.TotalClock then return Helper.Flight.TotalClock(seconds) end
-  seconds = math.max(0, math.floor((seconds or 0) + 0.5))
+  seconds = math.max(0, math.floor(FiniteNum(seconds, 0) + 0.5))
   local hours = math.floor(seconds / 3600)
   local minutes = math.floor((seconds % 3600) / 60)
   return ("%02d:%02d:%02d"):format(hours, minutes, seconds % 60)
@@ -144,15 +150,17 @@ end
 
 local function VendorTotals(db)
   if Helper.Vendor and Helper.Vendor.TodayTotals then return Helper.Vendor.TodayTotals(db) end
+  if type(db) ~= "table" then return 0, 0, 0 end
   local today = type(date) == "function" and date("%Y-%m-%d") or "today"
   if type(db.today) == "table" and db.today.day == today then
-    return db.today.items or 0, db.today.copper or 0, db.today.repaired or 0
+    return FiniteNum(db.today.items, 0), FiniteNum(db.today.copper, 0), FiniteNum(db.today.repaired, 0)
   end
   local items, copper, repaired = 0, 0, 0
-  for _, entry in ipairs(db.log or {}) do
-    if type(entry) == "table" and entry.t and type(date) == "function" and date("%Y-%m-%d", entry.t) == today then
-      if entry.items then items, copper = items + entry.items, copper + (entry.copper or 0) end
-      if entry.repair then repaired = repaired + entry.repair end
+  for _, entry in ipairs(type(db.log) == "table" and db.log or {}) do
+    if type(entry) == "table" and type(entry.t) == "number" and entry.t == entry.t
+        and type(date) == "function" and date("%Y-%m-%d", entry.t) == today then
+      if entry.items then items, copper = items + FiniteNum(entry.items, 0), copper + FiniteNum(entry.copper, 0) end
+      if entry.repair then repaired = repaired + FiniteNum(entry.repair, 0) end
     end
   end
   return items, copper, repaired
@@ -183,7 +191,7 @@ end
 
 -- An action that runs one of the feature's /rtw words.
 local function Word(label, word, tip, extra)
-  local option = { type = "action", label = label, tip = tip, run = function(_, command) command(word) end }
+  local option = { type = "action", label = label, tip = tip, run = function(_, command) if command then command(word) end end }
   for k, v in pairs(extra or {}) do option[k] = v end
   return option
 end
@@ -349,8 +357,9 @@ Declare{
       return { ("Paused · %d waiting"):format(waiting), "Open your bags to resume" }
     end
     local labels = opener and opener.WhichLabels and opener.WhichLabels() or {}
-    return { ("Opens: %s"):format(labels[db.which] or db.which or "?"),
-      db.keepFree and db.keepFree > 0 and ("Keeps %d free slot%s"):format(db.keepFree, db.keepFree == 1 and "" or "s")
+    local keep = math.floor(FiniteNum(db and db.keepFree, 0))
+    return { ("Opens: %s"):format(labels[db and db.which] or tostring(db and db.which or "?")),
+      keep > 0 and ("Keeps %d free slot%s"):format(keep, keep == 1 and "" or "s")
         or "Opens even with full bags" }
   end,
   statusChips = function(db)
@@ -447,10 +456,11 @@ Declare{
       cautionNote = "Opens all unlocked containers including uncommon/rare lockboxes and bags unless skipped.",
       tip = "Which containers open by themselves: only clams, white and gray containers, or all of them.",
       choices = function()
-        local labels = Helper.Opener.WhichLabels()
+        local labels = Helper.Opener and Helper.Opener.WhichLabels and Helper.Opener.WhichLabels()
+          or { clams = "Clams only", common = "Clams & common", all = "All unlocked" }
         return { { "clams", labels.clams }, { "common", labels.common }, { "all", labels.all } }
       end,
-      set = function(value, _, command) command(value) end },
+      set = function(value, _, command) if command then command(value) end end },
     { type = "slider", key = "keepFree", label = "Keep free bag slots", min = 0, max = 10, cmd = "free", card = "selection",
       tip = "Opens containers only while at least this many bag slots are free, so the loot has room." },
     { type = "toggle", key = "chat", label = "Report in chat", cmd = "chat", card = "chat",
@@ -572,7 +582,7 @@ local function LootRollStats(db)
       end
     end
     local latest = (type(h.dungeon) == "string" and h.dungeon ~= "" and h.dungeon)
-      or (type(runs[1]) == "table" and runs[1].dungeon) or nil
+      or (type(runs[1]) == "table" and type(runs[1].dungeon) == "string" and runs[1].dungeon ~= "" and runs[1].dungeon) or nil
     return latest, #runs, total, won
   end
   local items = type(h.items) == "table" and h.items or {}
@@ -622,9 +632,10 @@ Declare{
   status = function(db)
     local dungeon, runCount, total = LootRollStats(db)
     local ruleCount = LootRollRuleCount(db)
-    local skin = db.highContrast and "High contrast" or "Modern"
+    local skin = (db and db.highContrast) and "High contrast" or "Modern"
+    local btnSize = math.floor(FiniteNum(db and db.buttonSize, 48))
     return {
-      ("%s · %dpx · %d %s"):format(skin, db.buttonSize or 48, ruleCount, ruleCount == 1 and "auto rule" or "auto rules"),
+      ("%s · %dpx · %d %s"):format(skin, btnSize, ruleCount, ruleCount == 1 and "auto rule" or "auto rules"),
       runCount > 0 and ("%d %s · %d %s"):format(runCount, runCount == 1 and "run" or "runs", total, total == 1 and "roll" or "rolls")
         or (dungeon and (dungeon .. ": 0 rolls") or "No dungeon or raid rolls yet"),
     }
@@ -803,7 +814,7 @@ Declare{
 }
 
 Declare{
-  key = "mailbox", title = "Mailbox", aliases = { "mail" }, command = "mail",
+  key = "mailbox", title = "Mailbox", aliases = { "mailbox" }, command = "mail",
   icon = "INV_Letter_15", group = "Bags & Vendors", section = true,
   description = "Collects gold & items safely, and adds an Alts & Recent picker to Send Mail.",
   rowTip = "Safe one-click Collect all / Gold only bar on your inbox plus an Alts & Recent dropdown on Send Mail. Never deletes letters or touches CoD/GM mail.",
@@ -821,11 +832,12 @@ Declare{
           or "No attachments waiting",
       }
     end
-    local keep = db.keepFree or 0
+    local keep = math.floor(FiniteNum(db and db.keepFree, 0))
+    local recentN = type(db and db.recent) == "table" and #db.recent or 0
     return {
       keep > 0 and ("Keeps %d free bag slot%s"):format(keep, keep == 1 and "" or "s")
         or "Collects until bags are full (gold always collected)",
-      ("%d recent recipient%s saved"):format(#(db.recent or {}), #(db.recent or {}) == 1 and "" or "s"),
+      ("%d recent recipient%s saved"):format(recentN, recentN == 1 and "" or "s"),
     }
   end,
   statusChips = function(db)
@@ -846,12 +858,14 @@ Declare{
         tone = sum.stacks > 0 and "accent" or "dim",
       }
     end
+    local keep = math.floor(FiniteNum(db and db.keepFree, 0))
+    local recentN = type(db and db.recent) == "table" and #db.recent or 0
     chips[#chips + 1] = {
       label = "Free-slot reserve",
-      value = (db.keepFree or 0) > 0 and tostring(db.keepFree) or "0 (none)",
+      value = keep > 0 and tostring(keep) or "0 (none)",
     }
     chips[#chips + 1] = { label = "Known alts", value = tostring(alts) }
-    chips[#chips + 1] = { label = "Recent", value = tostring(#(db.recent or {})) }
+    chips[#chips + 1] = { label = "Recent", value = tostring(recentN) }
     return chips
   end,
   strip = function()
@@ -881,7 +895,7 @@ Declare{
         tone = "gold",
         jumpers = function(db)
           local mail = Helper.Mailbox
-          local favN = (mail and mail.Favorites and #mail.Favorites()) or #(db.favorites or {})
+          local favN = (mail and mail.Favorites and #mail.Favorites()) or (type(db and db.favorites) == "table" and #db.favorites or 0)
           local altN = Helper.Characters and Helper.Characters.List and #Helper.Characters.List() or 0
           local recN = MailRecentCount(db)
           local openMgr = function(tab)
@@ -953,10 +967,12 @@ Declare{
   prefs = { "enabled", "mode", "freeSlots", "mageWater", "mageFood", "direction", "keep",
     "included", "click", "fanSize", "reportDestroyed" },
   status = function(db)
-    local line1 = db.mode == "pinned" and "Always visible (even with 0 junk)"
-      or (db.mode == "always" and "Shows whenever there is junk"
-      or ("Shows with %d or fewer bag slots free"):format(db.freeSlots or 2))
-    return { line1, ("%d protected · %d included by hand"):format(Count(db.keep), Count(db.included)) }
+    local mode = db and db.mode
+    local freeSlots = math.floor(FiniteNum(db and db.freeSlots, 2))
+    local line1 = mode == "pinned" and "Always visible (even with 0 junk)"
+      or (mode == "always" and "Shows whenever there is junk"
+      or ("Shows with %d or fewer bag slots free"):format(freeSlots))
+    return { line1, ("%d protected · %d included by hand"):format(Count(db and db.keep), Count(db and db.included)) }
   end,
   statusChips = function(db)
     return {
@@ -1231,15 +1247,15 @@ Declare{
     { type = "toggle", label = "Auto-update current spec profile", card = "sync",
       hint = "Saves bar edits into the loaded profile automatically",
       tip = "Writes your bar changes into the profile loaded on this spec as you make them.",
-      get = function() return Helper.BarLayouts.AutoUpdate() end,
-      set = function(value) Helper.BarLayouts.AutoUpdate(value) end },
+      get = function() return Helper.BarLayouts and Helper.BarLayouts.AutoUpdate and Helper.BarLayouts.AutoUpdate() == true or false end,
+      set = function(value) if Helper.BarLayouts and Helper.BarLayouts.AutoUpdate then Helper.BarLayouts.AutoUpdate(value) end end },
     { type = "toggle", key = "reportChat", label = "Report in chat", cmd = "chat", card = "sync",
       hint = "Logs profile loads, saves, renames, and undos",
       requires = MUTE_REQ, enabled = NotMuted,
       tip = "Says in chat when profiles are loaded, saved, updated, renamed, deleted, or undone." },
     { type = "action", label = "Save as new profile...", card = "sync", tip = "Saves your current bars under a new name.",
       when = function(_, ctx) return ctx.spec ~= nil end,
-      run = function() local _, ui = Bars(); ui.AskSaveNew() end },
+      run = function() local _, ui = Bars(); if ui and ui.AskSaveNew then ui.AskSaveNew() end end },
     -- Offered when the profile loaded on this spec has unsaved slot changes (e.g. while Auto-update is off).
     { type = "action", name = "Update", label = "Update", card = "sync", tip = "Updates this profile with the action slots you changed.",
       when = function(_, ctx)
@@ -1464,8 +1480,8 @@ Declare{
         kind = "card",
         tone = "emerald",
         badge = function(db)
-          local pos = db.placement == "left" and "Left" or db.placement == "right" and "Right" or "Above"
-          return ("%s · %dpx"):format(pos, db.size or 22)
+          local pos = (db and db.placement == "left") and "Left" or (db and db.placement == "right") and "Right" or "Above"
+          return ("%s · %dpx"):format(pos, math.floor(FiniteNum(db and db.size, 22)))
         end,
       },
     },
@@ -1500,7 +1516,7 @@ Declare{
     { type = "choice", key = "placement", label = "Icon position", card = "appearance", columns = 3, tip = "Where the quest icon sits beside a nameplate.",
       choices = { { "left", "Left" }, { "right", "Right" }, { "above", "Above" } } },
     { type = "action", label = "Preview icons", tip = "Shows your chosen quest icons for a moment.", card = "appearance",
-      run = function() Helper.QuestMarkers.preview() end },
+      run = function() if Helper.QuestMarkers and Helper.QuestMarkers.preview then Helper.QuestMarkers.preview() end end },
   },
   apply = function()
     if Helper.QuestMarkers and Helper.QuestMarkers.refresh then Helper.QuestMarkers.refresh() end
@@ -1899,7 +1915,9 @@ Declare{
         kind = "card",
         tone = "sky",
         badge = function(db)
-          return ((db.style or "fan"):gsub("^%l", string.upper)) .. " · " .. tostring(db.pageSize or 15) .. "/page"
+          local style = (type(db and db.style) == "string" and db.style ~= "") and db.style or "fan"
+          local ps = math.floor(FiniteNum(db and db.pageSize, 15))
+          return (style:gsub("^%l", string.upper)) .. " · " .. tostring(ps) .. "/page"
         end,
       },
     },
@@ -1916,7 +1934,7 @@ Declare{
     { type = "toggle", key = "autoClose", label = "Auto-close", card = "orb",
       hint = "Closes the fan shortly after your pointer leaves",
       tip = "Closes the fan shortly after the pointer leaves it.",
-      set = function(value, db, command) if db.autoClose ~= value then command("autoclose") end end },
+      set = function(value, db, command) if db and db.autoClose ~= value and command then command("autoclose") end end },
     Word("Rescan buttons", "scan", "Checks the minimap for newly created addon buttons.", { card = "orb" }),
     Word("Reset position", "reset", "Puts the minimap button back where it started on the minimap.", { name = "Reset fan position", card = "orb" }),
     { type = "custom", render = "fanEditor", card = "appearance", label = "Fan layout",

@@ -85,8 +85,10 @@ local function later()
 end
 
 local function positionLauncher()
-    if not safe(launcher) then return end
-    local a = math.rad(db.angle)
+    if not safe(launcher) or not db then return end
+    local deg = tonumber(db.angle)
+    if not deg or deg ~= deg or deg == math.huge or deg == -math.huge then deg = 180; db.angle = 180 end
+    local a = math.rad(deg)
     local x, y = math.cos(a), math.sin(a)
     local w, h = Minimap:GetWidth() / 2 + 6, Minimap:GetHeight() / 2 + 6
     if GetMinimapShape and GetMinimapShape() == "SQUARE" then
@@ -481,7 +483,12 @@ end
 
 local function attach(button, label)
     if not safe(button) or not button.IsObjectType or not button:IsObjectType("Button") then return end
-    if button == launcher or button == settingsBtn or isBlizzardFrame(button) or button:GetWidth() > 80 or button:GetHeight() > 80 then return end
+    if button == launcher or button == settingsBtn or isBlizzardFrame(button) then return end
+    local bw, bh = button.GetWidth and button:GetWidth(), button.GetHeight and button:GetHeight()
+    if (issecretvalue and (issecretvalue(bw) or issecretvalue(bh)))
+        or type(bw) ~= "number" or type(bh) ~= "number" or bw > 80 or bh > 80 then
+        return
+    end
     local name = button:GetName()
     local ignoreKey = name or label
     if ignoreKey and db and db.ignored and db.ignored[ignoreKey] then return end
@@ -541,17 +548,17 @@ scan = function()
             hookedLib = lib
         end
         for _, name in ipairs(lib:GetButtonList()) do
-            attach(lib:GetMinimapButton(name), name)
+            pcall(attach, lib:GetMinimapButton(name), name)
         end
     end
-    for name, label in pairs(known) do attach(_G[name], label) end
+    for name, label in pairs(known) do pcall(attach, _G[name], label) end
     -- Everything else: whatever addons have placed on the minimap themselves.
     for _, home in ipairs(homes()) do
         for _, child in ipairs({ home:GetChildren() }) do
             local ok, wanted = pcall(looksLikeLauncher, child)
             if ok and wanted then
                 local name = child:GetName()
-                attach(child, labelFor(child, name))
+                pcall(attach, child, labelFor(child, name))
             end
         end
     end
@@ -612,7 +619,7 @@ local function present()
         end
     end
     local ranks={}
-    for rank,key in ipairs(db.order) do ranks[key]=rank end
+    for rank,key in ipairs(type(db and db.order) == "table" and db.order or {}) do ranks[key]=rank end
     table.sort(visible,function(a,b)
       local x,y=ranks[a.name or a.label] or math.huge,ranks[b.name or b.label] or math.huge
       if x~=y then return x<y end
@@ -682,7 +689,7 @@ toggle = function(fromCommand)
     if #visible == 0 then
         if not fromCommand then
             if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(launcher) then GameTooltip:Hide() end
-            Helper.OpenSettings()
+            if Helper.OpenSettings then Helper.OpenSettings() end
             return
         end
         say(combat() and "No collected buttons are available. The fan will check for buttons after combat."
@@ -710,11 +717,20 @@ local function updateBadge()
     if syncDriverUpdate then syncDriverUpdate() end
 end
 
+local dragEdit
+
 local function stopDragging()
     if not dragging then return end
     dragging = false
     lastDrag = GetTime()
     if safe(launcher) then launcher:SetScript("OnUpdate", nil) end
+    if dragEdit and Helper.Store and Helper.Store.Finish then
+        local ed = dragEdit
+        dragEdit = nil
+        Helper.Store.Finish(ed)
+    else
+        dragEdit = nil
+    end
 end
 
 local function build()
@@ -854,7 +870,7 @@ local function build()
         if mouse == "RightButton" or IsShiftKeyDown() or not Active() then
             if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(launcher) then GameTooltip:Hide() end
             close(true)
-            Helper.OpenSettings()
+            if Helper.OpenSettings then Helper.OpenSettings() end
         else
             toggle()
         end
@@ -872,13 +888,19 @@ local function build()
         if not safe(self) or (buttonDb and buttonDb.locked) then return end
         close(true)
         dragging = true
+        if Helper.Store and Helper.Store.Begin then
+            dragEdit = Helper.Store.Begin("minimapFan", "Move minimap button")
+        end
         self:SetScript("OnUpdate", function()
             if not dragging or not safe(launcher) then return end
             local mx, my = Minimap:GetCenter()
             if not mx or not my then return end
             local x, y = GetCursorPosition()
             local scale = Minimap:GetEffectiveScale()
-            db.angle = math.deg(Fan.Atan2(y / scale - my, x / scale - mx)) % 360
+            if type(scale) ~= "number" or scale ~= scale or scale <= 0 then return end
+            local deg = math.deg(Fan.Atan2(y / scale - my, x / scale - mx)) % 360
+            if deg ~= deg or deg == math.huge or deg == -math.huge then return end
+            db.angle = deg
             positionLauncher()
         end)
     end)
@@ -921,7 +943,9 @@ local function worldClicked()
         return false
     end
     if GetMouseFoci then
-        local focus = GetMouseFoci()[1]
+        local foci = GetMouseFoci()
+        local focus = type(foci) == "table" and foci[1] or nil
+        if issecretvalue and issecretvalue(focus) then return false end
         return focus == nil or focus == WorldFrame
     end
     return GetMouseFocus and GetMouseFocus() == WorldFrame or false
@@ -1034,26 +1058,39 @@ local function fanCommand(message)
     elseif command == "ignore" then
         local wanted, found = argument:lower(), nil
         for _, entry in ipairs(entries) do
-            local name = entry.name
-            if entry.active and name and wanted ~= "" and (name:lower() == wanted or entry.label:lower() == wanted) then
+            local key = entry.name or entry.label
+            if entry.active and key and wanted ~= "" and (key:lower() == wanted or (entry.label and entry.label:lower() == wanted)) then
                 found = entry
             end
         end
         if found then
-            db.ignored[found.name] = true
-            close(true); refresh()
-            say(found.label .. (combat() and " will return to the minimap after combat." or " is excluded from the fan."))
+            local key = found.name or found.label
+            db.ignored[key] = true
+            close(true); refresh(); updateBadge()
+            say((found.label or key) .. (combat() and " will return to the minimap after combat." or " is excluded from the fan."))
         else
             say("No collected button is called '" .. argument .. "'. /minifan list shows the names.")
         end
     elseif command == "include" then
         local wanted, found = argument:lower(), nil
         for name in pairs(db.ignored) do
-            if name:lower() == wanted then found = name end
+            if name:lower() == wanted or (known[name] and known[name]:lower() == wanted) then
+                found = name
+                break
+            end
+        end
+        if not found then
+            for _, entry in ipairs(entries) do
+                local key = entry.name or entry.label
+                if key and db.ignored[key] and entry.label and entry.label:lower() == wanted then
+                    found = key
+                    break
+                end
+            end
         end
         if found then
             db.ignored[found] = nil
-            refresh()
+            refresh(); updateBadge()
             say(found .. " will be collected again.")
         else
             say("'" .. argument .. "' is not on the ignore list. /minifan list shows it.")
@@ -1073,6 +1110,7 @@ function Helper.RefreshLauncher()
     launcher:SetShown(buttonDb.enabled ~= false)
     if buttonDb.enabled == false then close(true) end
     later()
+    updateBadge()
 end
 
 -- Every button the fan has found, and those left on the minimap by choice: { key, label, ignored, active }.
@@ -1136,6 +1174,7 @@ function Helper.PruneIgnoredFanButtons()
 end
 
 function Helper.SetFanPage(requested)
+  if not db then return end
   page = Fan.PageRange(#visible, db.pageSize, requested)
   if ready and safeFan() then present() end
 end
@@ -1168,7 +1207,7 @@ function Helper.PlaceFanButton(key, targetKey)
   if not from or not to then return end
   table.insert(list, to, table.remove(list, from))
   local order, index = {}, 1
-  for _, saved in ipairs(db.order) do
+  for _, saved in ipairs(type(db and db.order) == "table" and db.order or {}) do
     if not activeKeys[saved] then
       order[#order + 1] = saved
     elseif list[index] then
@@ -1221,6 +1260,7 @@ Helper.Feature(function()
     if type(db.enabled) ~= "boolean" then db.enabled = true end
     if type(db.autoClose) ~= "boolean" then db.autoClose = true end
     if type(db.ignored) ~= "table" then db.ignored = {} end
+    if type(db.order) ~= "table" then db.order = {} end
     build()
     ready = true
     launcher:SetShown(buttonDb.enabled ~= false)

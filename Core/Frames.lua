@@ -47,6 +47,32 @@ local function Owner(key)
   end
 end
 
+local VALID_POINTS = {
+  TOPLEFT = true, TOP = true, TOPRIGHT = true,
+  LEFT = true, CENTER = true, RIGHT = true,
+  BOTTOMLEFT = true, BOTTOM = true, BOTTOMRIGHT = true,
+}
+
+local function Finite(v)
+  return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function ValidSavedPos(saved)
+  return type(saved) == "table"
+    and VALID_POINTS[saved[1]] == true
+    and VALID_POINTS[saved[2]] == true
+    and Finite(saved[3]) and Finite(saved[4])
+end
+
+local deferredStop = {}
+
+local function FrameLabel(key, spec)
+  if spec and type(spec.frames) == "table" and type(spec.frames[key]) == "string" and spec.frames[key] ~= "" then
+    return spec.frames[key]
+  end
+  return (spec and spec.title) or key
+end
+
 local function Place(key)
   local entry = registered[key]
   if not entry then return end
@@ -55,7 +81,7 @@ local function Place(key)
   local saved = Helper.db and type(Helper.db.positions) == "table" and Helper.db.positions[key]
   local default = entry.default
   target:ClearAllPoints()
-  if type(saved) == "table" and saved[1] then
+  if ValidSavedPos(saved) then
     target:SetPoint(saved[1], UIParent, saved[2], saved[3], saved[4])
   else
     target:SetPoint(default[1], UIParent, default[2], default[3], default[4])
@@ -92,6 +118,13 @@ function Helper.RestorePlacement(key)
 end
 
 Helper.On("PLAYER_REGEN_ENABLED", function()
+  for key in pairs(deferredStop) do
+    deferredStop[key] = nil
+    local entry = registered[key]
+    if entry and entry.frame and entry.frame.StopMovingOrSizing then
+      pcall(entry.frame.StopMovingOrSizing, entry.frame)
+    end
+  end
   for key in pairs(deferred) do
     deferred[key] = nil
     Place(key)
@@ -101,16 +134,19 @@ end)
 -- Saves a frame's place (and size), as an undoable edit when a feature owns it.
 function Frames.Save(key, point, relativePoint, x, y, scale)
   if not Helper.db then return end
+  if not VALID_POINTS[point] or not VALID_POINTS[relativePoint] or not Finite(x) or not Finite(y) then return end
+  if scale ~= nil and not Finite(scale) then return end
   if type(Helper.db.positions) ~= "table" then Helper.db.positions = {} end
   scaleAnchors[key] = nil
   local function save()
     local old = Helper.db.positions[key]
-    scale = scale or (type(old) == "table" and old[5]) or nil
-    Helper.db.positions[key] = { point, relativePoint, x, y, scale ~= 1 and scale or nil }
+    local sc = scale
+    if sc == nil and type(old) == "table" and Finite(old[5]) then sc = old[5] end
+    Helper.db.positions[key] = { point, relativePoint, x, y, (sc and sc ~= 1) and sc or nil }
   end
   local owner, spec = Owner(key)
   if owner and Helper.Store then
-    Helper.Store.Edit(owner, "Move " .. (spec.title or key), save)
+    Helper.Store.Edit(owner, "Move " .. FrameLabel(key, spec), save)
   else
     save()
   end
@@ -124,7 +160,7 @@ function Frames.Reset(key)
   local function reset() Helper.db.positions[key] = nil end
   local owner, spec = Owner(key)
   if owner and Helper.Store then
-    Helper.Store.Edit(owner, "Reset " .. (spec.title or key) .. " position", reset)
+    Helper.Store.Edit(owner, "Reset " .. FrameLabel(key, spec) .. " position", reset)
   else
     reset()
   end
@@ -137,6 +173,7 @@ end
 function Frames.SetScale(key, scale)
   local entry = registered[key]
   if not entry or not Helper.db then return end
+  if not Finite(scale) then return end
   if type(Helper.db.positions) ~= "table" then Helper.db.positions = {} end
   EnsureStoreHook()
   local oldScale = Frames.Scale(key)
@@ -144,34 +181,41 @@ function Frames.SetScale(key, scale)
   if scale == oldScale then return end
   local saved = Helper.db.positions[key]
   local anchor = scaleAnchors[key]
-  if not (anchor and anchor.lastSaved == saved) then
+  if not (anchor and anchor.lastSaved ~= nil and anchor.lastSaved == saved) then
     local point, relativePoint, x, y
-    if type(saved) == "table" and saved[1] then
+    if ValidSavedPos(saved) then
       point, relativePoint, x, y = saved[1], saved[2], saved[3], saved[4]
     else
       point, relativePoint, x, y = entry.default[1], entry.default[2], entry.default[3], entry.default[4]
     end
+    if not Finite(x) or not Finite(y) then return end
     anchor = {
-      saved = CopyPos(saved),
+      saved = ValidSavedPos(saved) and CopyPos(saved) or nil,
       point = point,
       relativePoint = relativePoint,
       x = x,
       y = y,
       scale = oldScale,
     }
-    scaleAnchors[key] = anchor
   end
   local nextSaved
   if scale == anchor.scale then
     nextSaved = CopyPos(anchor.saved)
   else
-    local w = entry.frame.GetWidth and entry.frame:GetWidth() or 0
-    local h = entry.frame.GetHeight and entry.frame:GetHeight() or 0
+    local okW, rw = pcall(function() return entry.frame.GetWidth and entry.frame:GetWidth() end)
+    local okH, rh = pcall(function() return entry.frame.GetHeight and entry.frame:GetHeight() end)
+    local w = (okW and not (issecretvalue and issecretvalue(rw)) and Finite(rw)) and rw or 0
+    local h = (okH and not (issecretvalue and issecretvalue(rh)) and Finite(rh)) and rh or 0
     local dx, dy = Frames.CenterOffset(anchor.point, w, h)
     local ratio = anchor.scale / scale
     local nx = (anchor.x + dx) * ratio - dx
     local ny = (anchor.y + dy) * ratio - dy
     nextSaved = { anchor.point, anchor.relativePoint, nx, ny, scale ~= 1 and scale or nil }
+  end
+  if nextSaved ~= nil then
+    scaleAnchors[key] = anchor
+  else
+    scaleAnchors[key] = nil
   end
   local function save()
     Helper.db.positions[key] = nextSaved
@@ -179,7 +223,7 @@ function Frames.SetScale(key, scale)
   end
   local owner, spec = Owner(key)
   if owner and Helper.Store then
-    Helper.Store.Edit(owner, "Resize " .. (spec.title or key), save, { coalesceKey = "resize:" .. key })
+    Helper.Store.Edit(owner, "Resize " .. FrameLabel(key, spec), save, { coalesceKey = "resize:" .. key })
   else
     save()
   end
@@ -207,6 +251,7 @@ function Frames.SetDefault(key, point, relativePoint, x, y)
   local entry = registered[key]
   if not entry then return end
   entry.default = { point, relativePoint, x, y }
+  scaleAnchors[key] = nil
 end
 
 function Frames.SetMovableActive(key, active)
@@ -279,42 +324,59 @@ function Helper.MakeMovable(target, key, needsAlt, ...)
         local point, _, relativePoint, x, y = self:GetPoint(1)
         if point then Frames.Save(key, point, relativePoint, x, y) end
       else
+        deferredStop[key] = true
         deferred[key] = true
       end
     end
   end)
   target.ResetPosition = function() Frames.Reset(key) end
+  target._rtwMovableEntry = entry
+  if title and target.EnableMouseWheel then target:EnableMouseWheel(false) end
   local hook = target.HookScript or target.SetScript
-  if hook then
-    hook(target, "OnHide", function(self)
-      entry.hovered = false
-      if self.moving then
-        self.moving = nil
-        if not (InCombat() and Protected(self)) then
-          pcall(self.StopMovingOrSizing, self)
-        end
-      end
-      if title then SyncWheel(entry) end
-    end)
-  end
-  if title then
-    if target.EnableMouseWheel then target:EnableMouseWheel(false) end
+  if not target._rtwMovableHooked then
+    target._rtwMovableHooked = true
     if hook then
-      hook(target, "OnEnter", function() entry.hovered = true; SyncWheel(entry) end)
-      hook(target, "OnLeave", function() entry.hovered = false; SyncWheel(entry) end)
-      hook(target, "OnMouseWheel", function(_, delta)
-        if type(IsAltKeyDown) ~= "function" or not IsAltKeyDown() then return end
-        if not Frames.CanChange(key) then return end
-        Frames.SetScale(key, Frames.Scale(key) + delta * 0.05)
+      hook(target, "OnHide", function(self)
+        local cur = self._rtwMovableEntry
+        if cur then cur.hovered = false end
+        if self.moving then
+          self.moving = nil
+          if not (InCombat() and Protected(self)) then
+            pcall(self.StopMovingOrSizing, self)
+          else
+            if cur then deferredStop[cur.key] = true; deferred[cur.key] = true end
+          end
+        end
+        if cur and cur.title then SyncWheel(cur) end
       end)
     end
-  end
-  -- (the destroy button and the swap button say how to move them in their own first-use tips)
-  if title and not OWN_HINTS[key] and target.HookScript then
-    target:HookScript("OnShow", function()
-      Frames.Hint(key, ("%s: %s to move it, Alt-scroll to resize it. /rtw unlock moves, resizes or resets any ReadyToWork frame.")
-        :format(title, needsAlt and "Alt-drag" or "drag"))
-    end)
+    if title and hook then
+      hook(target, "OnEnter", function(self)
+        local cur = self._rtwMovableEntry
+        if cur then cur.hovered = true; SyncWheel(cur) end
+      end)
+      hook(target, "OnLeave", function(self)
+        local cur = self._rtwMovableEntry
+        if cur then cur.hovered = false; SyncWheel(cur) end
+      end)
+      hook(target, "OnMouseWheel", function(self, delta)
+        local cur = self._rtwMovableEntry
+        if not cur or not cur.title then return end
+        if type(delta) ~= "number" or delta ~= delta or delta == 0 then return end
+        if type(IsAltKeyDown) ~= "function" or not IsAltKeyDown() then return end
+        if not Frames.CanChange(cur.key) then return end
+        Frames.SetScale(cur.key, Frames.Scale(cur.key) + delta * 0.05)
+      end)
+    end
+    -- (the destroy button and the swap button say how to move them in their own first-use tips)
+    if title and not OWN_HINTS[key] and target.HookScript then
+      target:HookScript("OnShow", function(self)
+        local cur = self._rtwMovableEntry
+        if not cur or not cur.title or OWN_HINTS[cur.key] then return end
+        Frames.Hint(cur.key, ("%s: %s to move it, Alt-scroll to resize it. /rtw unlock moves, resizes or resets any ReadyToWork frame.")
+          :format(cur.title, cur.needsAlt and "Alt-drag" or "drag"))
+      end)
+    end
   end
   Place(key)
 end

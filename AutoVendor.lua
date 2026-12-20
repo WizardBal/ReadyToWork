@@ -478,7 +478,8 @@ function Vendor.Repair(byClick)
     return false
   end
   ConfirmRepair(false)
-  if repairCheck then C_Timer.After(CONFIRM_DELAY, function() ConfirmRepair(true) end) end
+  local check = repairCheck
+  if check then C_Timer.After(CONFIRM_DELAY, function() if repairCheck == check then ConfirmRepair(true) end end) end
   return true
 end
 
@@ -519,12 +520,16 @@ local function ConfirmBuyback()
     local signature = BuybackSignature(index)
     still[signature] = (still[signature] or 0) + 1
   end
+  local gone = {}
+  for sig, beforeCount in pairs(check.before or {}) do
+    local diff = beforeCount - (still[sig] or 0)
+    if diff > 0 then gone[sig] = diff end
+  end
   local items, copper = 0, 0
   for _, row in ipairs(check.rows) do
     local signature = row.key .. "|" .. tostring(row.quantity) .. "|" .. tostring(row.cost)
-    if (still[signature] or 0) > 0 then
-      still[signature] = still[signature] - 1
-    else
+    if (gone[signature] or 0) > 0 then
+      gone[signature] = gone[signature] - 1
       items, copper = items + row.quantity, copper + row.cost
       local sold = lastSale and lastSale.rows[row.key]
       if sold then sold.count = math.max(0, sold.count - row.quantity) end
@@ -532,7 +537,7 @@ local function ConfirmBuyback()
   end
   local settings = Helper.db.vendor
   if items > 0 then
-    settings.lifetime = math.max(0, settings.lifetime - copper)
+    settings.lifetime = math.max(0, (settings.lifetime or 0) - copper)
     local bucket = TodayBucket(settings)
     bucket.items = math.max(0, (bucket.items or 0) - items)
     bucket.copper = math.max(0, (bucket.copper or 0) - copper)
@@ -562,7 +567,12 @@ function Vendor.BuyBack()
     Helper.Print(("Buying it all back costs %s, more than you have."):format(Helper.Money(total)))
     return false
   end
-  buybackCheck = { visit = generation, rows = rows }
+  local before = {}
+  for index = 1, GetNumBuybackItems() do
+    local signature = BuybackSignature(index)
+    before[signature] = (before[signature] or 0) + 1
+  end
+  buybackCheck = { visit = generation, rows = rows, before = before }
   -- (from the highest index down, so each buyback leaves the lower indexes where they were)
   for _, row in ipairs(rows) do
     if not pcall(BuybackItem, row.index) then break end
@@ -847,7 +857,7 @@ local function Finish(reason)
     local bucket = TodayBucket(vdb)
     bucket.items = (bucket.items or 0) + done.items
     bucket.copper = (bucket.copper or 0) + done.value
-    vdb.lifetime = vdb.lifetime + done.value
+    vdb.lifetime = (vdb.lifetime or 0) + done.value
     local reportSales = vdb.reportChat ~= nil and vdb.reportChat == true or (vdb.reportChat == nil and vdb.reportSales == true)
     if reportSales and not (Helper.ChatMuted and Helper.ChatMuted()) then
       Helper.Print(("Sold %d item%s for %s."):format(done.items, done.items == 1 and "" or "s", Helper.Money(done.value)))
@@ -939,10 +949,16 @@ local function Step()
       if item.itemID == session.onlyItemID then filtered[#filtered + 1] = item end
     end
     junk, loading = filtered, false
-  elseif session.allowIDs then
+  elseif session.onlyAllowIDs and session.allowIDs then
     local filtered = {}
     for _, item in ipairs(junk) do
-      if (not session.byClick and not addedThisVisit[item.itemID]) or session.allowIDs[item.itemID] then
+      if session.allowIDs[item.itemID] then filtered[#filtered + 1] = item end
+    end
+    junk = filtered
+  elseif session.allowIDs and not session.byClick then
+    local filtered = {}
+    for _, item in ipairs(junk) do
+      if not addedThisVisit[item.itemID] or session.allowIDs[item.itemID] then
         filtered[#filtered + 1] = item
       end
     end
@@ -1024,6 +1040,7 @@ function Vendor.SellItemNow(itemID)
     if session.onlyItemID and session.onlyItemID ~= itemID then
       session.allowIDs[session.onlyItemID] = true
       session.onlyItemID = nil
+      session.onlyAllowIDs = true
     end
     return true
   end
@@ -1181,12 +1198,12 @@ local function BagItemSnapshot()
     local numSlots = (C_Container and C_Container.GetContainerNumSlots and C_Container.GetContainerNumSlots(bag)) or 0
     for slot = 1, numSlots do
       local info = C_Container.GetContainerItemInfo(bag, slot)
-      if saleableChoice(info, bag, slot) then
-        local id = SafePlain(info.itemID)
-        local link = SafePlain(info.hyperlink)
-        local quality = SafePlain(info.quality)
-        local stack = SafePlain(info.stackCount) or 1
-        local icon = SafePlain(info.iconFileID)
+      local id = type(info) == "table" and SafePlain(info.itemID) or nil
+      local link = type(info) == "table" and SafePlain(info.hyperlink) or nil
+      local quality = type(info) == "table" and SafePlain(info.quality) or nil
+      local stack = type(info) == "table" and (SafePlain(info.stackCount) or 1) or 1
+      local icon = type(info) == "table" and SafePlain(info.iconFileID) or nil
+      if id and quality ~= nil and saleableChoice(info, bag, slot) then
         if id then
           local price = Helper.SellPrice and SafePlain(Helper.SellPrice(link or id)) or nil
           if price == nil or price > 0 then
@@ -1654,7 +1671,7 @@ local function EnsureItemsManager()
   closeBtn:SetScript("OnClick", function() win._explicitClose = true; win:Hide() end)
   win.closeBtn = closeBtn
 
-  win.title = (W and W.Font) and W.Font(win, "h1") or win:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  win.title = (W and W.Font) and W.Font(win, "brand") or win:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
   win.title:SetPoint("TOPLEFT", 56, -12)
   win.title:SetPoint("TOPRIGHT", -50, -12)
   win.title:SetHeight(18)
@@ -2083,7 +2100,13 @@ function Vendor.OpenItemsManager(mode)
   end
   local sw = _G.ReadyToWorkSettingsWindow
   win._openedOverSettings = (sw and sw:IsShown()) == true
-  itemsMode = (mode == "bags" or mode == "preview" or mode == "log") and mode or "list"
+  local nextMode = (mode == "bags" or mode == "preview" or mode == "log") and mode or "list"
+  if nextMode ~= itemsMode then
+    itemsPage = 1
+    itemsSearch = ""
+    if win.searchBox and win.searchBox.SetText then win.searchBox:SetText("") end
+  end
+  itemsMode = nextMode
   itemsLogFilter = "all"
   itemsConfirmClear = false
   win:SetFrameStrata(ITEMS_MANAGER_STRATA)
@@ -2237,7 +2260,7 @@ Helper.Feature(function()
         settings.repair = rest == "on" or (rest ~= "off" and not settings.repair)
         Helper.Print(settings.repair and "Repairing at vendors is on." or "Repairing at vendors is off.")
       end
-    else
+    elseif sub == "" or sub == "on" or sub == "off" then
       if not Helper.Toggle(settings, word, "Selling gray items at vendors is") then
         startup = startup + 1
         if session and not session.byClick then
@@ -2246,6 +2269,8 @@ Helper.Feature(function()
         end
         Vendor.UpdateButton()
       end
+    else
+      Helper.Print("Usage: /rtw vendor [on|off|now|manage|log|total|buyback|repair]")
     end
   end
   Helper.help[#Helper.help + 1] = "/rtw vendor [on|off|now|manage|log|total|buyback] - sell junk and included items when a vendor opens (hold Shift to skip once)"

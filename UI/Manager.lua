@@ -107,6 +107,7 @@ local function RegisterSpecial(name)
 end
 
 function Manager.StripFormatting(text)
+  if issecretvalue and issecretvalue(text) then return "" end
   if type(text) ~= "string" then return "" end
   local plain = text:match("|h%[(.-)%]|h") or text
   plain = plain:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
@@ -251,7 +252,8 @@ function Manager.Create(config)
           C_Timer.After(0, function()
             local sw = _G.ReadyToWorkSettingsWindow
             if keepOver and sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
-              if Helper.OpenSettings then Helper.OpenSettings() end
+              if Helper.ReopenSettings then Helper.ReopenSettings()
+              elseif Helper.OpenSettings then Helper.OpenSettings() end
             end
             self._openedOverSettings = keepOver
             self:Show()
@@ -268,7 +270,8 @@ function Manager.Create(config)
           C_Timer.After(0, function()
             local sw = _G.ReadyToWorkSettingsWindow
             if sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
-              if Helper.OpenSettings then Helper.OpenSettings() end
+              if Helper.ReopenSettings then Helper.ReopenSettings()
+              elseif Helper.OpenSettings then Helper.OpenSettings() end
             end
           end)
         end
@@ -303,7 +306,7 @@ function Manager.Create(config)
     closeBtn:SetScript("OnClick", function() win._explicitClose = true; win:Hide() end)
     win.closeBtn = closeBtn
 
-    win.title = (W and W.Font) and W.Font(win, "h1") or win:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    win.title = (W and W.Font) and W.Font(win, "brand") or win:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     win.title:SetPoint("TOPLEFT", 56, -12)
     win.title:SetPoint("TOPRIGHT", -50, -12)
     win.title:SetHeight(18)
@@ -339,6 +342,8 @@ function Manager.Create(config)
       pill.filterKey = f.key
       pill.baseLabel = f.label
       pill:SetScript("OnClick", function()
+        if win.searchBox and win.searchBox.ClearFocus then win.searchBox:ClearFocus() end
+        if win.addInput and win.addInput.ClearFocus then win.addInput:ClearFocus() end
         mgr.filter = f.key
         mgr.page = 1
         mgr.confirmClear = false
@@ -347,7 +352,7 @@ function Manager.Create(config)
       end)
       if pill.EnableMouseWheel then pill:EnableMouseWheel(true) end
       pill:SetScript("OnMouseWheel", function(_, delta)
-        if type(delta) ~= "number" or delta == 0 or #filters <= 1 then return end
+        if type(delta) ~= "number" or delta ~= delta or delta == 0 or #filters <= 1 then return end
         local curIdx = 1
         for k = 1, #filters do
           if filters[k].key == mgr.filter then curIdx = k; break end
@@ -773,8 +778,13 @@ function Manager.Create(config)
     local matches = {}
     for i = 1, #source do
       local rec = source[i]
-      local ok = (not config.matchesFilter or config.matchesFilter(rec, self.filter, self))
-        and (config.matchesSearch and config.matchesSearch(rec, needle, self) or Manager.MatchesSearch(rec, needle))
+      local searchOK
+      if config.matchesSearch then
+        searchOK = config.matchesSearch(rec, needle, self) == true
+      else
+        searchOK = Manager.MatchesSearch(rec, needle)
+      end
+      local ok = (not config.matchesFilter or config.matchesFilter(rec, self.filter, self)) and searchOK
       if ok then
         matches[#matches + 1] = rec
       end
@@ -908,6 +918,9 @@ function Manager.Create(config)
     if type(initialSearch) == "string" then
       self.search = initialSearch
       if win.searchBox and win.searchBox.SetText then win.searchBox:SetText(initialSearch) end
+    elseif initialSearch == nil and self.search ~= "" then
+      self.search = ""
+      if win.searchBox and win.searchBox.SetText then win.searchBox:SetText("") end
     end
     self.page = 1
     self.confirmClear = false

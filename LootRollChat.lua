@@ -83,6 +83,7 @@ local ROLL_TYPE_TO_CHOICE = {
   [1] = "need",
   [2] = "greed",
   [3] = "disenchant",
+  [4] = "transmog",
 }
 
 local settings
@@ -129,12 +130,14 @@ end
 
 local function Plain(value)
   if Readable(value) then return value end
+  return nil
 end
 
 local function Read(fn, ...)
   if type(fn) ~= "function" then return nil end
   local ok, v = pcall(fn, ...)
   if ok then return Plain(v) end
+  return nil
 end
 
 local function Clock()
@@ -997,6 +1000,7 @@ end
 
 local function MeasureTextPx(plainStr, chatFrame)
   if type(plainStr) ~= "string" or plainStr == "" then return 0 end
+  local maxW = math.max(48, math.ceil(#plainStr * 22) + 16)
   local fs = SyncMeasureFont(chatFrame)
   if fs and type(fs.SetText) == "function" then
     local ok = pcall(fs.SetText, fs, plainStr)
@@ -1004,11 +1008,13 @@ local function MeasureTextPx(plainStr, chatFrame)
       local w
       if type(fs.GetUnboundedStringWidth) == "function" then
         w = tonumber(Read(fs.GetUnboundedStringWidth, fs))
+        if not (w and w == w and w > 0 and w < math.huge and w <= maxW) then w = nil end
       end
-      if (not w or w <= 0) and type(fs.GetStringWidth) == "function" then
+      if not w and type(fs.GetStringWidth) == "function" then
         w = tonumber(Read(fs.GetStringWidth, fs))
+        if not (w and w == w and w > 0 and w < math.huge and w <= maxW) then w = nil end
       end
-      if w and w > 0 then return w end
+      if w then return w end
     end
   end
   return #plainStr * 6.8

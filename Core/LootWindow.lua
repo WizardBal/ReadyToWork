@@ -23,6 +23,7 @@ local function Read(func, ...)
   if type(func) ~= "function" then return nil end
   local ok, value = pcall(func, ...)
   if ok then return Plain(value) end
+  return nil
 end
 
 local function IsEditMode(frame)
@@ -59,12 +60,16 @@ local function EnsureHooks(lf)
   if not lf then return end
   if hookedFrame ~= lf and type(lf.HookScript) == "function" then
     local ok = pcall(lf.HookScript, lf, "OnShow", function(self)
-      if next(owners) ~= nil and not IsEditMode(self)
-          and not (self.IsForbidden and Read(self.IsForbidden, self) == true) then
-        StopAnim(self.HideAnim)
-        StopAnim(self.ShowAnim)
-        if type(self.SetAlpha) == "function" then pcall(self.SetAlpha, self, 0) end
-        if type(self.EnableMouse) == "function" then pcall(self.EnableMouse, self, false) end
+      if next(owners) ~= nil and not (self.IsForbidden and Read(self.IsForbidden, self) == true) then
+        if IsEditMode(self) then
+          if type(self.SetAlpha) == "function" then pcall(self.SetAlpha, self, 1) end
+          if type(self.EnableMouse) == "function" then pcall(self.EnableMouse, self, true) end
+        else
+          StopAnim(self.HideAnim)
+          StopAnim(self.ShowAnim)
+          if type(self.SetAlpha) == "function" then pcall(self.SetAlpha, self, 0) end
+          if type(self.EnableMouse) == "function" then pcall(self.EnableMouse, self, false) end
+        end
       end
     end)
     if ok then hookedFrame = lf end

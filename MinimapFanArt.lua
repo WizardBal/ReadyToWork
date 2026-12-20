@@ -21,32 +21,47 @@ local function anchorOffset(point, width, height)
   return x, y
 end
 
+local function finitePos(v, cap)
+  return type(v) == "number" and v == v and v > 0 and v < math.huge and (not cap or v <= cap)
+end
+
 local function box(region, source, depth)
-  local width, height = region:GetSize()
+  local width, height = public(region:GetSize())
   if region:IsObjectType("FontString") then
-    if not width or width<=0 then width=region:GetStringWidth() end
-    if not height or height<=0 then height=region:GetStringHeight() end
+    if not finitePos(width) then
+      local txt = region.GetText and public(region:GetText()) or nil
+      local cap = (type(txt) == "string" and txt ~= "") and math.max(32, math.min(256, #txt * 16 + 16)) or 128
+      width = region.GetUnboundedStringWidth and public(region:GetUnboundedStringWidth()) or nil
+      if not finitePos(width, cap) then
+        width = region.GetStringWidth and public(region:GetStringWidth()) or nil
+      end
+      if not finitePos(width, cap) then return end
+    end
+    if not finitePos(height) then
+      height = region.GetStringHeight and public(region:GetStringHeight()) or nil
+      if not finitePos(height, 128) then return end
+    end
   end
-  if not width or not height or width <= 0 or height <= 0 then return end
-  local srcScale = source:GetEffectiveScale()
-  local regScale = region:GetEffectiveScale()
-  if not srcScale or srcScale <= 0 or not regScale or regScale <= 0 then return end
+  if not finitePos(width) or not finitePos(height) then return end
+  local srcScale = public(source:GetEffectiveScale())
+  local regScale = public(region:GetEffectiveScale())
+  if not finitePos(srcScale) or not finitePos(regScale) then return end
   local scale = regScale / srcScale
   width, height = width * scale, height * scale
   if region == source then return 0, 0, width, height end
-  local x, y = region:GetCenter()
-  local sx, sy = source:GetCenter()
+  local x, y = public(region:GetCenter())
+  local sx, sy = public(source:GetCenter())
   if x and y and sx and sy then return x * scale - sx, y * scale - sy, width, height end
   -- A collapsed fan can lack absolute rectangles. Follow the artwork's anchors.
   if depth >= 8 then return end
-  local p, other, q, dx, dy = region:GetPoint(1)
+  local p, other, q, dx, dy = public(region:GetPoint(1))
   other = other or region:GetParent()
-  if not p or not other or other == region then return end
+  if type(p) ~= "string" or not other or other == region then return end
   local ox, oy, ow, oh = box(other, source, depth + 1)
   if not ox then return end
   local ax, ay = anchorOffset(p, width, height)
-  local bx, by = anchorOffset(q or p, ow, oh)
-  return ox + bx - ax + dx * scale, oy + by - ay + dy * scale, width, height
+  local bx, by = anchorOffset(type(q) == "string" and q or p, ow, oh)
+  return ox + bx - ax + (tonumber(dx) or 0) * scale, oy + by - ay + (tonumber(dy) or 0) * scale, width, height
 end
 
 local function texture(region, source)
@@ -54,8 +69,9 @@ local function texture(region, source)
   if not x then return end
   local atlas = public(region:GetAtlas())
   local file = public(region:GetTexture())
-  if atlas=="" then atlas=nil end
-  if not atlas and type(file)~="string" and type(file)~="number" then return end
+  if atlas == "" then atlas = nil end
+  if file == "" or file == 0 then file = nil end
+  if not atlas and type(file) ~= "string" and type(file) ~= "number" then return end
   return {x=x, y=y, w=w, h=h, atlas=atlas, file=file, uv={public(region:GetTexCoord())},
     rotation=public(region:GetRotation()), color={public(region:GetVertexColor())},
     blend=public(region:GetBlendMode()), desaturation=public(region:GetDesaturation())}
@@ -71,23 +87,31 @@ local function captureRegion(region, source)
     if not text or text == "" then return end
     local x, y, w, h = box(region, source, 0)
     if not x then return end
-    local face, size, flags = region:GetFont()
-    if not face then return end
-    local srcScale = source:GetEffectiveScale()
-    local regScale = region:GetEffectiveScale()
-    local scale = (srcScale and srcScale > 0 and regScale and regScale > 0) and (regScale / srcScale) or 1
+    local face, size, flags = public(region:GetFont())
+    if type(face) ~= "string" or face == "" or not finitePos(size, 128) then return end
+    local srcScale = public(source:GetEffectiveScale())
+    local regScale = public(region:GetEffectiveScale())
+    local scale = (finitePos(srcScale) and finitePos(regScale)) and (regScale / srcScale) or 1
+    local jh = public(region:GetJustifyH())
+    local jv = public(region:GetJustifyV())
     item = {x=x, y=y, w=w, h=h, text=text, font=face, size=size*scale,
-      flags=flags, color={public(region:GetTextColor())}, shadow={public(region:GetShadowColor())},
-      offset={public(region:GetShadowOffset())}, justify=region:GetJustifyH(), vertical=region:GetJustifyV()}
+      flags=type(flags)=="string" and flags or "", color={public(region:GetTextColor())}, shadow={public(region:GetShadowColor())},
+      offset={public(region:GetShadowOffset())},
+      justify=(type(jh)=="string" and jh ~= "") and jh or "CENTER",
+      vertical=(type(jv)=="string" and jv ~= "") and jv or "MIDDLE"}
   elseif region:IsObjectType("Texture") and not region:IsObjectType("MaskTexture") then
     item = texture(region, source)
     if not item then return end
-    for i = 1, region:GetNumMaskTextures() do
-      local mask = region:GetMaskTexture(i)
-      local data = mask and texture(mask, source)
-      if data then
-        item.masks = item.masks or {}
-        item.masks[#item.masks+1] = data
+    local okN, maskCount = pcall(region.GetNumMaskTextures, region)
+    maskCount = okN and public(maskCount) or 0
+    if type(maskCount) == "number" and maskCount > 0 then
+      for i = 1, maskCount do
+        local okM, mask = pcall(region.GetMaskTexture, region, i)
+        local data = okM and mask and texture(mask, source)
+        if data then
+          item.masks = item.masks or {}
+          item.masks[#item.masks+1] = data
+        end
       end
     end
   else return end
@@ -169,10 +193,10 @@ function Art.Draw(holder, art, fallback, label)
     holder.mirror = mirror
   end
   local size = art and art.size or 32
-  if size <= 0 then size = 32 end
+  if not finitePos(size) then size = 32 end
   mirror:SetSize(size, size)
   local hw = holder:GetWidth()
-  mirror:SetScale((hw and hw > 0) and (hw / size) or 1)
+  mirror:SetScale(finitePos(hw) and (hw / size) or 1)
   for _, region in ipairs(mirror.previous) do region:Hide() end
   mirror.previous = {}
   if not art then
@@ -203,8 +227,12 @@ function Art.Draw(holder, art, fallback, label)
     r:SetDrawLayer(item.layer, item.sub)
     position(r, mirror, item)
     if item.text then
-      r:SetFont(item.font, item.size, item.flags or "")
-      r:SetJustifyH(item.justify); r:SetJustifyV(item.vertical); r:SetWordWrap(false)
+      local fontFace = (type(item.font) == "string" and item.font ~= "") and item.font or STANDARD_TEXT_FONT
+      local fontSize = finitePos(item.size, 128) and item.size or 12
+      r:SetFont(fontFace, fontSize, type(item.flags) == "string" and item.flags or "")
+      r:SetJustifyH(type(item.justify) == "string" and item.justify ~= "" and item.justify or "CENTER")
+      r:SetJustifyV(type(item.vertical) == "string" and item.vertical ~= "" and item.vertical or "MIDDLE")
+      r:SetWordWrap(false)
       if #item.color == 4 then r:SetTextColor(unpack(item.color)) else r:SetTextColor(1,1,1,1) end
       r:SetText(item.text)
       if #item.shadow==4 then r:SetShadowColor(unpack(item.shadow)) else r:SetShadowColor(0,0,0,0) end

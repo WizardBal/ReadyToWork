@@ -65,6 +65,7 @@ local displayHooked, showRewardsHooked = false, false
 
 local function Plain(value)
   if issecretvalue and issecretvalue(value) then return nil end
+  if canaccessvalue and not canaccessvalue(value) then return nil end
   return value
 end
 
@@ -297,7 +298,8 @@ end
 -- The one option Skip talk may pick, or nil.
 function Talk.SkipChoice()
   local G = C_GossipInfo
-  if (Call(G.GetNumAvailableQuests) or 0) > 0 then return nil end
+  if not G then return nil end
+  if (Plain(Call(G.GetNumAvailableQuests)) or 0) > 0 then return nil end
   for _, quest in ipairs(Call(G.GetActiveQuests) or {}) do
     if Plain(quest.isComplete) then return nil end
   end
@@ -377,6 +379,7 @@ local function OnGossip()
         if Wanted(trivial, quest.isIgnored) then return end
       end
     end
+    questActed = false
     CloseFinishedPanel(_G.GossipFrame, G.CloseGossip)
   end
 end
@@ -437,6 +440,7 @@ local function OnGreeting()
       local isTrivial = ListQuestTrivial(trivial, qid, i, title)
       if Wanted(isTrivial) then return end
     end
+    questActed = false
     CloseFinishedPanel(_G.QuestFrame, _G.CloseQuest)
   end
 end
@@ -926,6 +930,12 @@ local function OnDetail(startItemID)
           if pendingItem == offer and settings.enabled and settings.acceptItems
               and not (paused or Call(IsShiftKeyDown) == true) and not ItemPaused(true) then
             Call(_G.ShowQuestOffer, questID)
+            C_Timer.After(ITEM_USE_TIMEOUT, function()
+              if pendingItem == offer then
+                pendingItem = nil
+                ScheduleItemQueue(ITEM_RESUME_DELAY)
+              end
+            end)
           elseif pendingItem == offer then
             pendingItem = nil
           end
@@ -1091,7 +1101,7 @@ local function OnProgress()
   pendingDetail = nil
   autoDetail = nil
   if not settings.turnIn or not Ready() then return end
-  if not Call(IsQuestCompletable) or Costs() then return end
+  if Plain(Call(IsQuestCompletable)) ~= true or Costs() then return end
   Step()
   CompleteQuest()
 end
@@ -1101,7 +1111,10 @@ local function OnComplete()
   pendingDetail = nil
   autoDetail = nil
   if not settings.turnIn or not Ready() or Costs() then return end
-  local choices = Plain(Call(GetNumQuestChoices)) or 0
+  local rawChoices = Call(GetNumQuestChoices)
+  if rawChoices == nil or (issecretvalue and issecretvalue(rawChoices)) then return end
+  local choices = tonumber(Plain(rawChoices))
+  if not choices then return end
   if choices > 1 then
     Say(("Choose your reward for %s."):format(Title()))
     return
@@ -1246,8 +1259,15 @@ local function EnsureRewardBadge(button)
     label:SetText(text)
     self.copper = copper
     self.text = text
-    local w = Call(label.GetStringWidth, label)
-    pill:SetWidth(math.max(28, (type(w) == "number" and w > 0 and w or (#text * 6)) + 18))
+    local maxTextW = math.max(16, math.ceil(#text * 10) + 4)
+    local w = Plain(Call(label.GetUnboundedStringWidth, label))
+    if not (type(w) == "number" and w == w and w > 0 and w <= maxTextW) then
+      w = Plain(Call(label.GetStringWidth, label))
+    end
+    if not (type(w) == "number" and w == w and w > 0 and w <= maxTextW) then
+      w = #text * 6
+    end
+    pill:SetWidth(math.max(28, math.min(96, math.ceil(w) + 18)))
     self:Show()
   end
 
@@ -1455,6 +1475,7 @@ local function DispatchNPCEvent(host, preferredUnit, runFn)
   local oppositeShown = (host == _G.QuestFrame and IsPanelShown(_G.GossipFrame))
     or (host == _G.GossipFrame and IsPanelShown(_G.QuestFrame))
   local switched = SyncConversationNPC(preferredUnit)
+  if Call(IsShiftKeyDown) == true then paused = true end
   local replacing = (type(C_PlayerInteractionManager) == "table"
     and type(C_PlayerInteractionManager.IsReplacingUnit) == "function"
     and Plain(Call(C_PlayerInteractionManager.IsReplacingUnit)) == true)
@@ -1478,8 +1499,11 @@ end
 function Talk.Refresh()
   SyncAcceptItemsState()
   RefreshRewardBadges()
-  if not strip then return end
   local host = (GossipFrame and GossipFrame:IsShown() and GossipFrame) or (QuestFrame and QuestFrame:IsShown() and QuestFrame)
+  if not strip and settings and settings.enabled and host then
+    Build()
+  end
+  if not strip then return end
   if host then Place(host) else strip:Hide() end
 end
 
@@ -1548,16 +1572,14 @@ Helper.Feature(function()
     end)
   end)
   Helper.On("QUEST_PROGRESS", function()
-    SyncConversationNPC("questnpc")
-    Hosted(QuestFrame)
-    OnProgress()
+    DispatchNPCEvent(QuestFrame, "questnpc", OnProgress)
   end)
   Helper.On("QUEST_COMPLETE", function()
     for k in pairs(failedRewardItems) do failedRewardItems[k] = nil end
-    SyncConversationNPC("questnpc")
-    Hosted(QuestFrame)
-    OnComplete()
-    RefreshRewardBadges()
+    DispatchNPCEvent(QuestFrame, "questnpc", function()
+      OnComplete()
+      RefreshRewardBadges()
+    end)
   end)
   Helper.On("QUEST_ACCEPT_CONFIRM", function(senderName, questTitle) OnAcceptConfirm(senderName, questTitle) end)
   Helper.On("QUEST_DATA_LOAD_RESULT", function(questID, success) OnQuestDataLoadResult(questID, success) end)
@@ -1569,7 +1591,8 @@ Helper.Feature(function()
     Talk.Refresh()
     ScheduleItemQueue(ITEM_RESUME_DELAY)
   end)
-  Helper.On("GET_ITEM_INFO_RECEIVED", function(itemID, success)
+  local function OnRewardItemLoaded(rawID, success)
+    local itemID = Plain(rawID)
     if type(itemID) == "number" and pendingRewardItems[itemID] then
       pendingRewardItems[itemID] = nil
       if Plain(success) == false then
@@ -1578,7 +1601,9 @@ Helper.Feature(function()
       end
       RefreshRewardBadges()
     end
-  end)
+  end
+  Helper.On("GET_ITEM_INFO_RECEIVED", OnRewardItemLoaded)
+  Helper.On("ITEM_DATA_LOAD_RESULT", OnRewardItemLoaded)
   if type(hooksecurefunc) == "function" then
     if not displayHooked and type(_G.QuestInfo_Display) == "function" then
       displayHooked = true
@@ -1600,10 +1625,12 @@ Helper.Feature(function()
     ScheduleItemQueue(ITEM_RESUME_DELAY)
   end)
   Helper.On("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", function(kind)
-    itemBusy[kind or "window"] = true
+    local clean = Plain(kind)
+    itemBusy[clean or "window"] = true
   end)
   Helper.On("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(kind)
-    itemBusy[kind or "window"] = nil
+    local clean = Plain(kind)
+    itemBusy[clean or "window"] = nil
     ScheduleItemQueue(ITEM_RESUME_DELAY)
   end)
   Helper.On("TRADE_SHOW", function()
@@ -1639,7 +1666,7 @@ Helper.Feature(function()
   Helper.On("ADDON_ACTION_FORBIDDEN", OnActionBlocked)
 
   Helper.commands.talk = function(rest)
-    local word, arg = rest:match("^(%S*)%s*(.-)$")
+    local word, arg = (rest or ""):match("^(%S*)%s*(.-)$")
     local switch = BY_WORD[word]
     if switch then
       local value
@@ -1647,7 +1674,9 @@ Helper.Feature(function()
       settings[switch.key] = value
       Helper.Print(("%s %s."):format(switch.label, value and "on" or "off"))
       Paint()
-      if value and settings.enabled and last then last() end
+      if value and settings.enabled and last and (IsPanelShown(_G.GossipFrame) or IsPanelShown(_G.QuestFrame)) then
+        last()
+      end
     elseif word == "shared" and (arg == "" or arg == "on" or arg == "off") then
       local value
       if arg == "on" then value = true elseif arg == "off" then value = false else value = not settings.acceptShared end

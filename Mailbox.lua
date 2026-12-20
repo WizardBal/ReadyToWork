@@ -76,12 +76,14 @@ function Mail.Summary()
   local total = Read(GetInboxNumItems) or 0
   for index = 1, total do
     if type(GetInboxHeaderInfo) == "function" then
-      local ok, _, _, _, _, money, cod, _, itemCount, _, _, _, _, isGM = pcall(GetInboxHeaderInfo, index)
-      money, cod, itemCount, isGM = Plain(money), Plain(cod), Plain(itemCount), Plain(isGM)
+      local ok, _, _, _, _, rawMoney, rawCod, _, rawItemCount, _, _, _, _, rawIsGM = pcall(GetInboxHeaderInfo, index)
+      local secretCod = issecretvalue and issecretvalue(rawCod)
+      local secretGM = issecretvalue and issecretvalue(rawIsGM)
+      local money, cod, itemCount, isGM = Plain(rawMoney), Plain(rawCod), Plain(rawItemCount), Plain(rawIsGM)
       if ok then
-        if isGM == true then
+        if secretGM or isGM == true then
           summary.gmSkipped = summary.gmSkipped + 1
-        elseif (tonumber(cod) or 0) > 0 then
+        elseif secretCod or type(cod) ~= "number" or cod > 0 then
           summary.codSkipped = summary.codSkipped + 1
         else
           local m = math.max(0, tonumber(money) or 0)
@@ -117,6 +119,9 @@ end
 
 local function PendingState(take, now)
   if take.failed then return "failed" end
+  if take.succeeded then
+    return "done", take.kind == "money" and (take.copper or 0) or (take.count or 1)
+  end
   if C_Mail and type(C_Mail.IsCommandPending) == "function" and Read(C_Mail.IsCommandPending) == true then
     if (now - (take.at or now)) < COMMAND_TIMEOUT then return "wait" end
     return "failed"
@@ -214,10 +219,13 @@ function Mail.Recipients()
   local myFaction = Read(UnitFactionGroup, "player")
   for _, info in ipairs(Helper.Characters and Helper.Characters.List() or {}) do
     local sameFaction = (type(myFaction) ~= "string" or myFaction == "" or type(info.faction) ~= "string" or info.faction == "" or info.faction == myFaction)
-    local target, crossRealm = sameFaction and FormatAltTarget(info, myRealm) or nil, false
-    if target then
+    local target, crossRealm = nil, false
+    if sameFaction then
+      target, crossRealm = FormatAltTarget(info, myRealm)
+    end
+    if target and not seen[target:lower()] then
       seen[target:lower()] = true
-      if info.name then seen[info.name:lower()] = true end
+      if not crossRealm and info.name then seen[info.name:lower()] = true end
       local detail = {}
       if type(info.level) == "number" and info.level > 0 then detail[#detail + 1] = tostring(info.level) end
       if type(info.className) == "string" and info.className ~= "" then detail[#detail + 1] = info.className end
@@ -226,7 +234,7 @@ function Mail.Recipients()
       if #detail > 0 then
         label = label .. "  |cff999999(" .. table.concat(detail, " ") .. ")|r"
       end
-      alts[#alts + 1] = { target = target, label = label }
+      alts[#alts + 1] = { target = target, label = label, crossRealm = crossRealm }
     end
   end
   for _, name in ipairs(settings and settings.recent or {}) do
@@ -524,6 +532,7 @@ local function EnsureUI()
     mailBar.allBtn = MakeBarButton(mailBar, "ReadyToWorkMailCollectAllButton", "Collect all", "primary")
     mailBar.allBtn:SetSize(84, 24)
     mailBar.allBtn:SetPoint("RIGHT", -6, 0)
+    if mailBar.allBtn.SetMotionScriptsWhileDisabled then mailBar.allBtn:SetMotionScriptsWhileDisabled(true) end
     mailBar.allBtn:SetScript("OnClick", function() Mail.Collect("all") end)
     mailBar.allBtn:SetScript("OnEnter", function(self)
       if not _G.GameTooltip then return end
@@ -539,6 +548,7 @@ local function EnsureUI()
     mailBar.goldBtn = MakeBarButton(mailBar, "ReadyToWorkMailCollectGoldButton", "Gold only", nil)
     mailBar.goldBtn:SetSize(78, 24)
     mailBar.goldBtn:SetPoint("RIGHT", mailBar.allBtn, "LEFT", -6, 0)
+    if mailBar.goldBtn.SetMotionScriptsWhileDisabled then mailBar.goldBtn:SetMotionScriptsWhileDisabled(true) end
     mailBar.goldBtn:SetScript("OnClick", function() Mail.Collect("gold") end)
     mailBar.goldBtn:SetScript("OnEnter", function(self)
       if not _G.GameTooltip then return end
@@ -552,6 +562,11 @@ local function EnsureUI()
     end)
 
     HookFrameVisibility(_G.InboxFrame)
+    if _G.InboxFrame and type(_G.InboxFrame.HookScript) == "function" then
+      pcall(_G.InboxFrame.HookScript, _G.InboxFrame, "OnHide", function()
+        if running then Mail.Stop(true) end
+      end)
+    end
   end
 
   if not altButton and _G.SendMailFrame and _G.SendMailNameEditBox then
@@ -613,14 +628,12 @@ function Mail.Stop(cancelled)
   end
   if disabledBlizzBtn then
     disabledBlizzBtn = false
+    local blizzBtn = BlizzardOpenAllButton()
+    if blizzBtn and type(blizzBtn.Enable) == "function" then
+      pcall(blizzBtn.Enable, blizzBtn)
+    end
     if type(_G.InboxFrame_Update) == "function" then
       pcall(_G.InboxFrame_Update)
-    else
-      local blizzBtn = BlizzardOpenAllButton()
-      if blizzBtn and type(blizzBtn.Enable) == "function" then
-        local rem = Mail.Summary()
-        if rem.gold > 0 or rem.stacks > 0 then pcall(blizzBtn.Enable, blizzBtn) end
-      end
     end
   end
   local curMoney = Read(GetMoney) or startMoney
@@ -669,10 +682,15 @@ local function Step()
     attachIndex = MAX_ATTACHMENTS
   end
   while mailIndex <= total do
-    local ok, _, _, sender, subject, money, cod, _, itemCount, _, _, _, _, isGM = pcall(GetInboxHeaderInfo, mailIndex)
-    sender, subject, money, cod, itemCount, isGM = Plain(sender), Plain(subject), Plain(money), Plain(cod), Plain(itemCount), Plain(isGM)
-    local mailSig = ("%s\0%s\0%s"):format(tostring(sender or ""), tostring(subject or ""), tostring(tonumber(money) or 0))
-    if not ok or isGM == true or (tonumber(cod) or 0) > 0 then
+    local ok, _, _, sender, subject, rawMoney, rawCod, rawDaysLeft, itemCount, _, _, _, _, rawIsGM = pcall(GetInboxHeaderInfo, mailIndex)
+    local secretCod = issecretvalue and issecretvalue(rawCod)
+    local secretGM = issecretvalue and issecretvalue(rawIsGM)
+    local money, cod, daysLeft, isGM
+    sender, subject, money, cod, daysLeft, itemCount, isGM = Plain(sender), Plain(subject), Plain(rawMoney), Plain(rawCod), Plain(rawDaysLeft), Plain(itemCount), Plain(rawIsGM)
+    local mailSig = ("%s\0%s\0%s\0%s\0%d"):format(
+      tostring(sender or ""), tostring(subject or ""), tostring(tonumber(money) or 0),
+      tostring(daysLeft or ""), mailIndex)
+    if not ok or secretGM or isGM == true or secretCod or type(cod) ~= "number" or cod > 0 then
       mailIndex = mailIndex + 1
       attachIndex = MAX_ATTACHMENTS
     else
@@ -703,7 +721,9 @@ local function Step()
           if not failedSlots[slotKey] then
             local has, itemID, qty, isCur = HasAttachment(mailIndex, slot)
             if has and not (not isCur and itemID and failedItems[itemID]) then
-              if isCur or FreeSlots() > (settings.keepFree or 0) then
+              local keep = tonumber(settings.keepFree) or 0
+              if keep ~= keep or keep < 0 then keep = 0 end
+              if isCur or FreeSlots() > keep then
                 settleMoneyUntil = nil
                 pendingTake = {
                   kind = "item", mailIndex = mailIndex, slot = slot, slotKey = slotKey,
@@ -715,7 +735,6 @@ local function Step()
                 return
               else
                 stoppedForSpace = true
-                attachIndex = 0
               end
             end
           end
@@ -758,13 +777,14 @@ function Mail.Collect(mode)
     return false
   end
   local blizzBtn = BlizzardOpenAllButton()
-  if blizzBtn and type(blizzBtn.IsEnabled) == "function" and not blizzBtn:IsEnabled() and not disabledBlizzBtn then
+  if blizzBtn and blizzBtn.mailIndex ~= nil then
     return false
   end
   local sum = Mail.Summary()
   if mode == "gold" and sum.gold <= 0 then return false end
   if mode == "all" and sum.gold <= 0 and sum.stacks <= 0 then return false end
-  local keep = settings.keepFree or 0
+  local keep = tonumber(settings.keepFree) or 0
+  if keep ~= keep or keep < 0 then keep = 0 end
   if mode == "all" and sum.gold <= 0 and not sum.hasCurrency and FreeSlots() <= keep then
     Helper.Print(keep > 0
       and ("Free more than %d bag %s first, or lower Keep free bag slots."):format(keep, keep == 1 and "slot" or "slots")
@@ -806,7 +826,12 @@ end
 
 Helper.Feature(function()
   settings = Helper.db.mailbox
-  if type(settings.keepFree) ~= "number" then settings.keepFree = 0 end
+  if type(settings.keepFree) ~= "number" or settings.keepFree ~= settings.keepFree
+      or settings.keepFree < 0 or settings.keepFree == math.huge then
+    settings.keepFree = 0
+  else
+    settings.keepFree = math.min(10, math.floor(settings.keepFree))
+  end
   if type(settings.recent) ~= "table" then settings.recent = {} end
 
   if not hookedSendMail and type(_G.SendMail) == "function" and type(hooksecurefunc) == "function" then
@@ -823,6 +848,17 @@ Helper.Feature(function()
     open = true
     EnsureUI()
     UpdateUI()
+    if Helper.RefreshSettings then Helper.RefreshSettings("Mailbox") end
+  end)
+
+  Helper.On("MAIL_SUCCESS", function()
+    if pendingTake then
+      pendingTake.succeeded = true
+      if running then
+        waitUntil = 0
+        Step()
+      end
+    end
   end)
 
   Helper.On("MAIL_INBOX_UPDATE", function()
@@ -864,9 +900,10 @@ Helper.Feature(function()
 
   local function CloseMailbox()
     lastAttemptedRecipient = nil
-    Mail.Stop(true)
     open = false
+    Mail.Stop(true)
     UpdateUI()
+    if Helper.RefreshSettings then Helper.RefreshSettings("Mailbox") end
   end
 
   Helper.On("MAIL_CLOSED", CloseMailbox)

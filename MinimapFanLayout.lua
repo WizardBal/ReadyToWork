@@ -19,11 +19,17 @@ local SCREEN_MARGIN = 4
 local MAP_CLEARANCE = 6
 local DIRECTION_STEP = math.rad(10)
 
+local function finite(v, def)
+  v = tonumber(v)
+  if not v or v ~= v or v == math.huge or v == -math.huge then return def end
+  return v
+end
+
 function Fan.PageRange(total, size, page)
-  total = math.max(0, math.floor(tonumber(total) or 0))
-  size = math.max(1, math.min(24, math.floor(tonumber(size) or Fan.PAGE_SIZE)))
+  total = math.max(0, math.floor(finite(total, 0)))
+  size = math.max(1, math.min(24, math.floor(finite(size, Fan.PAGE_SIZE))))
   local pages = math.max(1, math.ceil(total / size))
-  page = math.max(1, math.min(math.floor(tonumber(page) or 1), pages))
+  page = math.max(1, math.min(math.floor(finite(page, 1)), pages))
   local first = (page - 1) * size + 1
   return page, pages, first, math.max(0, math.min(size, total - first + 1))
 end
@@ -37,6 +43,7 @@ function Fan.Atan2(y, x)
 end
 
 function Fan.Clamp(value, low, high)
+  if type(value) ~= "number" or value ~= value then return low end
   if value < low then return low end
   if value > high then return high end
   return value
@@ -63,9 +70,11 @@ end
 -- widens as it fills; more than that stack in arcs of three, five, eight...
 function Fan.Rings(count)
   local rings = {}
+  count = math.floor(finite(count, 0))
   if count <= 0 then
     return rings
   end
+  if count > 200 then count = 200 end
   if count <= 3 then
     rings[1] = { radius = FIRST_RADIUS, count = count }
     return rings

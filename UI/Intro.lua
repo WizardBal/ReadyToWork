@@ -14,6 +14,16 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.3",
+    newModule = false,
+    notes = {
+      "Bar profiles & Spell ranks: fixed shared spells disappearing when swapping profiles or specs after training new ranks, and stopped auto-updates from overwriting untouched bar slots on login, reload, or spec swaps.",
+      "Loot Window: scrolling to the bottom of a long run keeps a full page visible, auto-rolled items show the winner pop-up as soon as rolls finish, and unpinned windows tuck away faster or right when you click outside.",
+      "Gather tooltips: fixed raid and world boss corpses occasionally showing the wrong profession label.",
+      "General stability: fixed numerous small edge cases across looting, bags, mailbox, quest markers, flight timers, and settings for smoother day-to-day play.",
+    },
+  },
+  {
     version = "2.7.2",
     newModule = false,
     notes = {
@@ -438,7 +448,7 @@ local function Build()
   local textW = rowW - 184
   frame = CreateFrame("Frame", "ReadyToWorkIntro", UIParent)
   frame:SetSize(WIDTH, 400)
-  frame:SetFrameStrata("DIALOG")
+  frame:SetFrameStrata("FULLSCREEN_DIALOG")
   frame:SetToplevel(true)
   Helper.MakeMovable(frame, "intro", false, "CENTER", "CENTER", 0, 60)
   W.Shadow(frame, 18, .55)
@@ -526,7 +536,9 @@ local function Build()
   frame.MoveFrames:SetSize(132, 28); frame.MoveFrames:SetPoint("BOTTOM", 0, 14)
   frame.MoveFrames:SetScript("OnClick", function()
     frame:Hide()
-    if Helper.Unlock and Helper.Unlock.Start then
+    if Helper.OpenMoveFrames then
+      Helper.OpenMoveFrames()
+    elseif Helper.Unlock and Helper.Unlock.Start then
       Helper.Unlock.Start()
     elseif Helper.commands and Helper.commands.unlock then
       Helper.commands.unlock()
@@ -570,7 +582,8 @@ local function Build()
         C_Timer.After(0, function()
           local sw = _G.ReadyToWorkSettingsWindow
           if sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
-            if Helper.OpenSettings then Helper.OpenSettings() end
+            if Helper.ReopenSettings then Helper.ReopenSettings()
+            elseif Helper.OpenSettings then Helper.OpenSettings() end
           end
         end)
       end
@@ -595,6 +608,7 @@ function Helper.ShowIntro(opts)
   Layout(opts)
   SyncAll()
   frame:Show()
+  if frame.Raise then frame:Raise() end
 end
 
 function Helper.ShowUpdateNotice()

@@ -72,6 +72,27 @@ local function ParentPoint(relativePoint, pw, ph)
   return px, py
 end
 
+local function SafeTextWidth(fs, fallbackText)
+  local str = type(fallbackText) == "string" and fallbackText or ""
+  local maxW = math.max(40, math.ceil(#str * 12) + 8)
+  local w
+  if fs and type(fs.GetUnboundedStringWidth) == "function" then
+    local ok, uw = pcall(fs.GetUnboundedStringWidth, fs)
+    if ok and not (issecretvalue and issecretvalue(uw)) and (not canaccessvalue or canaccessvalue(uw))
+        and type(uw) == "number" and uw == uw and uw > 0 and uw <= maxW then
+      w = uw
+    end
+  end
+  if not w and fs and type(fs.GetStringWidth) == "function" then
+    local ok, sw = pcall(fs.GetStringWidth, fs)
+    if ok and not (issecretvalue and issecretvalue(sw)) and (not canaccessvalue or canaccessvalue(sw))
+        and type(sw) == "number" and sw == sw and sw > 0 and sw <= maxW then
+      w = sw
+    end
+  end
+  return w or (#str * 6.5)
+end
+
 local function Place(overlay)
   local entry = overlay.entry
   local target = entry.frame
@@ -89,10 +110,10 @@ local function Place(overlay)
   overlay:SetPoint("CENTER", UIParent, relativePoint, ox, oy)
   overlay:SetSize(ow, oh)
   overlay.label:SetText(entry.title)
-  overlay.size:SetText(("%d%%"):format(math.floor(scale * 100 + 0.5)))
+  local sizeText = ("%d%%"):format(math.floor(scale * 100 + 0.5))
+  overlay.size:SetText(sizeText)
 
-  local labelW = (overlay.label.GetStringWidth and overlay.label:GetStringWidth()) or 0
-  if labelW <= 0 then labelW = #(entry.title or "") * 6.5 end
+  local labelW = SafeTextWidth(overlay.label, entry.title)
   local fitsInside = ow >= math.max(110, labelW + 16) and oh >= 34
   if fitsInside then
     if overlay.labelTag then overlay.labelTag:Hide() end
@@ -105,9 +126,8 @@ local function Place(overlay)
   else
     local tag = overlay.labelTag
     if tag then
-      local sizeW = (overlay.size.GetStringWidth and overlay.size:GetStringWidth()) or 0
-      if sizeW <= 0 then sizeW = #(overlay.size:GetText() or "100%") * 6.5 end
-      local tagW = math.max(64, math.ceil(labelW + sizeW + 22))
+      local sizeW = SafeTextWidth(overlay.size, sizeText)
+      local tagW = math.max(64, math.min(260, math.ceil(labelW + sizeW + 22)))
       tag:SetSize(tagW, 18)
       local pw = UIParent and UIParent.GetWidth and UIParent:GetWidth() or 0
       local ph = UIParent and UIParent.GetHeight and UIParent:GetHeight() or 0
@@ -356,8 +376,15 @@ function Unlock.Start(key, onStop)
   previewing = false
   only = key
   active = true
+  local movables = Frames.Movable()
+  for name, ov in pairs(overlays) do
+    if not movables[name] then
+      ov:Hide()
+      RestoreTarget(name)
+    end
+  end
   local count = 0
-  for name, entry in pairs(Frames.Movable()) do
+  for name, entry in pairs(movables) do
     local overlay = overlays[name] or Build(entry)
     overlay.entry = entry
     if not key or key == name then
@@ -377,6 +404,7 @@ function Unlock.Start(key, onStop)
     active = false
     stopCallback = nil
     RestoreAllTargets()
+    if bar then bar:Hide() end
     Helper.Print(key and "That frame hasn't been made yet: switch its helper on first." or "No ReadyToWork frames to move yet.")
     return false
   end

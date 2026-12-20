@@ -236,7 +236,10 @@ local function CheckDeletion(timedOut)
   if not deletion or deletion.issuing then return end
   local item = deletion.item
   local kind = GetCursorInfo()
-  if deletion.cursorCleared and kind == nil and Helper.CountBagItem(item.itemID) == deletion.bagCount - item.count then
+  local popupNow = DeletePopupVisible()
+  if popupNow then deletion.popupSeen = true end
+  local cleared = deletion.cursorCleared or (deletion.popupSeen and not popupNow)
+  if cleared and kind == nil and Helper.CountBagItem(item.itemID) == deletion.bagCount - item.count then
     deletion = nil
     pausedUntil = GetTime() + CLICK_PAUSE
     if settings.reportDestroyed~=false and not (Helper.ChatMuted and Helper.ChatMuted()) then
@@ -247,7 +250,12 @@ local function CheckDeletion(timedOut)
     RefreshSoon()
     return "confirmed"
   end
-  if timedOut and DeletePopupVisible() then
+  if deletion.popupSeen and not popupNow and kind == nil and Helper.CountBagItem(item.itemID) == deletion.bagCount then
+    deletion = nil
+    RefreshSoon()
+    return "cancelled"
+  end
+  if timedOut and popupNow then
     local attempt = deletion
     C_Timer.After(DELETE_TIMEOUT, function()
       if deletion == attempt then CheckDeletion(true) end
@@ -318,7 +326,7 @@ function Destroy.DestroyItem(item)
   end
 
   local bagCount = Helper.CountBagItem(item.itemID)
-  Helper.PickupItem(item.bag, item.slot)
+  pcall(Helper.PickupItem, item.bag, item.slot)
   local kind, itemID, cursorLink = GetCursorInfo()
   if kind ~= "item" or itemID ~= item.itemID or Helper.ItemLinkKey(cursorLink) ~= key then
     -- (whatever the pickup put on the cursor goes back where it came from, not left in the player's hand)
@@ -330,7 +338,8 @@ function Destroy.DestroyItem(item)
   deletion = attempt
   local ok = pcall(DeleteCursorItem)
   -- A later cursor drop could be the player moving or selling the item.
-  -- Only reconcile a delayed bag update if our call cleared the cursor.
+  -- Only reconcile a delayed bag update if our call cleared the cursor or opened Blizzard's confirm popup.
+  attempt.popupSeen = DeletePopupVisible()
   attempt.cursorCleared = ok and GetCursorInfo() == nil
   attempt.issuing = false
   local result = CheckDeletion(not ok)
@@ -346,6 +355,7 @@ end
 function Destroy.Keep(itemID, link)
   local function apply()
     settings.keep[itemID] = link or settings.keep[itemID] or true
+    settings.included[itemID] = nil
   end
   if Helper.Store then Helper.Store.Edit("destroy", "Protect item", apply) else apply() end
   Helper.Print((link or "That item") .. " is protected. Manage protected items in Quick destroy settings.")
@@ -448,6 +458,7 @@ function Destroy.BagCandidates()
             icon = info.iconFileID or (C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(id)),
             quality = info.quality,
             count = info.stackCount or 1,
+            unitPrice = price or 0,
             value = (price or 0) * (info.stackCount or 1),
             kept = settings and settings.keep and settings.keep[id] ~= nil or false,
             included = settings and settings.included and settings.included[id] ~= nil or false,
@@ -455,7 +466,9 @@ function Destroy.BagCandidates()
           byID[id] = rec
           list[#list + 1] = rec
         else
-          rec.count = rec.count + (info.stackCount or 1)
+          local addCount = info.stackCount or 1
+          rec.count = rec.count + addCount
+          rec.value = (rec.value or 0) + (rec.unitPrice or 0) * addCount
         end
       end
     end
@@ -694,9 +707,30 @@ local function FillFan()
     slot.Icon:SetTexture(item.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
     slot.Count:SetText(item.total or (item.count > 1 and item.count or ""))
     local rank = MAGE_WATER[item.itemID] or MAGE_FOOD[item.itemID]
-    slot.Value:SetText(rank and ("Rank " .. rank) or ShortMoney(item.value))
+    local valText = rank and ("Rank " .. rank) or ShortMoney(item.value)
+    slot.Value:SetText(valText)
     if slot.styled and slot.ValueBg then
-      slot.ValueBg:SetWidth(math.max(30, (slot.Value:GetStringWidth() or 24) + 10))
+      local valStr = type(valText) == "string" and valText or ""
+      local maxTextW = math.max(24, math.ceil(#valStr * 10) + 4)
+      local w
+      if type(slot.Value.GetUnboundedStringWidth) == "function" then
+        local ok, uw = pcall(slot.Value.GetUnboundedStringWidth, slot.Value)
+        if ok and not (issecretvalue and issecretvalue(uw)) and (not canaccessvalue or canaccessvalue(uw))
+            and type(uw) == "number" and uw == uw and uw > 0 and uw <= maxTextW then
+          w = uw
+        end
+      end
+      if not w and type(slot.Value.GetStringWidth) == "function" then
+        local ok, sw = pcall(slot.Value.GetStringWidth, slot.Value)
+        if ok and not (issecretvalue and issecretvalue(sw)) and (not canaccessvalue or canaccessvalue(sw))
+            and type(sw) == "number" and sw == sw and sw > 0 and sw <= maxTextW then
+          w = sw
+        end
+      end
+      if not w then
+        w = math.max(20, #valStr * 6.5)
+      end
+      slot.ValueBg:SetWidth(math.max(30, math.min(84, math.ceil(w) + 10)))
     end
     SetSlotBorder(slot, item.grey)
     slot:Show()
@@ -1106,7 +1140,7 @@ Helper.Feature(function()
   end
 
   Helper.commands.destroy = function(rest)
-    local word, argument = rest:match("^(%S*)%s*(.-)$")
+    local word, argument = (rest or ""):match("^(%S*)%s*(.-)$")
     if word == "pinned" or word == "alwaysshow" or word == "keepopen" then
       settings.mode = "pinned"
       Helper.Print("The destroy button always stays visible, even with no junk in your bags.")
@@ -1116,8 +1150,8 @@ Helper.Feature(function()
     elseif word == "full" or word == "slots" then
       settings.mode = "full"
       local n = tonumber(argument)
-      if n then
-        settings.freeSlots = math.max(0, math.floor(n))
+      if n and n == n and n ~= math.huge and n ~= -math.huge then
+        settings.freeSlots = math.max(0, math.min(100, math.floor(n)))
       end
       Helper.Print(("The destroy button shows when %d or fewer bag slots are free."):format(settings.freeSlots))
     elseif word == "click" then
@@ -1132,7 +1166,7 @@ Helper.Feature(function()
       end
     elseif word == "show" then
       local n = tonumber(argument)
-      if n then
+      if n and n == n and n ~= math.huge and n ~= -math.huge then
         settings.fanSize = math.max(3, math.min(12, math.floor(n)))
       end
       Helper.Print(("The fan shows up to %d items."):format(settings.fanSize))
@@ -1154,10 +1188,12 @@ Helper.Feature(function()
     elseif word == "reset" then
       button.ResetPosition()
       Helper.Print("Destroy button moved back to its starting place.")
-    else
+    elseif word == "" or word == "on" or word == "off" then
       if not Helper.Toggle(settings, word, "The destroy button is") then
         Destroy.CloseFan()
       end
+    else
+      Helper.Print("Usage: /rtw destroy [on|off|full|junk|pinned|click|show|food|water|keep|reset]")
     end
     Destroy.Refresh()
   end

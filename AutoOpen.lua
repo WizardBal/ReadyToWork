@@ -54,6 +54,7 @@ local function Read(func, ...)
   if type(func) ~= "function" then return nil end
   local ok, value = pcall(func, ...)
   if ok then return Plain(value) end
+  return nil
 end
 
 local function IsClam(info)
@@ -274,6 +275,7 @@ local function BuildBagBar()
 
   bar.button:SetSize(78, 24)
   bar.button:SetPoint("RIGHT", -6, 0)
+  if bar.button.SetMotionScriptsWhileDisabled then bar.button:SetMotionScriptsWhileDisabled(true) end
   bar.button:SetScript("OnClick", function() Open.OpenAll() end)
   bar.button:SetScript("OnEnter", function(self)
     if not _G.GameTooltip then return end
@@ -297,11 +299,11 @@ end
 
 UpdateBagBar = function()
   if not settings then return end
-  HookBagFrames()
   if not settings.enabled or not pausedForSpace then
     if bagBar then bagBar:Hide() end
     return
   end
+  HookBagFrames()
   local waiting = #Open.List()
   if waiting == 0 then
     pausedForSpace = false
@@ -315,7 +317,9 @@ UpdateBagBar = function()
     return
   end
   local bar = BuildBagBar()
-  local width = math.max(248, math.floor((host.GetWidth and host:GetWidth() or 280) + 0.5))
+  local hw = host.GetWidth and Read(host.GetWidth, host) or nil
+  if type(hw) ~= "number" or hw ~= hw or hw <= 0 or hw == math.huge then hw = 280 end
+  local width = math.max(248, math.floor(hw + 0.5))
   bar:SetWidth(width)
   bar:ClearAllPoints()
   bar:SetPoint("BOTTOMRIGHT", host, "TOPRIGHT", 0, 4)
@@ -542,8 +546,11 @@ end
 local function AbortPendingForCast(allowCapFail)
   if not (pending and not pending.notOurLoot) then return false end
   local attempt = pending
-  local count = (transientRetries[attempt.key] or 0) + 1
-  transientRetries[attempt.key] = count
+  local count = transientRetries[attempt.key] or 0
+  if allowCapFail and not IsCastingOrStarting() then
+    count = count + 1
+    transientRetries[attempt.key] = count
+  end
   local ourOpenLoot = busy.loot and attempt.itemLoot == true
   pending = nil
   RestoreLootWindow()
@@ -558,7 +565,7 @@ local function AbortPendingForCast(allowCapFail)
       abortingLoot = false
     end
   end
-  if allowCapFail and not IsCastingOrStarting() and count > MAX_TRANSIENT_RETRIES then
+  if allowCapFail and not IsCastingOrStarting() and count >= MAX_TRANSIENT_RETRIES then
     failed[attempt.key] = true
     failedMeta[attempt.key] = { itemID = attempt.itemID, link = attempt.link }
   end
@@ -637,10 +644,14 @@ local function OpenNext(byClick, ignoreKeepFree)
     at = GetTime(), count = info.stackCount or 1 }
   pending = attempt
   SuppressLootWindow()
+  local wasBlocked = blocked
   local ok = pcall(C_Container.UseContainerItem, item.bag, item.slot)
   if not ok then
     RestoreLootWindow()
     Settle(false)
+    return false
+  end
+  if not wasBlocked and blocked then
     return false
   end
   C_Timer.After(SUPPRESS_GUARD, function()
@@ -651,6 +662,11 @@ local function OpenNext(byClick, ignoreKeepFree)
   C_Timer.After(TIMEOUT, function()
     -- (its loot window still up: LOOT_CLOSED settles it)
     if pending == attempt and not busy.loot then
+      if attempt.deferCastAbort then
+        pending = nil
+        RestoreLootWindow()
+        return
+      end
       -- (gone from its slot without a loot window: some containers hand their contents straight over)
       local now = C_Container.GetContainerItemInfo(attempt.bag, attempt.slot)
       local opened = not now or now.itemID ~= attempt.itemID or (now.stackCount or 1) < attempt.count
@@ -885,7 +901,9 @@ Helper.Feature(function()
           pausedForSpace = true
           drainingAll = false
           pending = nil
+          SayBatch()
           UpdateBagBar()
+          if Helper.RefreshSettings then Helper.RefreshSettings("Containers") end
         else
           RevealLootWindow()
         end
@@ -916,6 +934,9 @@ Helper.Feature(function()
         Settle(not info or info.itemID ~= attempt.itemID or (info.stackCount or 1) < attempt.count)
       end)
     else
+      if pending and pending.notOurLoot then
+        pending = nil
+      end
       Schedule(LOOT_RESUME_DELAY)
     end
   end)
@@ -950,17 +971,29 @@ Helper.Feature(function()
   local function IsPlayerUnit(unit)
     return unit == nil or (not (issecretvalue and issecretvalue(unit)) and unit == "player")
   end
+  local castResumePending = false
   local function OnPlayerCastStart(unit)
     if not IsPlayerUnit(unit) then return end
     lastCastSentAt = GetTime()
     if pending and not pending.notOurLoot then
-      AbortPendingForCast(false)
+      if busy.loot and pending.itemLoot == true then
+        AbortPendingForCast(false)
+      else
+        pending.deferCastAbort = true
+        RestoreLootWindow()
+      end
     end
   end
   local function OnPlayerCastEnd(unit)
     if not IsPlayerUnit(unit) then return end
     lastCastSentAt = nil
+    if not settings or not settings.enabled or blocked or (pausedForSpace and not drainingAll) then
+      return
+    end
+    if castResumePending then return end
+    castResumePending = true
     C_Timer.After(0.02, function()
+      castResumePending = false
       if not IsCasting() then Schedule(LOOT_RESUME_DELAY) end
     end)
   end
@@ -974,6 +1007,7 @@ Helper.Feature(function()
   Helper.OnUnit("UNIT_SPELLCAST_INTERRUPTED", { "player" }, OnPlayerCastEnd)
   Helper.On("PLAYER_ENTERING_WORLD", function()
     RestoreLootWindow()
+    pending = nil
     lastCastSentAt, abortingLoot = nil, false
     for kind in pairs(busy) do busy[kind] = nil end   -- (a window can't stay open over a loading screen)
     for k in pairs(transientRetries) do transientRetries[k] = nil end
@@ -1006,7 +1040,7 @@ Helper.Feature(function()
   end
 
   Helper.commands.open = function(rest)
-    local word, arg = rest:match("^(%S*)%s*(.-)$")
+    local word, arg = (rest or ""):match("^(%S*)%s*(.-)$")
     if word == "now" then
       Open.Now()
     elseif word == "openall" or word == "resume" then
@@ -1017,10 +1051,17 @@ Helper.Feature(function()
       Schedule()
     elseif word == "free" and tonumber(arg) then
       local keep = tonumber(arg)
-      settings.keepFree = math.max(0, math.min(10, math.floor(keep)))
-      Helper.Print(("Containers open while %d or more bag slots are free."):format(settings.keepFree))
-      UpdateBagBar()
-      Schedule()
+      if keep == keep and keep ~= math.huge and keep ~= -math.huge then
+        settings.keepFree = math.max(0, math.min(10, math.floor(keep)))
+        if pausedForSpace and FreeSlots() >= settings.keepFree then
+          pausedForSpace = false
+        end
+        Helper.Print(("Containers open while %d or more bag slots are free."):format(settings.keepFree))
+        UpdateBagBar()
+        Schedule()
+      else
+        Helper.Print("Usage: /rtw open free <0-10>")
+      end
     elseif word == "chat" and (arg == "on" or arg == "off") then
       settings.chat = arg == "on"
       Helper.Print("Chat lines for opened containers " .. (settings.chat and "on." or "off."))

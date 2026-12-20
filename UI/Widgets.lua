@@ -154,7 +154,8 @@ local function ensureSwitchDriver()
     local step = math.min(1, (elapsed or 0.016) * 14)
     for state in pairs(activeSwitches) do
       local diff = state.target - state.pos
-      if math.abs(diff) <= 0.01 or not state.parent:IsShown() then
+      local vis = state.parent and (state.parent.IsVisible and state.parent:IsVisible() or state.parent:IsShown())
+      if math.abs(diff) <= 0.01 or not vis then
         state.pos = state.target
         state.place(state.pos)
         activeSwitches[state] = nil
@@ -563,7 +564,7 @@ function W.Checkbox(parent)
 
   local origSet = cb.SetChecked
   cb.SetChecked = function(self, checked)
-    self._checked = checked == true
+    self._checked = not not checked
     if origSet then pcall(origSet, self, self._checked) end
     sync(self)
   end

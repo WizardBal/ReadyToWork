@@ -544,12 +544,12 @@ destroyMgr = Manager.Create({
       end,
       isActive = function(mgr) return DestroyDropMode(mgr) ~= nil end,
       onClick = function(mgr)
+        local curMode = DestroyDropMode(mgr)
         if mgr.filter == "included" or mgr.filter == "keep" then
           mgr.filter = "all"
         end
-        local cur = mgr.state.dropTarget
-        if cur == nil then mgr.state.dropTarget = "included"
-        elseif cur == "included" then mgr.state.dropTarget = "keep"
+        if curMode == nil then mgr.state.dropTarget = "included"
+        elseif curMode == "included" then mgr.state.dropTarget = "keep"
         else mgr.state.dropTarget = nil end
       end,
     },
@@ -570,6 +570,9 @@ destroyMgr = Manager.Create({
   onOpen = function(mgr)
     mgr.state.bagMode = false
     mgr.state.dropTarget = nil
+  end,
+  onFilterChanged = function(mgr)
+    mgr.state.bagMode = false
   end,
   onDrop = function()
     if not (Helper.CursorBagItem and Helper.Destroy) then return false end
@@ -1470,6 +1473,7 @@ local charactersMgr = Manager.Create({
     mgr.state.selected = sel
     mgr.state.confirmDeleteKey = nil
   end,
+  onRowRightClick = function() end,
   getData = function(mgr)
     local selectedList = SelectedCharFeatures(mgr)
     local others = (Helper.Characters and Helper.Characters.List and Helper.Characters.List()) or {}
@@ -1667,11 +1671,13 @@ local flightRoutesMgr = Manager.Create({
   end,
   onClear = function(_, matches)
     local flight = Helper.Flight
+    local deletedAny = false
     for _, rec in ipairs(matches) do
       if rec.source == "learned" and flight and flight.DeleteRoute then
-        flight.DeleteRoute(rec.key)
+        if flight.DeleteRoute(rec.key, true) then deletedAny = true end
       end
     end
+    if deletedAny and Helper.RefreshSettings then Helper.RefreshSettings("Flight timer") end
   end,
 })
 
@@ -1833,7 +1839,13 @@ local diagMgr = Manager.Create({
     { key = "quests", label = "Quest log", width = 94 },
   },
   getData = function(mgr)
-    if not gatherCache then gatherCache = BuildGatherReferenceRows() end
+    if not gatherCache then
+      local built = BuildGatherReferenceRows()
+      if #built > 0 or Helper.GatherData ~= nil then
+        gatherCache = built
+      end
+    end
+    local gatherRows = gatherCache or {}
     local spellLog = type(Helper.db and Helper.db.maxSpells and Helper.db.maxSpells.learnLog) == "table"
       and Helper.db.maxSpells.learnLog or {}
     local questLog = type(Helper.db and Helper.db.questKills and Helper.db.questKills.log) == "table"
@@ -1841,7 +1853,7 @@ local diagMgr = Manager.Create({
 
     local rows = {}
     if mgr.filter == "gather" then
-      rows = gatherCache
+      rows = gatherRows
     elseif mgr.filter == "spells" then
       for i = #spellLog, 1, -1 do
         local line = tostring(spellLog[i] or "")
@@ -1873,11 +1885,11 @@ local diagMgr = Manager.Create({
     local isLog = (mgr.filter == "spells" or mgr.filter == "quests")
     return {
       title = mgr.filter == "gather"
-        and ("Gather reference (%d entries)"):format(#gatherCache)
+        and ("Gather reference (%d entries)"):format(#gatherRows)
         or (mgr.filter == "spells" and ("Spell rank log (%d)"):format(#spellLog) or ("Quest marker log (%d)"):format(#questLog)),
       subtitle = "Browse built-in Forever gathering skill tables or inspect Spell rank and Quest marker logs.",
       items = rows,
-      counts = { gather = #gatherCache, spells = #spellLog, quests = #questLog },
+      counts = { gather = #gatherRows, spells = #spellLog, quests = #questLog },
       showClear = isLog,
       canClear = isLog and #rows > 0,
       clearLabel = "Clear log",

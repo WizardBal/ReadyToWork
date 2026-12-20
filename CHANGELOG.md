@@ -1,5 +1,11 @@
 # ReadyToWork Changelog
 
+## 2.7.3 (2026-12-19)
+- **Bar profiles & Spell ranks:** Fixed shared spells disappearing when swapping profiles or specs after training new ranks, and stopped auto-updates from overwriting untouched bar slots on login, reload, or spec swaps.
+- **Loot Window:** Scrolling to the bottom of a long run now keeps a full page visible, auto-rolled items show the winner pop-up as soon as rolls finish, and unpinned windows tuck away faster or right when you click outside.
+- **Gather tooltips:** Fixed raid and world boss corpses occasionally showing the wrong profession label.
+- **General stability:** Fixed numerous small edge cases across looting, bags, mailbox, quest markers, flight timers, and settings for smoother day-to-day play.
+
 ## 2.7.2 (2026-12-18)
 - **Smoother Loot Window scrolling:** Rapidly scrolling through long dungeon or raid runs no longer causes short freezes or micro-stutters, and item tooltips update cleanly as you scroll.
 - **Smaller, faster saved history:** Older dungeon and raid runs are stored much more compactly and duplicate saved data is cleaned up automatically, keeping reloads fast and memory usage light even with up to 100 saved runs.

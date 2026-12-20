@@ -60,7 +60,7 @@ local T                                   -- Helper.BarTools (MaxSpells.lua)
 local settings                            -- Helper.db.barProfiles
 local unsettledSince, unsettledUntil, settleTimer, settleScheduledAt -- bars loading after login or a spec switch
 local settleToken = 0
-local SyncAutoUpdate, SyncPendingSlots, NoteUnlearnedSavedSpells, HasPendingWork, Character, pendingTimer, pendingUpdate
+local SyncAutoUpdate, SyncPendingSlots, NoteUnlearnedSavedSpells, HasPendingWork, Character, CancelAutoWork, pendingTimer, pendingUpdate
 local lastSpent, respecArmed, respecSession = {}, nil, nil
 local talentRescanUntil, talentRescanPending = nil, {}
 local justLearned, seenUnlearned = {}, {}
@@ -311,13 +311,14 @@ local function resolveMacro(want)
   return named == 1 and only or nil
 end
 local itemNameCache = {}
+local failedUnownedItems = {}
 local function ItemName(id)
   if itemNameCache[id] then
     return itemNameCache[id]
   end
   if C_Item and type(C_Item.IsItemDataCachedByID) == "function" and type(C_Item.GetItemNameByID) == "function" then
     local ok, cached = pcall(C_Item.IsItemDataCachedByID, id)
-    if ok and cached == true then
+    if ok and not T.Secret(cached) and cached == true then
       local nameOK, name = pcall(C_Item.GetItemNameByID, id)
       if nameOK and T.Text(name) then
         itemNameCache[id] = name
@@ -494,10 +495,12 @@ function Bars.ReadSlot(slot)
     return { kind = "spell", id = id, name = spell and spell.name, rank = spell and spell.rank }
   elseif kind == "macro" then
     local name = MacroName(slot)
-    local record=macroAt(id)
-    if record and (not name or record.name==name) then return record end
-    if name then return macroAt(resolveMacro({name=name})) or {kind="unknown"} end
-    return {kind="unknown"}
+    if subType == nil then
+      local record = macroAt(id)
+      if record and (not name or record.name == name) then return record end
+    end
+    if name then return macroAt(resolveMacro({ name = name })) or { kind = "unknown" } end
+    return { kind = "unknown" }
   elseif kind == "item" and T.Number(id) and id > 0 then
     return { kind = "item", id = id, name = ItemName(id) }
   elseif kind == "equipmentset" then
@@ -598,19 +601,23 @@ local function Matches(want, have, wantMaxRanks)
     if have.id == want.id then
       return true
     end
+    if T.KnownOverride and (T.KnownOverride(want.id) == have.id or T.KnownOverride(have.id) == want.id) then
+      return true
+    end
     if KeepLower(want, wantMaxRanks) then
       return false
     end
     local wantName = WantSpellName(want)
     local haveName = WantSpellName(have)
     -- A higher rank of the same spell, as rank upgrades leave it, while they are on.
-    if T.UpgradesOn() and wantName ~= nil and haveName == wantName and (have.rank or 0) >= (want.rank or 0) then
+    if T.UpgradesOn() and wantName ~= nil and haveName == wantName and (have.rank or 0) > (want.rank or 0) then
       return true
     end
-    -- An unranked spell whose saved ID was replaced by a newer tier/ID (e.g. Cooking Apprentice -> Expert),
-    -- even when rank upgrades are off.
-    if want.rank == nil and have.rank == nil and wantName ~= nil and haveName == wantName
-        and not T.Known(want.id) and T.Known(have.id) then
+    -- A spell whose saved ID was replaced/superseded (e.g. Cooking Apprentice -> Expert,
+    -- or Blizzard auto-replacing physical ranks like Rip R4 -> R5), even when rank upgrades are off.
+    local haveKnown = T.Known(have.id) or (T.KnownWithOverrides and T.KnownWithOverrides(have.id))
+    if wantName ~= nil and haveName == wantName and not T.Known(want.id) and haveKnown
+        and (have.rank or 0) >= (want.rank or 0) then
       return true
     end
     return false
@@ -644,7 +651,9 @@ end
 -- otherwise the saved rank, or an active override / the highest you know when that one is gone. nil when you know none.
 local function LoadSpellID(want, maxRanks)
   local name = WantSpellName(want)
+  local triedHighest = false
   if T.UpgradesOn() and name and not KeepLower(want, maxRanks) then
+    triedHighest = true
     local best = T.HighestKnown(name)
     if best then
       return best.id
@@ -657,8 +666,23 @@ local function LoadSpellID(want, maxRanks)
   if overrideID then
     return overrideID
   end
-  local best = name and T.HighestKnown(name)
-  return best and best.id or nil
+  if T.KnownWithOverrides and T.KnownWithOverrides(want.id) then
+    local isPassive = C_Spell and type(C_Spell.IsSpellPassive) == "function"
+    if not isPassive then
+      return want.id
+    end
+    local ok, passive = pcall(C_Spell.IsSpellPassive, want.id)
+    if not (ok and not T.Secret(passive) and (passive == true or passive == 1)) then
+      return want.id
+    end
+  end
+  if not triedHighest and name then
+    local best = T.HighestKnown(name)
+    if best then
+      return best.id
+    end
+  end
+  return nil
 end
 
 -- Whether a load could put `want` on a bar now (as PickUp checks, without picking anything up).
@@ -700,10 +724,11 @@ local function PickUp(want, maxRanks)
     end
     if type(T.PickupSpell) == "function" then
       local picked, kind, cursorID = T.PickupSpell(id)
-      if not picked or kind ~= "spell" or cursorID ~= id then
+      if not picked or kind ~= "spell"
+          or (cursorID ~= id and not (T.KnownOverride and T.KnownOverride(id) == cursorID)) then
         return nil, "the game didn't pick it up"
       end
-      return { kind = "spell", id = id }
+      return { kind = "spell", id = cursorID }
     end
     local pickup = C_Spell and C_Spell.PickupSpell or PickupSpell
     local kind, cursorID
@@ -782,7 +807,9 @@ local function Put(slot, want, maxRanks)
   local now = Bars.ReadSlot(slot)
   if now and now.kind == held.kind and
       (((held.kind == "macro" or held.kind == "equipmentset") and Matches(held, now))
-        or (held.kind ~= "macro" and held.kind ~= "equipmentset" and now.id == held.id)) then
+        or (held.kind ~= "macro" and held.kind ~= "equipmentset"
+          and (now.id == held.id or (held.kind == "spell" and T.KnownOverride
+            and (T.KnownOverride(held.id) == now.id or T.KnownOverride(now.id) == held.id))))) then
     return true, nil, true, now
   end
   return false, "the game didn't accept it", true, now
@@ -926,7 +953,10 @@ end
 local function MarkLoaded(character, spec, key, slotsOverride)
   character.active[spec] = key
   SetPending(character, spec, nil, nil)
-  SetBase(character, spec, key and character.profiles[key] and { key = key, slots = slotsOverride or Snapshot(spec).slots } or nil)
+  SetBase(character, spec, key and character.profiles[key] and {
+    key = key,
+    slots = slotsOverride and CopySlots(slotsOverride) or Snapshot(spec).slots,
+  } or nil)
 end
 
 -- A name as it is kept: no colour codes, no spaces at the ends, at most NAME_LIMIT letters.
@@ -1053,8 +1083,8 @@ end
 
 -- Loading -------------------------------------------------------------------------------------------------
 
-local function CancelActiveLoad()
-  if not activeLoad then return end
+local function CancelActiveLoad(superseded)
+  if not activeLoad then return nil end
   local prev = activeLoad
   prev.cancelled = true
   activeLoad = nil
@@ -1062,6 +1092,10 @@ local function CancelActiveLoad()
     applying = false
     T.EndOurs()
   end
+  if not superseded and prev.touched and type(prev.onCancel) == "function" then
+    pcall(prev.onCancel)
+  end
+  return prev
 end
 
 -- Puts `layout` onto the active spec, which must be `spec`. Returns true when it ran to the end (or began a
@@ -1088,9 +1122,14 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
     Say(title .. ": that layout is from another class; nothing changed.")
     return false
   end
-  CancelActiveLoad()
+  CancelAutoWork()
+  local supersededPrev = CancelActiveLoad(true)
+  local prevTouched = supersededPrev ~= nil and supersededPrev.touched == true
   local why = ChangeBlocker()
   if why then
+    if prevTouched and type(supersededPrev.onCancel) == "function" then
+      pcall(supersededPrev.onCancel)
+    end
     Say(("%s: nothing changed, %s."):format(title, why))
     return false
   end
@@ -1100,7 +1139,20 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
   for slot = 1, T.SLOT_LIMIT do
     local want, have = layout.slots[slot], current.slots[slot]
     local wantSpellID = (want and want.kind == "spell") and LoadSpellID(want, layoutMax) or nil
+    local liveSpellMatch = false
+    if want and want.kind == "spell" and have and have.kind == "spell" then
+      if Matches(want, have, layoutMax) then
+        liveSpellMatch = true
+      else
+        local wantName, haveName = WantSpellName(want), WantSpellName(have)
+        if wantName ~= nil and haveName == wantName and (have.rank or 0) >= (want.rank or 0) then
+          liveSpellMatch = true
+        end
+      end
+    end
     local wantUnlearnedSpell = trackPending and want ~= nil and want.kind == "spell" and wantSpellID == nil
+    local sameWantID = not wantSpellID or (have and (have.id == wantSpellID
+      or (T.KnownOverride and (T.KnownOverride(wantSpellID) == have.id or T.KnownOverride(have.id) == wantSpellID))))
     if want and want.kind == "item" and not ItemUtil.IsCached(want.id) then
       ItemUtil.RequestLoad(want.id)
     end
@@ -1108,7 +1160,8 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
       -- not readable when saved: left as it is
     elseif want == nil and T.IsTotemSlot(slot) then
       -- (an empty totem bar slot in the profile: the totem bar is never emptied, see Put)
-    elseif not wantUnlearnedSpell and Matches(want, have, layoutMax) and not (wantSpellID and have.id ~= wantSpellID) then
+    elseif (wantSpellID == nil and liveSpellMatch)
+        or (not wantUnlearnedSpell and Matches(want, have, layoutMax) and sameWantID) then
       -- (the right spell on a lower rank than a load gives, with rank upgrades on, is put on the higher rank)
       if want then right = right + 1 end
     elseif not Placeable(want) then
@@ -1133,11 +1186,21 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
   local nextIndex = 1
   local state = SpecState(character, spec)
   -- (a copy: the record in use must not be the undo's too)
-  local undoActive, undoBase = character.active[spec], CopyRecord(state.base)
+  local undoLayout = (prevTouched and supersededPrev.undoLayout) or current
+  local undoActive = prevTouched and supersededPrev.undoActive or character.active[spec]
+  local undoBase = prevTouched and supersededPrev.undoBase or CopyRecord(state.base)
   -- The game reports each slot change at once, inside PlaceAction and PickupAction: while the load runs, those
   -- are ReadyToWork's own changes, not "your button is back" (SlotChanged), and the record still belongs to the
   -- profile loaded before.
-  local job = { cancelled = false, finished = false }
+  local job = { cancelled = false, finished = false, touched = prevTouched,
+    undoLayout = undoLayout, undoActive = undoActive, undoBase = undoBase }
+  job.onCancel = function()
+    SetUndo(spec, { layout = undoLayout, active = undoActive, base = undoBase, edited = {} })
+    character.active[spec] = nil
+    state.base = nil
+    state.pending = nil
+    Changed()
+  end
   activeLoad = job
   applying = true
   T.BeginOurs()
@@ -1148,20 +1211,21 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
     if activeLoad == job then activeLoad = nil end
     applying = false
     T.EndOurs()
+    local anyTouched = touched or prevTouched
     if job.cancelled then
-      return false, touched
+      return false, anyTouched
     end
     -- "Undo the last load": the bars, the profile loaded, and its record, from before this load. Only when a slot
     -- was touched: a load that changed nothing must not replace the way back to the one before.
-    if touched then
-      SetUndo(spec, { layout = current, active = undoActive, base = undoBase, edited = {} })
+    if anyTouched then
+      SetUndo(spec, { layout = undoLayout, active = undoActive, base = undoBase, edited = {} })
     end
 
     local summary = ("%s: %d placed, %d cleared, %d already right."):format(title, placed, cleared, right)
     if stopped then
       summary = summary .. " Stopped early: " .. stopped .. "."
     end
-    if touched then
+    if anyTouched then
       summary = summary .. " Undo: /rtw bars undo."
     end
     local speak = stopped and Say or Report
@@ -1177,9 +1241,9 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
     local done = stopped == nil
     local pend = trackPending and next(pendingSlots) ~= nil and pendingSlots or nil
     if onDone then
-      onDone(done, touched, pend, afterSlots)
+      onDone(done, anyTouched, pend, afterSlots)
     end
-    return done, touched, pend, afterSlots
+    return done, anyTouched, pend, afterSlots
   end
 
   local function runBatch()
@@ -1199,6 +1263,7 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
         nextIndex = nextIndex + 1
         if step.want == nil then
           touched = true
+          job.touched = true
           cursorOps = cursorOps + 1
           local clearedOK, nowSlot = Clear(step.slot)
           afterSlots[step.slot] = nowSlot
@@ -1213,13 +1278,14 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
           end
           local done, reason, changed, nowSlot = Put(step.slot, step.want, layoutMax)
           touched = touched or changed
+          if touched then job.touched = true end
           if changed then
             afterSlots[step.slot] = nowSlot
           end
           if done then
             placed = placed + 1
           else
-            if trackPending and step.want.kind == "item" then
+            if trackPending and (step.want.kind == "item" or step.want.kind == "spell") then
               pendingSlots[step.slot] = true
             end
             problems[#problems + 1] = ("%s (slot %d): %s"):format(Label(step.want), step.slot, reason)
@@ -1277,6 +1343,9 @@ function Bars.SaveNew(rawName, forSpec)
     return false, "your spec changed"
   end
   local why = ReadBlocker()
+  if not why and CursorKind() ~= nil then
+    why = "put down what is on your cursor first"
+  end
   if why then
     Say("Not saved: " .. why .. ".")
     return false, why
@@ -1291,6 +1360,7 @@ function Bars.SaveNew(rawName, forSpec)
     Say("Not saved: " .. text .. ". Pick another name; delete the old one when you no longer want it.")
     return false, text
   end
+  CancelAutoWork()
   local layout = Snapshot(spec)
   character.profiles[Key(name)] = { name = name, layout = layout }
   MarkLoaded(character, spec, Key(name), layout.slots)
@@ -1362,7 +1432,7 @@ end
 -- The profile loaded on `spec` and the slots you changed since its record (`changed[slot] = now or false`),
 -- plus `count` and the current `bars` snapshot. nil when nothing is loaded or the bars can't be read now.
 -- Only reads, unless `commit` (an update, or your own edit).
-local function Changes(character, spec, commit)
+local function Changes(character, spec, commit, onlySlots)
   -- (only the active spec's bars can be read: asked about the other spec, there is no answer)
   if not character or not spec or spec ~= Bars.ActiveSpec() or ReadBlocker() then
     return nil
@@ -1378,7 +1448,8 @@ local function Changes(character, spec, commit)
   local recordMax = LayoutMaxRanks(record.slots)
   local bars = {}
   local changed, count = {}, 0
-  for slot = 1, T.SLOT_LIMIT do
+  local scoped = type(onlySlots) == "table"
+  local function checkSlot(slot)
     local now, want = Bars.ReadSlot(slot), layout.slots[slot]
     bars[slot] = now
     local was = record.slots[slot]
@@ -1392,9 +1463,20 @@ local function Changes(character, spec, commit)
     if differs and record.guess then
       differs = Restorable(now) and (was == nil or CanLoad(was))
     end
-    if differs then
+    if differs and (not scoped or onlySlots[slot]) then
       changed[slot] = now or false
       count = count + 1
+    end
+  end
+  if scoped and not record.guess then
+    for slot, on in pairs(onlySlots) do
+      if on and T.Number(slot) and slot >= 1 and slot <= T.SLOT_LIMIT then
+        checkSlot(slot)
+      end
+    end
+  else
+    for slot = 1, T.SLOT_LIMIT do
+      checkSlot(slot)
     end
   end
   if record.guess and commit then
@@ -1414,7 +1496,8 @@ local function Changes(character, spec, commit)
 end
 
 -- Puts the slots you changed into the profile loaded on this spec. `forName` is an optional expected profile name.
-function Bars.UpdateActive(forSpec, forName)
+-- `onlySlots` (optional table `{ [slot] = true }`) scopes auto-updates to verified edited/upgraded slots only.
+function Bars.UpdateActive(forSpec, forName, onlySlots)
   local spec = SpecFor(forSpec, "nothing updated")
   if not spec then
     return false, "your spec changed"
@@ -1444,11 +1527,15 @@ function Bars.UpdateActive(forSpec, forName)
     Say("Not updated: " .. why .. ".")
     return false, why
   end
-  local _, changed, count = Changes(character, spec, true)
+  CancelAutoWork()
+  local scoped = type(onlySlots) == "table"
+  local _, changed, count = Changes(character, spec, true, onlySlots)
   local total = count or 0
   if total == 0 then
     text = ('you haven\'t changed your bars since "%s" was loaded'):format(profile.name)
-    Say("Nothing to update: " .. text .. ".")
+    if not scoped then
+      Say("Nothing to update: " .. text .. ".")
+    end
     return false, text
   end
   -- Another spec with this profile loaded and no record of its own counts from the profile: before it changes,
@@ -1471,8 +1558,8 @@ function Bars.UpdateActive(forSpec, forName)
     for slot, on in pairs(oldPending) do
       if on and changed[slot] == nil then
         local entry = slots[slot]
-        if entry and ((entry.kind == "spell" and not LoadSpellID(entry, updatedMax))
-            or (entry.kind == "item" and not Matches(entry, Bars.ReadSlot(slot), updatedMax))) then
+        if entry and (entry.kind == "spell" or entry.kind == "item")
+            and not Matches(entry, Bars.ReadSlot(slot), updatedMax) then
           remainingPending = remainingPending or {}
           remainingPending[slot] = true
         end
@@ -1482,7 +1569,15 @@ function Bars.UpdateActive(forSpec, forName)
   -- (no copy of the old layout: 1.19.0's kept one, and Migrate turns any it finds into an "(earlier)" profile.
   -- The profile stays the spec's it was saved in: updated from the other spec, it still holds its own talents.)
   profile.layout = NewLayout(T.Number(layout.spec) and layout.spec or spec, slots)
-  MarkLoaded(character, spec, key)
+  if scoped and oldState and SameRecord(oldState.base, key) then
+    local baseSlots = CopySlots(oldState.base.slots)
+    for slot, now in pairs(changed) do
+      baseSlots[slot] = now or nil
+    end
+    MarkLoaded(character, spec, key, baseSlots)
+  else
+    MarkLoaded(character, spec, key)
+  end
   if remainingPending then
     SetPending(character, spec, key, remainingPending)
   end
@@ -1527,7 +1622,7 @@ local function scheduleAutoUpdate()
     autoTimer = nil
     local job = pendingUpdate
     if not job then return end
-    if not Helper.db.barProfiles.enabled or not AutoUpdateOn(job.state) or Bars.ActiveSpec() ~= job.spec
+    if applying or not Helper.db.barProfiles.enabled or not AutoUpdateOn(job.state) or Bars.ActiveSpec() ~= job.spec
         or RespecArmedFor(job.spec) or job.character.active[job.spec] ~= job.key then
       pendingUpdate = nil
       return
@@ -1544,34 +1639,53 @@ local function scheduleAutoUpdate()
     local layout = profile and profile.layout
     if type(layout) ~= "table" or type(layout.slots) ~= "table" then return end
     if not SameRecord(job.state.base, job.key) then
-      Changes(job.character, job.spec, true)
+      Changes(job.character, job.spec, true, job.slots)
     end
     local base = job.state.base
     if not SameRecord(base, job.key) then return end
     local layoutMax = LayoutMaxRanks(layout.slots)
     local recordMax = LayoutMaxRanks(base.slots)
+    local dirtySlots
     for slot in pairs(job.slots) do
       if SlotDiffers(layout.slots[slot], base.slots[slot], Bars.ReadSlot(slot), layoutMax, recordMax) then
-        if Bars.ActiveChanged(job.spec) then Bars.UpdateActive(job.spec, job.name) end
-        return
+        dirtySlots = dirtySlots or {}
+        dirtySlots[slot] = true
       end
+    end
+    if dirtySlots then
+      Bars.UpdateActive(job.spec, job.name, dirtySlots)
     end
   end)
 end
 
 SyncAutoUpdate = function()
   if not settings or not settings.enabled or applying or T.Ours() then return end
+  local job = pendingUpdate
+  if type(job) ~= "table" or type(job.slots) ~= "table" or next(job.slots) == nil then
+    return
+  end
   local spec = Bars.ActiveSpec()
-  if RespecArmedFor(spec) then return end
-  local character = spec and Character(false)
+  if not spec or spec ~= job.spec or RespecArmedFor(spec) then
+    CancelAutoWork()
+    return
+  end
+  local character = Character(false)
   local key = character and character.active[spec]
-  if not key then return end
+  if not character or character ~= job.character or not key or key ~= job.key then
+    CancelAutoWork()
+    return
+  end
   local state = character.specs[spec]
-  if not AutoUpdateOn(state) then return end
+  if not AutoUpdateOn(state) then
+    CancelAutoWork()
+    return
+  end
   if CursorKind() ~= nil or ReadBlocker() then return end
-  local profile, _, count = Changes(character, spec, false)
-  if profile and count > 0 then
-    Bars.UpdateActive(spec, profile.name)
+  local slots = job.slots
+  CancelAutoWork()
+  local profile = character.profiles[key]
+  if profile then
+    Bars.UpdateActive(spec, profile.name, slots)
   end
 end
 
@@ -1777,6 +1891,9 @@ function Bars.Rename(oldName, newName)
   for spec, key in pairs(character.active) do
     if key == oldKey then character.active[spec] = newKey end
   end
+  if type(pendingUpdate) == "table" and pendingUpdate.key == oldKey then
+    pendingUpdate.key = newKey
+  end
   for _, state in pairs(character.specs) do
     if type(state.base) == "table" and state.base.key == oldKey then state.base.key = newKey end
     if type(state.pending) == "table" and state.pending.key == oldKey then state.pending.key = newKey end
@@ -1803,6 +1920,9 @@ function Bars.Delete(rawName)
     return Missing(rawName)
   end
   local key = Key(profile.name)
+  if type(pendingUpdate) == "table" and pendingUpdate.key == key then
+    CancelAutoWork()
+  end
   character.profiles[key] = nil
   PurgeProfileRefs(character, key)
   local clearedRespec = false
@@ -1956,96 +2076,110 @@ SyncPendingSlots = function(forSpec)
   local recordMax = hasBase and LayoutMaxRanks(state.base.slots) or nil
   local placed, interrupted = {}, false
 
-  applying = true
-  T.BeginOurs()
-  local ok, err = pcall(function()
-    for _, slot in ipairs(slotsToCheck) do
-      if T.Locked() or Bars.ActiveSpec() ~= spec or CursorKind() ~= nil then
-        interrupted = true
-        break
-      end
-      local want = layout.slots[slot]
-      if not want or (want.kind ~= "spell" and want.kind ~= "item") then
+  local function PutGuarded(slot, want, maxRanks)
+    applying = true
+    T.BeginOurs()
+    local callOK, done, reason, changed, nowSlot = pcall(Put, slot, want, maxRanks)
+    applying = false
+    T.EndOurs()
+    if not callOK then
+      error(done, 0)
+    end
+    return done, reason, changed, nowSlot
+  end
+
+  for _, slot in ipairs(slotsToCheck) do
+    if T.Locked() or Bars.ActiveSpec() ~= spec or CursorKind() ~= nil then
+      interrupted = true
+      break
+    end
+    local want = layout.slots[slot]
+    if not want or (want.kind ~= "spell" and want.kind ~= "item") then
+      pending.slots[slot] = nil
+    elseif want.kind == "item" then
+      local now = Bars.ReadSlot(slot)
+      if Matches(want, now, layoutMax) then
+        if hasBase then state.base.slots[slot] = now end
         pending.slots[slot] = nil
-      elseif want.kind == "item" then
+      elseif not failedUnownedItems[want.id] and ItemUtil.CanPickupNow(want.id) then
+        local was = hasBase and state.base.slots[slot] or nil
+        local untouched = now == nil or Matches(was, now, recordMax)
+          or (now.kind == "item" and not ItemUtil.IsOwned(now.id))
+        if untouched and Replaceable(now) then
+          local done, _, _, nowSlot = PutGuarded(slot, want, layoutMax)
+          if done then
+            if hasBase then state.base.slots[slot] = nowSlot or Bars.ReadSlot(slot) end
+            pending.slots[slot] = nil
+            placed[#placed + 1] = ("%s (slot %d)"):format(Label(want), slot)
+          elseif not ItemUtil.IsOwned(want.id) then
+            failedUnownedItems[want.id] = true
+          end
+        elseif not untouched then
+          pending.slots[slot] = nil
+        end
+      end
+    else
+      local learnedID = LoadSpellID(want, layoutMax)
+      if learnedID ~= nil then
+        local uKey = UnlearnedKey(spec, key, slot)
         local now = Bars.ReadSlot(slot)
-        if Matches(want, now, layoutMax) then
+        local sameLearnedID = now and (now.id == learnedID
+          or (T.KnownOverride and (T.KnownOverride(learnedID) == now.id or T.KnownOverride(now.id) == learnedID)))
+        if Matches(want, now, layoutMax) and sameLearnedID then
           if hasBase then state.base.slots[slot] = now end
           pending.slots[slot] = nil
-        elseif ItemUtil.CanPickupNow(want.id) then
+          seenUnlearned[uKey] = nil
+        else
           local was = hasBase and state.base.slots[slot] or nil
           local untouched = now == nil or Matches(was, now, recordMax)
-            or (now.kind == "item" and not ItemUtil.IsOwned(now.id))
+            or (now.kind == "spell" and not CanLoad(now))
           if untouched and Replaceable(now) then
-            local done, _, _, nowSlot = Put(slot, want, layoutMax)
+            local done, _, _, nowSlot = PutGuarded(slot, want, layoutMax)
             if done then
               if hasBase then state.base.slots[slot] = nowSlot or Bars.ReadSlot(slot) end
               pending.slots[slot] = nil
+              seenUnlearned[uKey] = nil
               placed[#placed + 1] = ("%s (slot %d)"):format(Label(want), slot)
             end
           elseif not untouched then
             pending.slots[slot] = nil
           end
         end
-      else
-        local learnedID = LoadSpellID(want, layoutMax)
-        if learnedID ~= nil then
-          local uKey = UnlearnedKey(spec, key, slot)
-          local now = Bars.ReadSlot(slot)
-          if Matches(want, now, layoutMax) and now.id == learnedID then
-            if hasBase then state.base.slots[slot] = now end
-            pending.slots[slot] = nil
-            seenUnlearned[uKey] = nil
-          else
-            local was = hasBase and state.base.slots[slot] or nil
-            local untouched = now == nil or Matches(was, now, recordMax)
-              or (now.kind == "spell" and not CanLoad(now))
-            if untouched and Replaceable(now) then
-              local done, _, _, nowSlot = Put(slot, want, layoutMax)
-              if done then
-                if hasBase then state.base.slots[slot] = nowSlot or Bars.ReadSlot(slot) end
-                pending.slots[slot] = nil
-                seenUnlearned[uKey] = nil
-                placed[#placed + 1] = ("%s (slot %d)"):format(Label(want), slot)
-              end
-            elseif not untouched then
-              pending.slots[slot] = nil
-            end
-          end
-        end
       end
     end
+  end
 
-    if doRescan and not interrupted then
-      for slot = 1, T.SLOT_LIMIT do
-        if T.Locked() or Bars.ActiveSpec() ~= spec or CursorKind() ~= nil then
-          interrupted = true
-          break
-        end
-        if not pendingSet[slot] then
-          local want = layout.slots[slot]
-          if want and want.kind == "spell" then
-            local learnedID = LoadSpellID(want, layoutMax)
-            local uKey = UnlearnedKey(spec, key, slot)
-            if learnedID == nil then
-              seenUnlearned[uKey] = true
+  if doRescan and not interrupted then
+    for slot = 1, T.SLOT_LIMIT do
+      if T.Locked() or Bars.ActiveSpec() ~= spec or CursorKind() ~= nil then
+        interrupted = true
+        break
+      end
+      if not pendingSet[slot] then
+        local want = layout.slots[slot]
+        if want and want.kind == "spell" then
+          local learnedID = LoadSpellID(want, layoutMax)
+          local uKey = UnlearnedKey(spec, key, slot)
+          if learnedID == nil then
+            seenUnlearned[uKey] = true
+          else
+            local now = Bars.ReadSlot(slot)
+            local sameLearnedID = now and (now.id == learnedID
+              or (T.KnownOverride and (T.KnownOverride(learnedID) == now.id or T.KnownOverride(now.id) == learnedID)))
+            if Matches(want, now, layoutMax) and sameLearnedID then
+              seenUnlearned[uKey] = nil
             else
-              local now = Bars.ReadSlot(slot)
-              if Matches(want, now, layoutMax) and now.id == learnedID then
-                seenUnlearned[uKey] = nil
-              else
-                local emptyOrDead = (now == nil) or (now.kind == "spell" and not CanLoad(now))
-                if emptyOrDead and Replaceable(now) then
-                  local was = hasBase and state.base.slots[slot] or nil
-                  local qualifies = (now ~= nil) or (not Matches(want, was, layoutMax))
-                    or WasRecentlyLearned(want, learnedID) or (seenUnlearned[uKey] == true)
-                  if qualifies then
-                    local done, _, _, nowSlot = Put(slot, want, layoutMax)
-                    if done then
-                      if hasBase then state.base.slots[slot] = nowSlot or Bars.ReadSlot(slot) end
-                      seenUnlearned[uKey] = nil
-                      placed[#placed + 1] = ("%s (slot %d)"):format(Label(want), slot)
-                    end
+              local emptyOrDead = (now == nil) or (now.kind == "spell" and not CanLoad(now))
+              if emptyOrDead and Replaceable(now) then
+                local was = hasBase and state.base.slots[slot] or nil
+                local qualifies = (now ~= nil) or (not Matches(want, was, layoutMax))
+                  or WasRecentlyLearned(want, learnedID) or (seenUnlearned[uKey] == true)
+                if qualifies then
+                  local done, _, _, nowSlot = PutGuarded(slot, want, layoutMax)
+                  if done then
+                    if hasBase then state.base.slots[slot] = nowSlot or Bars.ReadSlot(slot) end
+                    seenUnlearned[uKey] = nil
+                    placed[#placed + 1] = ("%s (slot %d)"):format(Label(want), slot)
                   end
                 end
               end
@@ -2054,11 +2188,6 @@ SyncPendingSlots = function(forSpec)
         end
       end
     end
-  end)
-  applying = false
-  T.EndOurs()
-  if not ok then
-    error(err, 0)
   end
 
   if pending and next(pending.slots) == nil and state then
@@ -2230,7 +2359,7 @@ local function TalentPoints(spec)
   return nil, unspent
 end
 
-local function CancelAutoWork()
+CancelAutoWork = function()
   if autoTimer then
     autoTimer:Cancel()
     autoTimer = nil
@@ -2419,8 +2548,9 @@ function Bars.AutoUpdate(value)
   if not char then return false end
   local state = SpecState(char, spec)
   state.autoUpdate = value == true
-  if state.autoUpdate then
-    if Settled() and not ReadBlocker() and CursorKind() == nil then
+  if not state.autoUpdate then
+    CancelAutoWork()
+  elseif Settled() and not ReadBlocker() and CursorKind() == nil then
       SyncAutoUpdate()
     elseif not Settled() then
       Unsettle(true)
@@ -2431,7 +2561,6 @@ function Bars.AutoUpdate(value)
         if token == settleToken then SyncAutoUpdate() end
       end)
     end
-  end
   Changed()
   return state.autoUpdate == true
 end
@@ -2575,7 +2704,7 @@ Helper.Feature(function()
     if sp ~= nil then lastSpent[initSpec] = sp end
   end
   Helper.On("PLAYER_LEAVING_WORLD", function()
-    CancelActiveLoad()
+    CancelActiveLoad(false)
     CancelAutoWork()
     if pendingTimer then
       pendingTimer:Cancel()
@@ -2594,6 +2723,7 @@ Helper.Feature(function()
     end
   end)
   Helper.On("ACTIVE_TALENT_GROUP_CHANGED", function()
+    CancelAutoWork()
     if respecArmed and respecArmed.spec ~= Bars.ActiveSpec() then
       respecArmed = nil
     end
@@ -2633,7 +2763,7 @@ Helper.Feature(function()
   end)
   Helper.On("TALENTS_INVOLUNTARILY_RESET", function(isPetTalents)
     if T.Secret(isPetTalents) or isPetTalents == true or isPetTalents == 1 then return end
-    CancelActiveLoad()
+    CancelActiveLoad(false)
     local s = Bars.ActiveSpec()
     if s then HandleRespec(s, "reset") end
   end)
@@ -2660,11 +2790,13 @@ Helper.Feature(function()
     end
   end)
   Helper.On("PLAYER_EQUIPMENT_CHANGED", function()
+    for id in pairs(failedUnownedItems) do failedUnownedItems[id] = nil end
     if HasPendingWork() then
       SchedulePendingSync()
     end
   end)
   Helper.On("BAG_UPDATE_DELAYED", function()
+    for id in pairs(failedUnownedItems) do failedUnownedItems[id] = nil end
     if HasPendingWork() then
       SchedulePendingSync()
     end
@@ -2680,7 +2812,9 @@ Helper.Feature(function()
     NoteCursor()
     if not CursorKind() then
       SyncPendingSlots()
-      if pendingUpdate then scheduleAutoUpdate() end
+      if pendingUpdate then
+        if applying then CancelAutoWork() else scheduleAutoUpdate() end
+      end
     end
   end)
   -- (the totem flyout's choice, see YourEdit; ReadyToWork's own loads and rank upgrades aren't yours). The game
@@ -2697,7 +2831,9 @@ Helper.Feature(function()
     -- (your casts only: other units' cast events can carry a hidden unit)
     Helper.OnUnit(event, { "player" }, function()
       SyncPendingSlots()
-      if pendingUpdate then scheduleAutoUpdate() end
+      if pendingUpdate then
+        if applying then CancelAutoWork() else scheduleAutoUpdate() end
+      end
     end)
   end
   Helper.commands.bars = Command

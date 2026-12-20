@@ -77,8 +77,23 @@ function Train.IsOpen()
   return open == true
 end
 
+local function SafeServiceCost(index)
+  if type(GetTrainerServiceCost) ~= "function" then return nil, true end
+  local ok, rawCost, rawIsProf = pcall(GetTrainerServiceCost, index)
+  if not ok then return nil, true end
+  if issecretvalue and (issecretvalue(rawCost) or issecretvalue(rawIsProf)) then return nil, true end
+  local cost = Plain(rawCost)
+  local isProf = Plain(rawIsProf)
+  if type(cost) ~= "number" or cost ~= cost or cost < 0 or cost == math.huge then return nil, true end
+  local profFlag = (isProf == true) or (type(isProf) == "number" and isProf > 0)
+  return cost, profFlag
+end
+
 function Train.Scan()
-  local availFilter = type(GetTrainerServiceTypeFilter) == "function" and Read(GetTrainerServiceTypeFilter, "available") or nil
+  local availFilter
+  if type(GetTrainerServiceTypeFilter) == "function" then
+    availFilter = Read(GetTrainerServiceTypeFilter, "available")
+  end
   local empty = {
     entries = {},
     affordable = 0,
@@ -100,11 +115,10 @@ function Train.Scan()
     --   GetTrainerServiceCost(i) -> moneyCost, isProfession
     local name, serviceType, _, _, subText = ReadMulti(GetTrainerServiceInfo, i)
     if serviceType == "available" then
-      local cost, isProfession = ReadMulti(GetTrainerServiceCost, i)
-      cost = tonumber(cost) or 0
+      local cost, isProfession = SafeServiceCost(i)
       if isProfession then
         empty.skippedProfession = empty.skippedProfession + 1
-      else
+      elseif cost ~= nil then
         local canAfford = remaining >= cost
         empty.total = empty.total + 1
         empty.totalCost = empty.totalCost + cost
@@ -148,10 +162,9 @@ local function NextCandidate()
   for i = 1, count do
     local name, serviceType, _, _, subText = ReadMulti(GetTrainerServiceInfo, i)
     if serviceType == "available" then
-      local cost, isProfession = ReadMulti(GetTrainerServiceCost, i)
-      cost = tonumber(cost) or 0
+      local cost, isProfession = SafeServiceCost(i)
       local key = ServiceKey(name, subText)
-      if not isProfession and cost <= money and (failedCounts[key] or 0) < MAX_RETRIES then
+      if not isProfession and cost ~= nil and cost <= money and (failedCounts[key] or 0) < MAX_RETRIES then
         return {
           index = i,
           name = name,
@@ -171,6 +184,14 @@ end
 
 function Train.Stop(cancelled)
   local wasRunning = running
+  if not wasRunning then
+    UpdateUI()
+    return
+  end
+  if open and pending and CountServiceAvailable(pending.key) < (pending.countBefore or 1) then
+    trained = trained + 1
+    trainedCost = trainedCost + (pending.cost or 0)
+  end
   running = false
   stepping = false
   driver:SetScript("OnUpdate", nil)
@@ -181,7 +202,7 @@ function Train.Stop(cancelled)
   if wasRunning and trained > 0 and settings and settings.reportChat ~= false and not (Helper.ChatMuted and Helper.ChatMuted()) then
     local nowMoney = Read(GetMoney) or startMoney
     local spent = math.max(0, startMoney - nowMoney)
-    if spent == 0 and trainedCost > 0 then spent = trainedCost end
+    if spent < trainedCost then spent = trainedCost end
     local isTrade = wasTrade or (Read(IsTradeskillTrainer) == true)
     local noun = isTrade and (trained == 1 and "recipe" or "recipes") or (trained == 1 and "spell" or "spells")
     local costSuffix = spent > 0 and (" for " .. Helper.Money(spent)) or ""
@@ -242,6 +263,10 @@ local function Step()
     Train.Stop(true)
     return
   end
+  if _G.ClassTrainerFrame and _G.ClassTrainerFrame.IsShown and not _G.ClassTrainerFrame:IsShown() then
+    Train.Stop(true)
+    return
+  end
   if InCombatLockdown and InCombatLockdown() then
     Train.Stop(true)
     return
@@ -274,7 +299,7 @@ function Train.Start()
   startedAsTradeskill = Read(IsTradeskillTrainer) == true
   pending = nil
   Wipe(failedCounts)
-  lastTick = 0
+  lastTick = GetTime()
   driver:SetScript("OnUpdate", function()
     if not running then return end
     local now = GetTime()
@@ -371,6 +396,7 @@ EnsureUI = function()
     trainerBar.btn = MakeBarButton(trainerBar, "ReadyToWorkTrainAllButton", "Train all", "primary")
     trainerBar.btn:SetSize(92, 24)
     trainerBar.btn:SetPoint("RIGHT", -6, 0)
+    if trainerBar.btn.SetMotionScriptsWhileDisabled then trainerBar.btn:SetMotionScriptsWhileDisabled(true) end
     trainerBar.btn:SetScript("OnClick", function() Train.Start() end)
     trainerBar.btn:SetScript("OnEnter", function(self)
       if not _G.GameTooltip then return end
@@ -417,7 +443,9 @@ EnsureUI = function()
     if not hookedTrainer and type(host.HookScript) == "function" then
       hookedTrainer = true
       pcall(host.HookScript, host, "OnShow", UpdateUI)
-      pcall(host.HookScript, host, "OnHide", UpdateUI)
+      pcall(host.HookScript, host, "OnHide", function()
+        if running then Train.Stop(true) else UpdateUI() end
+      end)
     end
   end
 end
@@ -436,6 +464,7 @@ Helper.Feature(function()
     open = true
     EnsureUI()
     UpdateUI()
+    if Helper.RefreshSettings then Helper.RefreshSettings("Train all") end
   end)
 
   Helper.On("TRAINER_UPDATE", function()
@@ -453,9 +482,9 @@ Helper.Feature(function()
   end)
 
   Helper.On("PLAYER_ENTERING_WORLD", function()
-    if running then Train.Stop(true) end
     open = false
-    UpdateUI()
+    if running then Train.Stop(true) else UpdateUI() end
+    if Helper.RefreshSettings then Helper.RefreshSettings("Train all") end
   end)
 
   Helper.On("PLAYER_MONEY", function()
@@ -463,9 +492,9 @@ Helper.Feature(function()
   end)
 
   Helper.On("TRAINER_CLOSED", function()
-    Train.Stop(running == true)
     open = false
-    UpdateUI()
+    if running then Train.Stop(true) else UpdateUI() end
+    if Helper.RefreshSettings then Helper.RefreshSettings("Train all") end
   end)
 
   local function command(rest)

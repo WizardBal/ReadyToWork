@@ -19,10 +19,10 @@ BINDING_NAME_READYTOWORK_LOOT_PASS = "Loot roll: Pass (item #1 in queue)"
 function ReadyToWork_Binding(which)
   if not Helper.db then return end
   if which == "settings" then
-    Helper.OpenSettings()
+    if Helper.OpenSettings then Helper.OpenSettings() end
   elseif which == "unlock" then
-    Helper.commands.unlock()
-  elseif type(which) == "string" and which:match("^talk ") and Helper.Talk then
+    if Helper.commands and Helper.commands.unlock then Helper.commands.unlock() end
+  elseif type(which) == "string" and which:match("^talk ") and Helper.Talk and Helper.Talk.Flip then
     Helper.Talk.Flip(which:sub(6))
   elseif type(which) == "string" and which:match("^loot ") and Helper.LootRoll and Helper.LootRoll.RollNext then
     Helper.LootRoll.RollNext(which:sub(6))
@@ -60,11 +60,13 @@ local function BuildPanel()
   text:SetText("ReadyToWork has its own settings window, with every helper's options, a search box and one Undo for every change. Open it here, with /rtw settings, by right-clicking ReadyToWork's minimap button, or from the Settings button beside the open fan.")
   -- (Blizzard's options panel is closed first, out of combat only, so ReadyToWork's window isn't hidden behind it)
   local function CloseOptions()
-    if SettingsPanel and SettingsPanel.Close and not InCombatLockdown() then pcall(SettingsPanel.Close, SettingsPanel) end
+    if SettingsPanel and SettingsPanel.Close and not (InCombatLockdown and InCombatLockdown()) then
+      pcall(SettingsPanel.Close, SettingsPanel)
+    end
   end
   local buttons = {
-    { "Open ReadyToWork settings", function() CloseOptions(); Helper.OpenSettings("home") end },
-    { "Unlock frames", function() CloseOptions(); Helper.commands.unlock() end },
+    { "Open ReadyToWork settings", function() CloseOptions(); if Helper.OpenSettings then Helper.OpenSettings("home") end end },
+    { "Unlock frames", function() CloseOptions(); if Helper.commands and Helper.commands.unlock then Helper.commands.unlock() end end },
     { "Key bindings", function() Helper.OpenKeyBindings() end },
   }
   local previous
@@ -80,6 +82,7 @@ local function BuildPanel()
 end
 
 Helper.Feature(function()
+  if category then return end
   if not (Settings and Settings.RegisterCanvasLayoutCategory and Settings.RegisterAddOnCategory) then return end
   local ok, made = pcall(function()
     local registered = Settings.RegisterCanvasLayoutCategory(BuildPanel(), "ReadyToWork")

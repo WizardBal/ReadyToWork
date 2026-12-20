@@ -89,6 +89,10 @@ local function Read(getter, ...)
   end
 end
 
+local function IsFiniteNumber(value)
+  return Readable(value) and type(value) == "number" and value == value and value > -math.huge and value < math.huge
+end
+
 local function Normalize(text)
   if not Readable(text) or type(text) ~= "string" then
     return
@@ -177,14 +181,14 @@ local function IndexObjectives()
                 if label then
                   local kind = Public(objective.type)
                   local have, need = Public(objective.numFulfilled), Public(objective.numRequired)
-                  if type(have) ~= "number" or type(need) ~= "number" then
+                  if not IsFiniteNumber(have) or not IsFiniteNumber(need) then
                     have, need = textHave, textNeed
                   end
                   local unfinished = (kind == "monster" or kind == "item")
                     and Public(objective.finished) == false
                     and IsUnfinished(have, need)
-                  local remaining = unfinished and type(have) == "number" and type(need) == "number"
-                    and need > have and (need - have) or nil
+                  local remaining = unfinished and IsFiniteNumber(have) and IsFiniteNumber(need)
+                    and have >= 0 and need > have and (need - have) or nil
                   -- (two objectives with the same text: an unfinished one wins, a finished one never overwrites it)
                   if unfinished then
                     local existing = labels[label]
@@ -198,10 +202,15 @@ local function IndexObjectives()
                       local candEntry = candByText[rawText]
                       if not candEntry then
                         local texts = { rawText }
-                        if type(have) == "number" and type(need) == "number" and need > 0 then
+                        if IsFiniteNumber(have) and IsFiniteNumber(need) and need > 0 then
                           local colonBody = rawText:match("^(.-)%s*:%s*%d+%s*/%s*%d+$")
                           if colonBody and colonBody ~= "" then
                             texts[2] = ("%d/%d %s"):format(have, need, colonBody)
+                          else
+                            local slashBody = rawText:match("^%d+%s*/%s*%d+%s+(.+)$")
+                            if slashBody and slashBody ~= "" then
+                              texts[2] = ("%s: %d/%d"):format(slashBody, have, need)
+                            end
                           end
                         end
                         candEntry = {
@@ -509,6 +518,10 @@ local function MatchTooltip(data)
         if #shown < 6 then
           shown[#shown + 1] = "quest " .. (title or ("#" .. tostring(id))) .. (labels and "" or " (nothing of it left to do)")
         end
+      elseif title ~= nil and idByTitle[title] ~= false then
+        -- Readable quest title that is not one of yours (e.g. a party member's quest).
+        labels = nil
+        if #shown < 6 then shown[#shown + 1] = "other quest " .. title end
       else
         -- The game won't say which quest: its objective lines are matched against all of yours.
         unnamedQuest = true
@@ -548,7 +561,7 @@ local function MatchTooltip(data)
   end
   local detail = #shown > 0 and ("its tooltip showed: " .. table.concat(shown, ", ")) or nil
   if hidden or unnamedQuest then
-    if CanMatchSecret() then
+    if (hidden or not readableObjective) and CanMatchSecret() then
       local ok, secretPayload = pcall(MatchSecretTooltip, lines)
       if ok and type(secretPayload) == "table" then
         return "secret", "secret", nil, secretPayload
@@ -795,6 +808,87 @@ local function DifficultyColor(unit)
 end
 
 -- High-contrast remaining count pill layered on top of a marker or preview icon.
+local function ClampChannel(value, fallback)
+  if not IsFiniteNumber(value) then return fallback end
+  if value < 0 then return 0 end
+  if value > 1 then return 1 end
+  return value
+end
+
+local function NormalizeBadgeFontSize(iconSize)
+  local sz = (IsFiniteNumber(iconSize) and iconSize > 0) and iconSize or 22
+  return math.max(9, math.min(16, math.floor(sz * 0.48 + 0.5)))
+end
+
+local function ApplyBadgeFont(frame, fontSize)
+  if frame.countFontSize == fontSize or not frame.countText or type(frame.countText.SetFont) ~= "function" then
+    return
+  end
+  local face = Read(frame.countText.GetFont, frame.countText)
+  if type(face) ~= "string" or face == "" then
+    face = "Fonts\\FRIZQT__.TTF"
+  end
+  local ok, applied = pcall(frame.countText.SetFont, frame.countText, face, fontSize, "OUTLINE")
+  if (not ok or applied == false) and face ~= "Fonts\\FRIZQT__.TTF" then
+    ok, applied = pcall(frame.countText.SetFont, frame.countText, "Fonts\\FRIZQT__.TTF", fontSize, "OUTLINE")
+  end
+  if ok and applied ~= false then
+    frame.countFontSize = fontSize
+  end
+end
+
+local function HideBadge(frame, clearText)
+  if not frame then return end
+  frame.count = nil
+  frame.countColor = nil
+  if frame.countBg then
+    frame.countBg:Hide()
+    frame.countBg:SetAlpha(1)
+  end
+  if frame.countBorder then
+    frame.countBorder:Hide()
+    frame.countBorder:SetAlpha(1)
+  end
+  if frame.countText then
+    frame.countText:Hide()
+    frame.countText:SetAlpha(1)
+    if clearText and type(frame.countText.SetText) == "function" then
+      pcall(frame.countText.SetText, frame.countText, "")
+    end
+  end
+end
+
+-- Computes a tightly bounded pill width for 1-3 ASCII count glyphs ("1".."99", "99+").
+-- Rejects implausible/corrupted/uninitialized FontString widths (e.g. >200px on NamePlates)
+-- so the pill never stretches wildly across the screen.
+local function MeasureBadgePillSize(label, fontSize, fontString)
+  local pillH = math.max(13, fontSize + 4)
+  local len = #label
+  local minTextW = len * fontSize * 0.58
+  local estTextW = len * fontSize * 0.62
+  local maxTextW = math.ceil(len * fontSize * 0.92) + 2
+  local maxPillW = math.max(pillH, maxTextW + 6)
+
+  local measuredW
+  if fontString then
+    local rawW
+    if type(fontString.GetUnboundedStringWidth) == "function" then
+      rawW = Read(fontString.GetUnboundedStringWidth, fontString)
+    end
+    if not (IsFiniteNumber(rawW) and rawW > 0 and rawW <= maxTextW) then
+      if type(fontString.GetStringWidth) == "function" then
+        rawW = Read(fontString.GetStringWidth, fontString)
+      end
+    end
+    if IsFiniteNumber(rawW) and rawW > 0 and rawW <= maxTextW then
+      measuredW = math.max(rawW, minTextW)
+    end
+  end
+  local textW = measuredW or estTextW
+  local pillW = math.max(pillH, math.min(maxPillW, math.ceil(textW) + 6))
+  return pillW, pillH
+end
+
 local function AttachBadge(frame, anchor, parent)
   local host = parent or frame
   local W = Helper.Widgets
@@ -817,6 +911,8 @@ local function AttachBadge(frame, anchor, parent)
   if frame.countText.SetDrawLayer then frame.countText:SetDrawLayer("OVERLAY", 3) end
   frame.countText:SetPoint("CENTER", frame.countBg, "CENTER", 0, 0)
   frame.countText:SetJustifyH("CENTER")
+  if frame.countText.SetWordWrap then pcall(frame.countText.SetWordWrap, frame.countText, false) end
+  if frame.countText.SetMaxLines then pcall(frame.countText.SetMaxLines, frame.countText, 1) end
   frame.countText:SetTextColor(DEFAULT_BADGE_COLOR[1], DEFAULT_BADGE_COLOR[2], DEFAULT_BADGE_COLOR[3], 1)
   frame.countText:SetShadowOffset(1, -1)
   frame.countText:SetShadowColor(0, 0, 0, 0.95)
@@ -824,36 +920,38 @@ local function AttachBadge(frame, anchor, parent)
 end
 
 local function UpdateBadge(frame, count, iconSize, show, r, g, b)
-  local visible = show ~= false and type(count) == "number" and count > 0
+  if not frame then return end
+  local normalized = IsFiniteNumber(count) and math.floor(count + 0.5) or nil
+  local visible = show ~= false and normalized ~= nil and normalized > 0
   if not visible then
-    frame.count = nil
-    frame.countColor = nil
-    if frame.countBg then frame.countBg:Hide() end
-    if frame.countBorder then frame.countBorder:Hide() end
-    if frame.countText then frame.countText:Hide() end
+    HideBadge(frame, false)
     return
   end
-  local label = count > 99 and "99+" or tostring(count)
-  iconSize = type(iconSize) == "number" and iconSize or 22
-  local fontSize = math.max(9, math.min(16, math.floor(iconSize * 0.48 + 0.5)))
-  if frame.countFontSize ~= fontSize and frame.countText.SetFont then
-    local face = (frame.countText.GetFont and frame.countText:GetFont()) or "Fonts\\FRIZQT__.TTF"
-    pcall(frame.countText.SetFont, frame.countText, face, fontSize, "OUTLINE")
-    frame.countFontSize = fontSize
+  if not frame.countBg or not frame.countText then return end
+  local label = normalized > 99 and "99+" or tostring(normalized)
+  local fontSize = NormalizeBadgeFontSize(iconSize)
+  ApplyBadgeFont(frame, fontSize)
+  r = ClampChannel(r, DEFAULT_BADGE_COLOR[1])
+  g = ClampChannel(g, DEFAULT_BADGE_COLOR[2])
+  b = ClampChannel(b, DEFAULT_BADGE_COLOR[3])
+  local cc = frame.countColor
+  local colorChanged = not cc or cc[1] ~= r or cc[2] ~= g or cc[3] ~= b
+  if colorChanged then
+    if not cc then
+      frame.countColor = { r, g, b }
+    else
+      cc[1], cc[2], cc[3] = r, g, b
+    end
+    frame.countText:SetTextColor(r, g, b, 1)
+    if frame.countBorder and Helper.Widgets then
+      Helper.Widgets.SetColor(frame.countBorder, r, g, b, 0.85)
+    end
   end
-  r = type(r) == "number" and r or DEFAULT_BADGE_COLOR[1]
-  g = type(g) == "number" and g or DEFAULT_BADGE_COLOR[2]
-  b = type(b) == "number" and b or DEFAULT_BADGE_COLOR[3]
-  frame.countText:SetTextColor(r, g, b, 1)
-  if frame.countBorder and Helper.Widgets then
-    Helper.Widgets.SetColor(frame.countBorder, r, g, b, 0.85)
+  if type(frame.countText.SetWidth) == "function" then
+    pcall(frame.countText.SetWidth, frame.countText, 0)
   end
-  frame.countColor = { r, g, b }
   frame.countText:SetText(label)
-  local pillH = math.max(13, fontSize + 4)
-  local rawW = frame.countText.GetStringWidth and frame.countText:GetStringWidth()
-  local textW = (Readable(rawW) and type(rawW) == "number") and rawW or 0
-  local pillW = math.max(pillH, math.ceil(math.max(textW, #label * fontSize * 0.58)) + 6)
+  local pillW, pillH = MeasureBadgePillSize(label, fontSize, frame.countText)
   frame.countBg:SetSize(pillW, pillH)
   frame.countBg:SetAlpha(1)
   frame.countBg:Show()
@@ -863,39 +961,39 @@ local function UpdateBadge(frame, count, iconSize, show, r, g, b)
   end
   frame.countText:SetAlpha(1)
   frame.countText:Show()
-  frame.count = count
+  frame.count = normalized
 end
 
 local function UpdateBadgeSecret(frame, hasCountAlpha, countText, iconSize, show, r, g, b)
+  if not frame then return end
   if show == false then
-    frame.count = nil
-    frame.countColor = nil
-    if frame.countBg then frame.countBg:Hide() end
-    if frame.countBorder then frame.countBorder:Hide() end
-    if frame.countText then frame.countText:Hide() end
+    HideBadge(frame, false)
     return
   end
-  iconSize = type(iconSize) == "number" and iconSize or 22
-  local fontSize = math.max(9, math.min(16, math.floor(iconSize * 0.48 + 0.5)))
-  if frame.countFontSize ~= fontSize and frame.countText.SetFont then
-    local face = (frame.countText.GetFont and frame.countText:GetFont()) or "Fonts\\FRIZQT__.TTF"
-    pcall(frame.countText.SetFont, frame.countText, face, fontSize, "OUTLINE")
-    frame.countFontSize = fontSize
+  if not frame.countBg or not frame.countText then return end
+  local fontSize = NormalizeBadgeFontSize(iconSize)
+  ApplyBadgeFont(frame, fontSize)
+  r = ClampChannel(r, DEFAULT_BADGE_COLOR[1])
+  g = ClampChannel(g, DEFAULT_BADGE_COLOR[2])
+  b = ClampChannel(b, DEFAULT_BADGE_COLOR[3])
+  local cc = frame.countColor
+  if not cc or cc[1] ~= r or cc[2] ~= g or cc[3] ~= b then
+    if not cc then
+      frame.countColor = { r, g, b }
+    else
+      cc[1], cc[2], cc[3] = r, g, b
+    end
+    frame.countText:SetTextColor(r, g, b, 1)
+    if frame.countBorder and Helper.Widgets then
+      Helper.Widgets.SetColor(frame.countBorder, r, g, b, 0.85)
+    end
   end
-  r = type(r) == "number" and r or DEFAULT_BADGE_COLOR[1]
-  g = type(g) == "number" and g or DEFAULT_BADGE_COLOR[2]
-  b = type(b) == "number" and b or DEFAULT_BADGE_COLOR[3]
-  frame.countText:SetTextColor(r, g, b, 1)
-  if frame.countBorder and Helper.Widgets then
-    Helper.Widgets.SetColor(frame.countBorder, r, g, b, 0.85)
+  if not IsSecret(hasCountAlpha) then
+    hasCountAlpha = ClampChannel(hasCountAlpha, 0)
   end
-  if not IsSecret(hasCountAlpha) and hasCountAlpha == nil then
-    hasCountAlpha = 0
-  end
-  if not IsSecret(countText) and countText == nil then
+  if not IsSecret(countText) and type(countText) ~= "string" then
     countText = ""
   end
-  frame.countColor = { r, g, b }
   frame.count = nil
   frame.countText:SetText(countText)
   local pillH = math.max(13, fontSize + 4)
@@ -910,6 +1008,14 @@ local function UpdateBadgeSecret(frame, hasCountAlpha, countText, iconSize, show
   end
   frame.countText:SetAlpha(hasCountAlpha)
   frame.countText:Show()
+end
+
+local function MarkerSize()
+  local sz = settings and settings.size
+  if not IsFiniteNumber(sz) or sz < 12 or sz > 40 then
+    return 22
+  end
+  return math.floor(sz + 0.5)
 end
 
 local function NewMarker(parent)
@@ -930,13 +1036,18 @@ local function NewMarker(parent)
 end
 
 local function SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
-  local size = settings.size
+  local size = MarkerSize()
   if kind == "secret" then
     local payload = remaining
     if IsSecret(payload) or type(payload) ~= "table" then return end
     local dual = payload.hasKillSlot and payload.hasLootSlot
+    local targetW = dual and (size * 2 + DUAL_GAP) or size
+    if marker.width ~= targetW or marker.size ~= size then
+      marker:SetSize(targetW, size)
+      marker.width, marker.size = targetW, size
+    end
     local firstIsLoot = not payload.hasKillSlot and payload.hasLootSlot
-    local firstArt = iconsByKey[firstIsLoot and settings.lootIcon or settings.killIcon]
+    local firstArt = iconsByKey[firstIsLoot and settings.lootIcon or settings.killIcon] or ICONS[1]
     if marker.art ~= firstArt then
       marker.icon:SetTexture(firstArt.texture)
       marker.icon:SetTexCoord(0, 1, 0, 1)
@@ -954,7 +1065,7 @@ local function SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
       size, settings.showCount ~= false, r, g, b)
     if dual then
       local second = marker.second
-      local lootArt = iconsByKey[settings.lootIcon]
+      local lootArt = iconsByKey[settings.lootIcon] or ICONS[3] or ICONS[1]
       if second.art ~= lootArt then
         second.icon:SetTexture(lootArt.texture)
         second.icon:SetTexCoord(0, 1, 0, 1)
@@ -972,26 +1083,22 @@ local function SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
       second:SetAlpha(payload.lootAlpha)
       UpdateBadgeSecret(second, payload.lootHasCount, payload.lootCountText, size, settings.showCount ~= false, r, g, b)
       second:Show()
-      if marker.width ~= size * 2 + DUAL_GAP or marker.size ~= size then
-        marker:SetSize(size * 2 + DUAL_GAP, size)
-        marker.width, marker.size = size * 2 + DUAL_GAP, size
-      end
     else
       if marker.second then
         marker.second:Hide()
-        marker.second.count = nil
-        marker.second.countColor = nil
-      end
-      if marker.width ~= size or marker.size ~= size then
-        marker:SetSize(size, size)
-        marker.width, marker.size = size, size
+        HideBadge(marker.second, false)
       end
     end
     return
   end
 
   local dual = kind == "both"
-  local art = iconsByKey[kind == "item" and settings.lootIcon or settings.killIcon]
+  local targetW = dual and (size * 2 + DUAL_GAP) or size
+  if marker.width ~= targetW or marker.size ~= size then
+    marker:SetSize(targetW, size)
+    marker.width, marker.size = targetW, size
+  end
+  local art = iconsByKey[kind == "item" and settings.lootIcon or settings.killIcon] or ICONS[1]
   if marker.art ~= art then
     marker.icon:SetTexture(art.texture)
     marker.icon:SetTexCoord(0, 1, 0, 1)
@@ -1006,7 +1113,7 @@ local function SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
   UpdateBadge(marker, remaining, size, settings.showCount ~= false, r, g, b)
   if dual then
     local second = marker.second
-    local lootArt = iconsByKey[settings.lootIcon]
+    local lootArt = iconsByKey[settings.lootIcon] or ICONS[3] or ICONS[1]
     if second.art ~= lootArt then
       second.icon:SetTexture(lootArt.texture)
       second.icon:SetTexCoord(0, 1, 0, 1)
@@ -1024,32 +1131,27 @@ local function SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
     second:SetAlpha(1)
     UpdateBadge(second, extraRemaining, size, settings.showCount ~= false, r, g, b)
     second:Show()
-    if marker.width ~= size * 2 + DUAL_GAP or marker.size ~= size then
-      marker:SetSize(size * 2 + DUAL_GAP, size)
-      marker.width, marker.size = size * 2 + DUAL_GAP, size
-    end
   else
     if marker.second then
       marker.second:Hide()
-      marker.second.count = nil
-      marker.second.countColor = nil
-    end
-    if marker.width ~= size or marker.size ~= size then
-      marker:SetSize(size, size)
-      marker.width, marker.size = size, size
+      HideBadge(marker.second, true)
     end
   end
 end
 
 local function PaintMarker(marker, anchor, kind, placement, remaining, extraRemaining, r, g, b)
-  placement=placement or settings.placement
-  SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
+  placement = placement or settings.placement
+  local position = PLACEMENTS[placement]
+  if not position then
+    placement = "above"
+    position = PLACEMENTS.above
+  end
   if marker.anchor ~= anchor or marker.placement ~= placement then
-    local position = PLACEMENTS[placement]
     marker:ClearAllPoints()
     marker:SetPoint(position[1], anchor, position[2], position[3], position[4])
     marker.anchor, marker.placement = anchor, placement
   end
+  SetMarkerArt(marker, kind, remaining, extraRemaining, r, g, b)
 end
 
 local function HideMarker(unit)
@@ -1060,6 +1162,8 @@ local function HideMarker(unit)
     marker:Hide()
     marker:ClearAllPoints()
     marker:SetParent(UIParent)
+    local clearText = not marker.secretMode
+    HideBadge(marker, clearText)
     marker.anchor, marker.count, marker.extraCount, marker.secretPayload = nil, nil, nil, nil
     if marker.first then
       marker.first:SetAlpha(1)
@@ -1067,8 +1171,7 @@ local function HideMarker(unit)
     if marker.second then
       marker.second:SetAlpha(1)
       marker.second:Hide()
-      marker.second.count = nil
-      marker.second.countColor = nil
+      HideBadge(marker.second, clearText)
     end
     markers[unit] = nil
     local pool = marker.secretMode and spareSecretMarkers or spareMarkers
@@ -1128,6 +1231,8 @@ end
 local function HideOneCursorMarker(marker)
   if marker then
     marker:Hide()
+    local clearText = not marker.secretMode
+    HideBadge(marker, clearText)
     marker.guid, marker.plate, marker.extraCount = nil, nil, nil
     if marker.first then
       marker.first:SetAlpha(1)
@@ -1135,8 +1240,7 @@ local function HideOneCursorMarker(marker)
     if marker.second then
       marker.second:SetAlpha(1)
       marker.second:Hide()
-      marker.second.count = nil
-      marker.second.countColor = nil
+      HideBadge(marker.second, clearText)
     end
   end
 end
@@ -1147,14 +1251,14 @@ local function HideCursorMarker()
 end
 
 local function PositionAtCursor(marker)
-  local x,y=Read(GetCursorPosition)
-  local scale=UIParent:GetEffectiveScale()
-  if type(x)~="number" or type(y)~="number" or not scale or scale<=0 then return false end
-  x,y=x/scale,y/scale+12
-  if marker.x~=x or marker.y~=y then
+  local x, y = Read(GetCursorPosition)
+  local scale = Read(UIParent.GetEffectiveScale, UIParent)
+  if not IsFiniteNumber(x) or not IsFiniteNumber(y) or not IsFiniteNumber(scale) or scale <= 0 then return false end
+  x, y = x / scale, y / scale + 12
+  if marker.x ~= x or marker.y ~= y then
     marker:ClearAllPoints()
-    marker:SetPoint("BOTTOM",UIParent,"BOTTOMLEFT",x,y)
-    marker.x,marker.y=x,y
+    marker:SetPoint("BOTTOM", UIParent, "BOTTOMLEFT", x, y)
+    marker.x, marker.y = x, y
   end
   return true
 end
@@ -1187,7 +1291,7 @@ local function ShowMarker(unit, plate, kind, remaining, extraRemaining)
   local frame = Public(plate.UnitFrame)
   local bar = HealthBar(plate)
   local level = Read((frame or plate).GetFrameLevel, frame or plate)
-  if type(level) == "number" then marker:SetFrameLevel(level + 2) end
+  if IsFiniteNumber(level) then marker:SetFrameLevel(level + 2) end
   local r, g, b = DifficultyColor(unit)
   PaintMarker(marker, bar or plate, kind, not bar and "above" or nil, remaining, extraRemaining, r, g, b)
   marker.kind, marker.guid, marker.revision, marker.extraCount = kind, Read(UnitGUID, unit), questRevision, extraRemaining
@@ -1275,9 +1379,9 @@ local function UpdateCursor(plate,data)
   local newlyMarked=not targetMarker:IsShown() or targetMarker.guid~=guid or targetMarker.kind~=kind
   targetMarker.kind,targetMarker.guid,targetMarker.plate,targetMarker.revision,targetMarker.extraCount=kind,guid,plate,questRevision,extra
   targetMarker.checkIn=0
-  local r, g, b = DifficultyColor("mouseover")
-  SetMarkerArt(targetMarker, kind, remaining, extra, r, g, b)
   if PositionAtCursor(targetMarker) then
+    local r, g, b = DifficultyColor("mouseover")
+    SetMarkerArt(targetMarker, kind, remaining, extra, r, g, b)
     targetMarker:Show()
     if newlyMarked and settings.recordLog~=false then
       local what = kind == "secret" and "evaluated above cursor via secret-safe quest match"
@@ -1285,7 +1389,9 @@ local function UpdateCursor(plate,data)
         or (kind == "item" and "loot icon shown above cursor" or "kill icon shown above cursor"))
       Log(UnitLabel("mouseover"), what)
     end
-  else HideCursorMarker() end
+  else
+    HideCursorMarker()
+  end
   return true
 end
 
@@ -1356,6 +1462,8 @@ local function ClearMarkers()
   HideCursorMarker()
 end
 
+local lookAgain = false
+
 local function RetryUnit(unit, attempt, request)
   local delay = RETRY_DELAYS[attempt]
   if not delay then
@@ -1364,7 +1472,10 @@ local function RetryUnit(unit, attempt, request)
   end
   C_Timer.After(delay, function()
     if retries[unit] == request then
-      if not reindex and UpdateUnit(unit) == nil then
+      if reindex then
+        lookAgain = true
+        retries[unit] = nil
+      elseif UpdateUnit(unit) == nil then
         RetryUnit(unit, attempt + 1, request)
       else
         retries[unit] = nil
@@ -1378,8 +1489,10 @@ local CheckUnit,UpdateFocus
 local function BarVisibilityChanged(bar)
   local plate=watchedBars[bar]
   local unit=PlateUnit(plate)
-  if settings.enabled and not reindex and unit then
-    if SameUnit(unit,"mouseover") then UpdateFocus("mouseover") else CheckUnit(unit,plate) end
+  if settings.enabled and unit then
+    if reindex then
+      lookAgain = true
+    elseif SameUnit(unit,"mouseover") then UpdateFocus("mouseover") else CheckUnit(unit,plate) end
   end
 end
 
@@ -1407,6 +1520,9 @@ end
 local previousFocus={}
 UpdateFocus=function(alias, data)
   local unit,plate
+  if settings.enabled and reindex then
+    lookAgain = true
+  end
   if settings.enabled and not reindex and next(questByID) and Read(UnitExists,alias) then
     unit,plate=FocusPlate(alias)
   end
@@ -1448,9 +1564,9 @@ end
 
 -- `rebuild`: the quest log may have changed. Nameplates are looked at again only when your objectives did, or
 -- something else asked (a group change).
-local lookAgain = false
-ScheduleRefresh = function(rebuild)
+ScheduleRefresh = function(rebuild, force)
   if not settings.enabled then
+    reindex = true
     if refreshTimer then
       refreshTimer:Cancel()
       refreshTimer = nil
@@ -1459,7 +1575,7 @@ ScheduleRefresh = function(rebuild)
     return
   end
   reindex = reindex or rebuild
-  lookAgain = lookAgain or not rebuild
+  lookAgain = lookAgain or not rebuild or force == true
   if refreshTimer then
     return
   end
@@ -1590,7 +1706,7 @@ Helper.Feature(function()
   if not iconsByKey[settings.killIcon] then settings.killIcon = defaults.killIcon end
   if not iconsByKey[settings.lootIcon] then settings.lootIcon = defaults.lootIcon end
   if not PLACEMENTS[settings.placement] then settings.placement = defaults.placement end
-  if type(settings.size) ~= "number" or settings.size < 12 or settings.size > 40 then settings.size = defaults.size end
+  if not IsFiniteNumber(settings.size) or settings.size < 12 or settings.size > 40 then settings.size = defaults.size end
 
   if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum.TooltipDataType then
     TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit,function(tip,data)
@@ -1670,7 +1786,7 @@ Helper.Feature(function()
     forbiddenNoted = nil
     logged, lastLogBody, lastLogCount = {}, nil, 0
     ClearMarkers()
-    ScheduleRefresh(true)
+    ScheduleRefresh(true, true)
   end)
   Helper.On("PLAYER_TARGET_CHANGED", function()
     UpdateFocus("target")
@@ -1696,7 +1812,7 @@ Helper.Feature(function()
         Helper.Print(line)
       end
     elseif Helper.Toggle(settings, rest, "Quest markers") then
-      ScheduleRefresh(true)
+      ScheduleRefresh(true, true)
     else
       if refreshTimer then
         refreshTimer:Cancel()

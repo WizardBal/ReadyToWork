@@ -70,7 +70,19 @@ function Store.Begin(feature, label, opts)
   end
   if db and spec then
     for _, field in ipairs(spec.prefs) do watch(db[feature], field, field, spec.atomic[field] == true, feature) end
-    if spec.position then watch(db.positions, spec.position, "position", true, feature) end
+    local watchedPos = {}
+    if spec.position then
+      watch(db.positions, spec.position, "position", true, feature)
+      watchedPos[spec.position] = true
+    end
+    if type(spec.frames) == "table" then
+      for frameKey in pairs(spec.frames) do
+        if type(frameKey) == "string" and not watchedPos[frameKey] then
+          watch(db.positions, frameKey, "position:" .. frameKey, true, feature)
+          watchedPos[frameKey] = true
+        end
+      end
+    end
     if ((opts and opts.profiles) or spec.watchProfiles) and Helper.BarLayouts and Helper.BarLayouts.CharacterKey then
       local id = Helper.BarLayouts.CharacterKey()
       if id then watch(db.bars, id, "profiles", false, feature) end
@@ -86,7 +98,9 @@ local function isResetOrPosition(edit, changes)
     return true
   end
   for _, entry in ipairs(changes or edit.entries or {}) do
-    if entry.tag == "position" then return true end
+    if entry.tag == "position" or (type(entry.tag) == "string" and entry.tag:find("^position:") ~= nil) then
+      return true
+    end
   end
   return false
 end
@@ -207,7 +221,12 @@ function Store.Finish(edit)
   end
   if #changes == 0 then return nil end
   edit.entries = changes
-  if edit.isBatch then edit.features = features end
+  if edit.isBatch then
+    edit.features = features
+    if not features[edit.feature] and changes[1] and changes[1].feature then
+      edit.feature = changes[1].feature
+    end
+  end
   if visitActive then
     if isResetOrPosition(edit, changes) and edit.coalesceKey == nil then
       visitHasReset = true
@@ -223,7 +242,11 @@ function Store.Finish(edit)
     end
     collapseNetZeroVisit()
   end
-  Notify(edit.feature, "edit")
+  if edit.isBatch then
+    for f in pairs(features) do Notify(f, "edit") end
+  else
+    Notify(edit.feature, "edit")
+  end
   return tags
 end
 
@@ -316,6 +339,14 @@ function Store.Apply(feature, changed, captured)
     if changed.enabled and command then command(db.enabled and "on" or "off") end
     if spec.apply then spec.apply(changed, db, command, captured) end
     if changed.position and spec.position and Helper.RestorePlacement then Helper.RestorePlacement(spec.position) end
+    if Helper.RestorePlacement then
+      for tag in pairs(changed) do
+        if type(tag) == "string" then
+          local posKey = tag:match("^position:(.+)$")
+          if posKey then Helper.RestorePlacement(posKey) end
+        end
+      end
+    end
   end)
   Helper.EditorOutput = output
   if not ok then error(problem, 0) end

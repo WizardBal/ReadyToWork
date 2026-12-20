@@ -47,20 +47,28 @@ local function isFeatureActive(key, db)
   return db ~= nil and db.enabled == true and not (key == "minimapFan" and Helper.fanStandsDown)
 end
 
-local function MeasureTextWidth(fs, fallback)
+local function MeasureTextWidth(fs, fallback, maxW)
+  local fb = (type(fallback) == "number" and fallback == fallback and fallback >= 0 and fallback < math.huge) and fallback or 0
+  local limit = maxW or (fb > 0 and math.max(36, math.ceil(fb * 2.2) + 16) or 480)
   if fs then
     local w
     if type(fs.GetUnboundedStringWidth) == "function" then
       local ok, uw = pcall(fs.GetUnboundedStringWidth, fs)
-      if ok and not (issecretvalue and issecretvalue(uw)) and type(uw) == "number" and uw > 0 then w = uw end
+      if ok and not (issecretvalue and issecretvalue(uw)) and (not canaccessvalue or canaccessvalue(uw))
+          and type(uw) == "number" and uw == uw and uw > 0 and uw <= limit then
+        w = uw
+      end
     end
     if not w and type(fs.GetStringWidth) == "function" then
       local ok, sw = pcall(fs.GetStringWidth, fs)
-      if ok and not (issecretvalue and issecretvalue(sw)) and type(sw) == "number" and sw > 0 then w = sw end
+      if ok and not (issecretvalue and issecretvalue(sw)) and (not canaccessvalue or canaccessvalue(sw))
+          and type(sw) == "number" and sw == sw and sw > 0 and sw <= limit then
+        w = sw
+      end
     end
     if w then return w end
   end
-  return fallback or 0
+  return fb
 end
 
 local function clearSearchFocus()
@@ -1183,11 +1191,14 @@ local function range(title, low, high, initial, change, owner, tip, isEnabled, s
     s.number:SetJustifyH("CENTER")
     s.number:SetTextColor(unpack(W.colors.text))
     s.valuePill:SetScript("OnMouseWheel", function(_, delta)
-      if type(delta) ~= "number" or delta == 0 then return end
+      clearSearchFocus()
+      if s._disabled or type(delta) ~= "number" or delta ~= delta or delta == 0 then return end
       local st = s.step or 1
       applyValue(s, (s.lastValue or s.minVal or 0) + (delta > 0 and st or -st))
     end)
     s.valuePill:SetScript("OnClick", function(_, mouseBtn)
+      clearSearchFocus()
+      if s._disabled then return end
       if mouseBtn == "RightButton" and s.defaultVal ~= nil then
         applyValue(s, s.defaultVal)
       end
@@ -1564,11 +1575,17 @@ editors.profiles = function(_, option, ctx, card)
     elseif Helper.Managers and Helper.Managers.OpenBarProfiles then Helper.Managers.OpenBarProfiles() end
   end
   if card then
-    card.headerActions[#card.headerActions + 1] = {
-      label = "Manage all...",
-      tip = "Open the searchable Bar Profiles Manager.",
-      run = openMgr,
-    }
+    local hasManage = false
+    for _, act in ipairs(card.headerActions) do
+      if act.label == "Manage all..." then hasManage = true; break end
+    end
+    if not hasManage then
+      card.headerActions[#card.headerActions + 1] = {
+        label = "Manage all...",
+        tip = "Open the searchable Bar Profiles Manager.",
+        run = openMgr,
+      }
+    end
   end
   if not card or card.titleText ~= option.label then subtitle(option.label) end
   if not spec then note("Can't tell which spec is active."); return end
@@ -2269,8 +2286,15 @@ local function placeHeaderButtons()
   local left = leftEdge()
   local panelW = WIDTH + 42
   local btnW = (moveFramesButton.GetWidth and moveFramesButton:GetWidth()) or 116
-  local titleW = (heading and heading.GetStringWidth and heading:GetStringWidth()) or 0
-  if titleW <= 0 then titleW = math.max(48, #((heading and heading:GetText()) or "") * 9) end
+  local titleText = ""
+  if heading and type(heading.GetText) == "function" then
+    local ok, txt = pcall(heading.GetText, heading)
+    if ok and not (issecretvalue and issecretvalue(txt)) and (not canaccessvalue or canaccessvalue(txt))
+        and type(txt) == "string" then
+      titleText = txt
+    end
+  end
+  local titleW = MeasureTextWidth(heading, math.max(48, #titleText * 9))
   local scopeW = (scopeBadge and scopeBadge:IsShown()) and (10 + ((scopeBadge.GetWidth and scopeBadge:GetWidth()) or 84)) or 0
   local rightW = 38
   if enabled and enabled:IsShown() then
@@ -3489,17 +3513,24 @@ open = function(name, oneFeature, keepVisit)
   local left = leftEdge()
   Helper.db.settingsWindow = Helper.db.settingsWindow or {}
   local saved = Helper.db.settingsWindow
-  WIDTH = math.max(560, math.min(1040, tonumber(saved.contentWidth) or 760))
-  local height = math.max(minHeight, math.min(920, tonumber(saved.height) or math.max(700, minHeight)))
+  local cw = tonumber(saved.contentWidth)
+  if not cw or cw ~= cw or cw == math.huge or cw == -math.huge then cw = 760 end
+  local sh = tonumber(saved.height)
+  if not sh or sh ~= sh or sh == math.huge or sh == -math.huge then sh = math.max(700, minHeight) end
+  WIDTH = math.max(560, math.min(1040, cw))
+  local height = math.max(minHeight, math.min(920, sh))
   local width = left + WIDTH + 42
   local uiW = math.max(200, tonumber(UIParent:GetWidth()) or 1280)
   local uiH = math.max(200, tonumber(UIParent:GetHeight()) or 720)
   local scale = math.max(0.5, math.min(1, (uiW - 12) / (left + 560 + 42), (uiH - 12) / minHeight))
-  width = math.min(width, (uiW - 12) / scale)
-  height = math.min(height, (uiH - 12) / scale)
-  WIDTH = width - left - 42
+  local minW = left + 560 + 42
+  local maxW = math.max(minW, math.min(left + 1040 + 42, (uiW - 12) / scale))
+  local maxH = math.max(minHeight, math.min(920, (uiH - 12) / scale))
+  width = math.max(minW, math.min(width, maxW))
+  height = math.max(minHeight, math.min(height, maxH))
+  WIDTH = math.max(560, width - left - 42)
   window:SetScale(scale)
-  window:SetResizeBounds(left + 560 + 42, minHeight, math.min(left + 1040 + 42, (uiW - 12) / scale), math.min(920, (uiH - 12) / scale))
+  window:SetResizeBounds(minW, minHeight, maxW, maxH)
   window:SetSize(width, height)
   content:SetWidth(WIDTH)
   window:ClearAllPoints()
@@ -3517,6 +3548,8 @@ end
 -- Opens the settings window: on the page `name` names (a title, an older title, a key or a command word), or
 -- where it was last.
 function Helper.OpenSettings(name) open(name, false) end
+-- Reopens Settings preserving current visit, focus mode, and expanded card/subtab state (used by Escape from modals).
+function Helper.ReopenSettings() open(nil, focused, true) end
 -- Opens one page on its own, without the page list (from a helper's own button); "Show all" adds the list.
 function Helper.OpenFeatureSettings(name) open(name, true) end
 function Helper.ActiveSettingsPage()

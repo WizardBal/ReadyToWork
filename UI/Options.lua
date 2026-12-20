@@ -31,6 +31,7 @@ function Options.Command(spec, option)
 end
 
 function Options.Shown(spec, option, ctx)
+  ctx = ctx or {}
   if ctx.window and option.window == false then return false end
   if not ctx.window and option.menu == false then return false end
   if option.type == "note" and not ctx.window then return false end
@@ -73,6 +74,7 @@ function Options.Set(spec, option, value, ctx)
     local word = option.type == "toggle" and (value and "on" or "off") or tostring(value)
     return command(option.cmd .. " " .. word)
   end
+  if not db then return end
   db[option.key] = value
   local owner = Helper.features[Options.Owner(spec, option)]
   if owner and owner.apply then owner.apply({ [option.key] = true }, db, command) end
@@ -142,7 +144,9 @@ end
 -- Every option of every feature whose label or tooltip holds `text` (for the settings window's search).
 function Options.Search(text)
   local results = {}
-  text = (text or ""):lower():match("^%s*(.-)%s*$")
+  if issecretvalue and issecretvalue(text) then return results end
+  if type(text) ~= "string" then return results end
+  text = text:lower():match("^%s*(.-)%s*$")
   if text == "" then return results end
   for _, key in ipairs(Helper.featureOrder) do
     local spec = Helper.features[key]
@@ -150,7 +154,8 @@ function Options.Search(text)
       local matches = {}
       local function hit(s) return type(s) == "string" and s:lower():find(text, 1, true) ~= nil end
       for _, option in ipairs(spec.options) do
-        if option.type ~= "note" and option.window ~= false and (hit(option.label) or hit(option.tip) or hit(option.name)) then
+        if option.type ~= "note" and option.window ~= false
+            and (hit(option.label) or hit(option.tip) or hit(option.name) or hit(option.hint) or hit(option.cautionNote)) then
           matches[#matches + 1] = option
         end
       end
