@@ -1,5 +1,8 @@
 # ReadyToWork Changelog
 
+## 2.7.4 (2026-12-20)
+- **Mailbox hotfix:** Fixed the **Gold only** and **Collect all** mailbox buttons not responding when clicked.
+
 ## 2.7.3 (2026-12-19)
 - **Bar profiles & Spell ranks:** Fixed shared spells disappearing when swapping profiles or specs after training new ranks, and stopped auto-updates from overwriting untouched bar slots on login, reload, or spec swaps.
 - **Loot Window:** Scrolling to the bottom of a long run now keeps a full page visible, auto-rolled items show the winner pop-up as soon as rolls finish, and unpinned windows tuck away faster or right when you click outside.

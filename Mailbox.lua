@@ -26,6 +26,7 @@ local startMoney, itemsTaken = 0, 0
 local startInboxGold, moneyBeforeLastTake, settleMoneyUntil = 0, 0, nil
 local tookMoney, moneyUpdatedSinceLastTake, lastMoneyTakeFailed = false, false, false
 local pendingTake, stoppedForSpace, disabledBlizzBtn = nil, false, false
+local settledStaleMoneyKey = nil
 local lastAttemptedRecipient = nil
 
 local driver = CreateFrame("Frame")
@@ -83,7 +84,7 @@ function Mail.Summary()
       if ok then
         if secretGM or isGM == true then
           summary.gmSkipped = summary.gmSkipped + 1
-        elseif secretCod or type(cod) ~= "number" or cod > 0 then
+        elseif secretCod or (cod ~= nil and (type(cod) ~= "number" or cod > 0)) then
           summary.codSkipped = summary.codSkipped + 1
         else
           local m = math.max(0, tonumber(money) or 0)
@@ -117,10 +118,37 @@ function Mail.IsRunning()
   return running
 end
 
+local function PendingHeaderCleared(take)
+  local nowCount = Read(GetInboxNumItems) or 0
+  if nowCount < (take.inboxCount or 0) then return true end
+  if take.kind == "money" then
+    if type(GetInboxHeaderInfo) == "function" then
+      local ok, _, _, _, _, money = pcall(GetInboxHeaderInfo, take.mailIndex)
+      if ok then
+        local curCopper = math.max(0, tonumber(Plain(money)) or 0)
+        local stillHasMoney = curCopper > 0
+          or (C_Mail and type(C_Mail.HasInboxMoney) == "function" and Read(C_Mail.HasInboxMoney, take.mailIndex) == true)
+        if ((take.copper or 0) > 0 and curCopper < take.copper) or not stillHasMoney then
+          return true
+        end
+      end
+    end
+    return false
+  end
+  if take.kind == "item" then
+    local has, curID = HasAttachment(take.mailIndex, take.slot)
+    return not has or (take.itemID and curID ~= take.itemID)
+  end
+  return true
+end
+
 local function PendingState(take, now)
   if take.failed then return "failed" end
   if take.succeeded then
-    return "done", take.kind == "money" and (take.copper or 0) or (take.count or 1)
+    if PendingHeaderCleared(take) or (now - (take.at or now)) >= STEP_DELAY then
+      return "done", take.kind == "money" and (take.copper or 0) or (take.count or 1)
+    end
+    return "wait"
   end
   if C_Mail and type(C_Mail.IsCommandPending) == "function" and Read(C_Mail.IsCommandPending) == true then
     if (now - (take.at or now)) < COMMAND_TIMEOUT then return "wait" end
@@ -171,6 +199,8 @@ local function SettlePending(now, force)
   if state == "done" then
     if done.kind == "item" then
       itemsTaken = itemsTaken + (amount or 1)
+    elseif done.succeeded and done.kind == "money" and not PendingHeaderCleared(done) then
+      settledStaleMoneyKey = done.slotKey
     end
   else
     if done.kind == "money" then
@@ -614,6 +644,22 @@ local function BlizzardOpenAllButton()
   if type(_G.OpenAllMail) == "table" then return _G.OpenAllMail end
 end
 
+local function IsBlizzardOpeningAll(blizzBtn)
+  if not blizzBtn then return false end
+  if blizzBtn.timeUntilNextRetrieval ~= nil then return true end
+  if type(blizzBtn.IsEventRegistered) == "function"
+      and Read(blizzBtn.IsEventRegistered, blizzBtn, "MAIL_OPEN_ALL_CANCELED") == true then
+    return true
+  end
+  local openingText = _G.OPEN_ALL_MAIL_BUTTON_OPENING
+  if type(openingText) == "string" and openingText ~= ""
+      and type(blizzBtn.GetText) == "function"
+      and Read(blizzBtn.GetText, blizzBtn) == openingText then
+    return true
+  end
+  return false
+end
+
 function Mail.Stop(cancelled)
   if not running then return end
   SettlePending(Read(GetTime) or 0, true)
@@ -621,6 +667,7 @@ function Mail.Stop(cancelled)
   local spacePaused = stoppedForSpace
   running = nil
   pendingTake = nil
+  settledStaleMoneyKey = nil
   stoppedForSpace = false
   driver:SetScript("OnUpdate", nil)
   if C_Mail and type(C_Mail.SetOpeningAll) == "function" then
@@ -680,6 +727,7 @@ local function Step()
     lastInboxCount = total
     mailIndex = 1
     attachIndex = MAX_ATTACHMENTS
+    settledStaleMoneyKey = nil
   end
   while mailIndex <= total do
     local ok, _, _, sender, subject, rawMoney, rawCod, rawDaysLeft, itemCount, _, _, _, _, rawIsGM = pcall(GetInboxHeaderInfo, mailIndex)
@@ -690,7 +738,7 @@ local function Step()
     local mailSig = ("%s\0%s\0%s\0%s\0%d"):format(
       tostring(sender or ""), tostring(subject or ""), tostring(tonumber(money) or 0),
       tostring(daysLeft or ""), mailIndex)
-    if not ok or secretGM or isGM == true or secretCod or type(cod) ~= "number" or cod > 0 then
+    if not ok or secretGM or isGM == true or secretCod or (cod ~= nil and (type(cod) ~= "number" or cod > 0)) then
       mailIndex = mailIndex + 1
       attachIndex = MAX_ATTACHMENTS
     else
@@ -698,7 +746,7 @@ local function Step()
       local hasMoney = copper > 0
         or (C_Mail and type(C_Mail.HasInboxMoney) == "function" and Read(C_Mail.HasInboxMoney, mailIndex) == true)
       local moneyKey = mailSig .. ":money"
-      if hasMoney and not failedSlots[moneyKey] and type(TakeInboxMoney) == "function" then
+      if hasMoney and moneyKey ~= settledStaleMoneyKey and not failedSlots[moneyKey] and type(TakeInboxMoney) == "function" then
         settleMoneyUntil = nil
         tookMoney = true
         moneyUpdatedSinceLastTake = false
@@ -777,7 +825,7 @@ function Mail.Collect(mode)
     return false
   end
   local blizzBtn = BlizzardOpenAllButton()
-  if blizzBtn and blizzBtn.mailIndex ~= nil then
+  if IsBlizzardOpeningAll(blizzBtn) then
     return false
   end
   local sum = Mail.Summary()
@@ -811,6 +859,7 @@ function Mail.Collect(mode)
   settleMoneyUntil, itemsTaken = nil, 0
   tookMoney, moneyUpdatedSinceLastTake, lastMoneyTakeFailed = false, false, false
   pendingTake = nil
+  settledStaleMoneyKey = nil
   stoppedForSpace = false
   driver:SetScript("OnUpdate", function() Step() end)
   Step()
@@ -854,7 +903,7 @@ Helper.Feature(function()
   Helper.On("MAIL_SUCCESS", function()
     if pendingTake then
       pendingTake.succeeded = true
-      if running then
+      if running and PendingHeaderCleared(pendingTake) then
         waitUntil = 0
         Step()
       end
@@ -863,6 +912,10 @@ Helper.Feature(function()
 
   Helper.On("MAIL_INBOX_UPDATE", function()
     if open then UpdateUI() end
+    if running and pendingTake and pendingTake.succeeded and PendingHeaderCleared(pendingTake) then
+      waitUntil = 0
+      Step()
+    end
   end)
 
   Helper.On("PLAYER_MONEY", function()

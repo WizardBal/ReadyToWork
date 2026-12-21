@@ -14,6 +14,13 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.4",
+    newModule = false,
+    notes = {
+      "Mailbox hotfix: fixed the Gold only and Collect all mailbox buttons not responding when clicked.",
+    },
+  },
+  {
     version = "2.7.3",
     newModule = false,
     notes = {
