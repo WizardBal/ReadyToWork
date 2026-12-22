@@ -63,6 +63,7 @@ local settleToken = 0
 local SyncAutoUpdate, SyncPendingSlots, NoteUnlearnedSavedSpells, HasPendingWork, Character, CancelAutoWork, pendingTimer, pendingUpdate
 local lastSpent, respecArmed, respecSession = {}, nil, nil
 local talentRescanUntil, talentRescanPending = nil, {}
+local supersededCheckPending = {}
 local justLearned, seenUnlearned = {}, {}
 local applying = false   -- a load or undo is changing the slots (see Apply)
 local activeLoad
@@ -166,7 +167,7 @@ local function Unsettle(wantSync)
   local function finish()
     if token ~= settleToken then return end
     settleTimer, settleScheduledAt = nil, nil
-    if SyncPendingSlots then SyncPendingSlots() end
+    if SyncPendingSlots then SyncPendingSlots(nil, true) end
     if NoteUnlearnedSavedSpells then NoteUnlearnedSavedSpells(Bars.ActiveSpec()) end
     if SyncAutoUpdate then SyncAutoUpdate(true) end
   end
@@ -312,6 +313,10 @@ local function resolveMacro(want)
 end
 local itemNameCache = {}
 local failedUnownedItems = {}
+local failedPendingSpells = {}
+local function ClearFailedPendingSpells()
+  for k in pairs(failedPendingSpells) do failedPendingSpells[k] = nil end
+end
 local function ItemName(id)
   if itemNameCache[id] then
     return itemNameCache[id]
@@ -1370,6 +1375,7 @@ function Bars.SaveNew(rawName, forSpec)
 end
 
 function Bars.Load(rawName, forSpec, onComplete)
+  ClearFailedPendingSpells()
   local character = Character(false)
   local profile = Find(character, rawName)
   if not profile then
@@ -1596,6 +1602,7 @@ end
 -- checks"). A drop can be reported just after the cursor empties, so changes count for EDIT_GRACE seconds more.
 local EDIT_GRACE = 1
 local holding, editUntil = false, nil
+local waitingForEmptyCursor = false
 local function NoteCursor()
   -- (ReadyToWork's own pickups, by a load or by Spell ranks, are never yours: see BarTools.Ours)
   if applying or T.Ours() then
@@ -2015,7 +2022,7 @@ HasPendingWork = function(spec)
   local character = spec and Character(false)
   local ordered = PendingSlotsList(character, spec)
   if ordered ~= nil and #ordered > 0 then return true end
-  if TalentRescanActive(spec) and character then
+  if (TalentRescanActive(spec) or supersededCheckPending[spec] == true) and character then
     local key = character.active[spec]
     local profile = key and character.profiles[key]
     return type(profile) == "table" and type(profile.layout) == "table" and type(profile.layout.slots) == "table"
@@ -2023,34 +2030,44 @@ HasPendingWork = function(spec)
   return false
 end
 
-SyncPendingSlots = function(forSpec)
+SyncPendingSlots = function(forSpec, checkSuperseded)
+  local targetSpec = forSpec or Bars.ActiveSpec()
+  if checkSuperseded == true and settings and settings.enabled and targetSpec and not RespecArmedFor(targetSpec) then
+    supersededCheckPending[targetSpec] = true
+  end
   if pendingTimer and (forSpec == nil or forSpec == Bars.ActiveSpec()) then
     pendingTimer:Cancel()
     pendingTimer = nil
   end
   if not settings or not settings.enabled or applying
       or T.Locked() or CursorKind() ~= nil or ReadBlocker() then
+    if settings and settings.enabled and not applying and CursorKind() ~= nil and HasPendingWork(targetSpec) then
+      waitingForEmptyCursor = true
+    end
     return 0
   end
-  local spec = forSpec or Bars.ActiveSpec()
+  waitingForEmptyCursor = false
+  local spec = targetSpec
   if not spec or spec ~= Bars.ActiveSpec() then return 0 end
   local character = Character(false)
   local state = character and character.specs[spec]
   local key = character and character.active[spec]
   local pending = state and state.pending
   local doRescan = TalentRescanActive(spec) and not RespecArmedFor(spec)
+  local doSuperseded = (supersededCheckPending[spec] == true) and not RespecArmedFor(spec)
   if type(pending) ~= "table" or type(pending.slots) ~= "table" then
     pending = nil
   elseif key ~= pending.key then
     state.pending = nil
     pending = nil
   end
-  if not pending and not doRescan then return 0 end
+  if not pending and not doRescan and not doSuperseded then return 0 end
   local profile = key and character.profiles[key]
   local layout = profile and profile.layout
   if type(layout) ~= "table" or type(layout.slots) ~= "table" then
     if state then state.pending = nil end
     if doRescan then talentRescanPending[spec] = nil end
+    if doSuperseded then supersededCheckPending[spec] = nil end
     return 0
   end
 
@@ -2066,7 +2083,7 @@ SyncPendingSlots = function(forSpec)
     end
     table.sort(slotsToCheck)
   end
-  if #slotsToCheck == 0 and not doRescan then
+  if #slotsToCheck == 0 and not doRescan and not doSuperseded then
     if state then state.pending = nil end
     return 0
   end
@@ -2133,13 +2150,17 @@ SyncPendingSlots = function(forSpec)
           local was = hasBase and state.base.slots[slot] or nil
           local untouched = now == nil or Matches(was, now, recordMax)
             or (now.kind == "spell" and not CanLoad(now))
-          if untouched and Replaceable(now) then
+          local failKey = uKey .. ":" .. tostring(learnedID)
+          if untouched and Replaceable(now) and not failedPendingSpells[failKey] then
             local done, _, _, nowSlot = PutGuarded(slot, want, layoutMax)
             if done then
               if hasBase then state.base.slots[slot] = nowSlot or Bars.ReadSlot(slot) end
               pending.slots[slot] = nil
               seenUnlearned[uKey] = nil
+              failedPendingSpells[failKey] = nil
               placed[#placed + 1] = ("%s (slot %d)"):format(Label(want), slot)
+            else
+              failedPendingSpells[failKey] = true
             end
           elseif not untouched then
             pending.slots[slot] = nil
@@ -2174,12 +2195,63 @@ SyncPendingSlots = function(forSpec)
                 local was = hasBase and state.base.slots[slot] or nil
                 local qualifies = (now ~= nil) or (not Matches(want, was, layoutMax))
                   or WasRecentlyLearned(want, learnedID) or (seenUnlearned[uKey] == true)
-                if qualifies then
+                local failKey = uKey .. ":" .. tostring(learnedID)
+                if qualifies and not failedPendingSpells[failKey] then
                   local done, _, _, nowSlot = PutGuarded(slot, want, layoutMax)
                   if done then
                     if hasBase then state.base.slots[slot] = nowSlot or Bars.ReadSlot(slot) end
                     seenUnlearned[uKey] = nil
+                    failedPendingSpells[failKey] = nil
                     placed[#placed + 1] = ("%s (slot %d)"):format(Label(want), slot)
+                  else
+                    failedPendingSpells[failKey] = true
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  if doSuperseded and not interrupted then
+    local canAutoUpdate = AutoUpdateOn(state)
+    for slot = 1, T.SLOT_LIMIT do
+      if T.Locked() or Bars.ActiveSpec() ~= spec or CursorKind() ~= nil then
+        interrupted = true
+        break
+      end
+      if not pendingSet[slot] then
+        local want = layout.slots[slot]
+        if want and want.kind == "spell" and T.Number(want.id) then
+          local now = Bars.ReadSlot(slot)
+          local emptyOrDead = (now == nil) or (now.kind == "spell" and not CanLoad(now))
+          if emptyOrDead and Replaceable(now) then
+            local was = hasBase and state.base.slots[slot] or nil
+            local wasHadSpell = (not hasBase) or (was ~= nil and was.kind == "spell"
+              and (was.id == want.id or Matches(want, was, layoutMax)
+                or (WantSpellName(want) ~= nil and WantSpellName(want) == WantSpellName(was))))
+            if wasHadSpell then
+              local oldID = (was and T.Number(was.id)) and was.id or want.id
+              local oldKnown = T.Known(oldID) or (T.KnownWithOverrides and T.KnownWithOverrides(oldID))
+              if not oldKnown then
+                local learnedID = LoadSpellID(want, layoutMax)
+                local uKey = UnlearnedKey(spec, key, slot)
+                local failKey = uKey .. ":" .. tostring(learnedID)
+                if learnedID ~= nil and learnedID ~= oldID and not failedPendingSpells[failKey] then
+                  local done, _, _, nowSlot = PutGuarded(slot, want, layoutMax)
+                  if done then
+                    local placedSlot = nowSlot or Bars.ReadSlot(slot)
+                    if hasBase then state.base.slots[slot] = placedSlot end
+                    if canAutoUpdate and placedSlot then
+                      layout.slots[slot] = placedSlot
+                    end
+                    seenUnlearned[uKey] = nil
+                    failedPendingSpells[failKey] = nil
+                    placed[#placed + 1] = ("%s (slot %d)"):format(Label(placedSlot or want), slot)
+                  else
+                    failedPendingSpells[failKey] = true
                   end
                 end
               end
@@ -2195,6 +2267,9 @@ SyncPendingSlots = function(forSpec)
   end
   if doRescan and not interrupted then
     talentRescanPending[spec] = nil
+  end
+  if doSuperseded and not interrupted then
+    supersededCheckPending[spec] = nil
   end
   if #placed > 0 then
     Report(('Restored %s for "%s".'):format(table.concat(placed, ", "), profile.name))
@@ -2422,6 +2497,7 @@ local function HandleRespec(spec, reason, prevNameOverride, prevKeyOverride)
 end
 
 local function OnTalentChange()
+  ClearFailedPendingSpells()
   local spec = Bars.ActiveSpec()
   if not spec then return end
   local spent = TalentPoints(spec)
@@ -2713,6 +2789,7 @@ Helper.Feature(function()
     Unsettle(false)
   end)
   Helper.On("PLAYER_ENTERING_WORLD", function(isInitialLogin, isReloadingUi)
+    ClearFailedPendingSpells()
     local wantSync = (isInitialLogin == true) or (isReloadingUi == true)
       or pendingUpdate ~= nil or HasPendingWork()
     Unsettle(wantSync)
@@ -2729,6 +2806,8 @@ Helper.Feature(function()
     end
     talentRescanUntil = nil
     talentRescanPending = {}
+    supersededCheckPending = {}
+    ClearFailedPendingSpells()
     justLearned = {}
     Unsettle(true)
     local s = Bars.ActiveSpec()
@@ -2770,9 +2849,13 @@ Helper.Feature(function()
   Helper.On("PLAYER_TALENT_UPDATE", OnTalentChange)
   Helper.On("TRAIT_CONFIG_UPDATED", OnTalentChange)
   Helper.On("CHARACTER_POINTS_CHANGED", OnTalentChange)
-  Helper.On("SPELLS_CHANGED", function() SchedulePendingSync() end)
+  Helper.On("SPELLS_CHANGED", function()
+    ClearFailedPendingSpells()
+    SchedulePendingSync()
+  end)
   Helper.On("SKILL_LINES_CHANGED", function() SchedulePendingSync() end)
   Helper.On("LEARNED_SPELL_IN_SKILL_LINE", function(spellID, _, guildPerk)
+    ClearFailedPendingSpells()
     if not T.Secret(guildPerk) and guildPerk ~= true and guildPerk ~= 1 then
       local spec = Bars.ActiveSpec()
       if spec and not Unsettling() and not RespecArmedFor(spec) then
@@ -2809,8 +2892,10 @@ Helper.Feature(function()
     SlotChanged(slot)
   end)
   Helper.On("CURSOR_CHANGED", function()
+    local wasHolding = holding
     NoteCursor()
-    if not CursorKind() then
+    if (wasHolding or waitingForEmptyCursor) and not CursorKind() then
+      waitingForEmptyCursor = false
       SyncPendingSlots()
       if pendingUpdate then
         if applying then CancelAutoWork() else scheduleAutoUpdate() end

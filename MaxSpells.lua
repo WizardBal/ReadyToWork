@@ -52,6 +52,7 @@ end
 local pending, scheduled, running, bookDirty, bookPartial = false, false, false, true, false
 local bookRevision = 0
 local ownedCursorID, reportRequested
+local cursorWasBusy = false
 local families, spells, uniqueByName, bookSlots, profBookSlots, spellCache, requested, rankDataWaiting = {}, {}, {}, {}, {}, {}, {}, {}
 local learnQueue, learnedByID = {}, {}
 local failedUpgrades = {}                        -- ["slot:spellID"]: an upgrade the game wouldn't take this session
@@ -697,7 +698,7 @@ local function SetSpellNow(slot, old, highest, bar, index, targetPage, barLabel)
     if Cursor() ~= nil then return false, true, "waiting for an empty cursor" end
     if not SlotMatches(slot, old) then return false, true, "action changed during scan" end
     local pickupOK, cursorKind, cursorID = PickupSpellByID(highest.id)
-    if not pickupOK or cursorKind ~= "spell" or cursorID ~= highest.id then
+    if not pickupOK or cursorKind ~= "spell" or (cursorID ~= highest.id and KnownOverride(highest.id) ~= cursorID) then
         if cursorKind == "spell" and cursorID == highest.id then
             ownedCursorID = cursorID
             ReleaseOwnedCursor()
@@ -709,7 +710,7 @@ local function SetSpellNow(slot, old, highest, bar, index, targetPage, barLabel)
             "Could not verify picking up " .. Literal(highest.name) .. "; slot " .. slot .. " kept. /bms debug for status.")
         return false, cursorKind ~= nil, "spell pickup unavailable"
     end
-    ownedCursorID = highest.id
+    ownedCursorID = cursorID
     if Locked() then return false, true, "waiting for combat to end" end
     local invalidNew = false
     if not old then
@@ -735,7 +736,7 @@ local function SetSpellNow(slot, old, highest, bar, index, targetPage, barLabel)
         return false, true, "action changed during pickup"
     end
     cursorKind, cursorID = Cursor()
-    if cursorKind ~= "spell" or cursorID ~= highest.id then
+    if cursorKind ~= "spell" or (cursorID ~= highest.id and KnownOverride(highest.id) ~= cursorID) then
         ownedCursorID = nil
         return false, true, "cursor changed during pickup"
     end
@@ -743,14 +744,14 @@ local function SetSpellNow(slot, old, highest, bar, index, targetPage, barLabel)
     pcall(PlaceAction, slot)
     local newKind, newID = Action(slot)
     cursorKind, cursorID = Cursor()
-    if cursorKind == "spell" and (cursorID == highest.id or (old and cursorID == old.id)) then
+    if cursorKind == "spell" and (cursorID == highest.id or KnownOverride(highest.id) == cursorID or (old and (cursorID == old.id or KnownOverride(old.id) == cursorID))) then
         ownedCursorID = cursorID
     else
         ownedCursorID = nil
     end
     ReleaseOwnedCursor()
     local blocked = Locked() or Cursor() ~= nil
-    if newKind == "spell" and newID == highest.id then
+    if newKind == "spell" and (newID == highest.id or KnownOverride(highest.id) == newID) then
         if old then
             if db.reportChanges and not (Helper.ChatMuted and Helper.ChatMuted()) then
                 Say(Literal(highest.name) .. ": Rank " .. old.rank .. " -> Rank " .. highest.rank .. " (slot " .. slot .. ").")
@@ -1332,6 +1333,7 @@ end
 local function ProcessBody()
     ReleaseOwnedCursor()
     if Cursor() ~= nil then
+        cursorWasBusy = true
         stats.status = "waiting for an empty cursor"; return false
     end
     -- While a spec switch settles its bars and spellbook are still arriving: defer BuildBook() and bar
@@ -1829,7 +1831,13 @@ driver:SetScript("OnEvent", function(self, event, arg1, arg2, guildPerk)
     elseif event == "CURSOR_CHANGED" then
         if not running and not Ours() then
             ownedCursorID = nil -- A later cursor change belongs to the user.
-            if pending or #learnQueue > 0 then Request(false) end
+            local cur = Cursor()
+            if cur ~= nil then
+                cursorWasBusy = true
+            elseif cursorWasBusy then
+                cursorWasBusy = false
+                if pending or #learnQueue > 0 then Request(false) end
+            end
         end
     elseif event == "ACTIVE_TALENT_GROUP_CHANGED" or event == "ACTIVE_COMBAT_CONFIG_CHANGED" then
         -- (Blizzard's own talent frame ends a switch on ACTIVE_COMBAT_CONFIG_CHANGED)

@@ -1,5 +1,9 @@
 # ReadyToWork Changelog
 
+## 2.7.5 (2026-12-21)
+- **Bar profiles:** Automatically restores spells whose older ranks were stripped off your bars after training new ranks on another spec, without ever putting back spells you removed yourself.
+- **Action bar sounds fix:** Fixed action-bar pickup sounds triggering when mousing over creatures or NPCs while a spell is waiting to be placed.
+
 ## 2.7.4 (2026-12-20)
 - **Mailbox hotfix:** Fixed the **Gold only** and **Collect all** mailbox buttons not responding when clicked.
 

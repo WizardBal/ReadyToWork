@@ -14,6 +14,14 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.5",
+    newModule = false,
+    notes = {
+      "Bar profiles: automatically restores spells whose older ranks were stripped off your bars after training new ranks on another spec, without ever putting back spells you removed yourself.",
+      "Action bar sounds fix: fixed action-bar pickup sounds triggering when mousing over creatures or NPCs while a spell is waiting to be placed.",
+    },
+  },
+  {
     version = "2.7.4",
     newModule = false,
     notes = {
