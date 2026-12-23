@@ -14,6 +14,14 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.7",
+    newModule = false,
+    notes = {
+      "Loot Window run separation: fixed the drop counter getting stuck at 80 across back-to-back runs of the same dungeon — each run now tracks its own drops cleanly from 0, detects resets even when another player resets the instance, and adds a Start new run option.",
+      "Combat menu fix: stopped clicking dropdown menus during combat from triggering Blizzard's addon action blocked error.",
+    },
+  },
+  {
     version = "2.7.6",
     newModule = false,
     notes = {

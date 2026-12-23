@@ -1,5 +1,9 @@
 # ReadyToWork Changelog
 
+## 2.7.7 (2026-12-23)
+- **Loot Window run separation:** Fixed the drop counter getting stuck at 80 across back-to-back runs of the same dungeon — each run now tracks its own drops cleanly from 0, detects resets even when another player resets the instance, and includes a **Start new run** option in the run menu.
+- **Combat menu fix:** Stopped clicking dropdown menus during combat (such as the Loot Window run selector) from triggering Blizzard's "Interface action failed because of an AddOn" block.
+
 ## 2.7.6 (2026-12-22)
 - **Bar profiles auto-restore:** Silently puts back spells, items, and macros wiped by loading screens, zone changes, spec swaps, or shapeshift glitches without touching your own edits.
 - **Combat profile queue:** Clicking a bar profile during combat now queues it to load automatically as soon as combat ends.

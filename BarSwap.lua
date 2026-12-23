@@ -337,6 +337,9 @@ local function ShowTileTooltip(tile)
 end
 
 local function OpenTileMenu(profileName)
+  if type(InCombatLockdown) == "function" and InCombatLockdown() then
+    return
+  end
   if not MenuUtil and C_AddOns and C_AddOns.LoadAddOn then
     pcall(C_AddOns.LoadAddOn, "Blizzard_Menu")
   end

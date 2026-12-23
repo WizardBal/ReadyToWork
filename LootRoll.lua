@@ -887,6 +887,58 @@ function ClassUtil.PrepareForLogout()
   end
 end
 
+local function NextRunID(h, started)
+  local stored = (type(h) == "table" and tonumber(h.nextRunSeq)) or 0
+  if stored > runSeq then runSeq = stored end
+  runSeq = runSeq + 1
+  if type(h) == "table" then h.nextRunSeq = runSeq end
+  return tostring(started or Now()) .. "-" .. tostring(runSeq)
+end
+
+local function CurrentGroupMembers()
+  local members, count = {}, 0
+  local n = type(GetNumGroupMembers) == "function" and tonumber(Read(GetNumGroupMembers)) or 0
+  if not n or n <= 1 then return members, 0 end
+  local inRaid = type(IsInRaid) == "function" and Read(IsInRaid) == true
+  local prefix = inRaid and "raid" or "party"
+  local limit = inRaid and math.min(40, n) or math.min(4, n - 1)
+  local me = PlayerName()
+  for i = 1, limit do
+    local name = type(UnitName) == "function" and Read(UnitName, prefix .. i) or nil
+    if type(name) == "string" and name ~= "" and (not me or not ClassUtil.SamePlayer(name, me)) then
+      local key = name:lower()
+      if not members[key] then
+        members[key] = true
+        count = count + 1
+      end
+    end
+  end
+  return members, count
+end
+
+local function GroupChangedSinceRun(prevMembers)
+  if type(prevMembers) ~= "table" then return false end
+  local prevCount = 0
+  for _ in pairs(prevMembers) do prevCount = prevCount + 1 end
+  local curMembers, curCount = CurrentGroupMembers()
+  if prevCount == 0 and curCount == 0 then return false end
+  if (prevCount == 0) ~= (curCount == 0) then return true end
+  for key in pairs(curMembers) do
+    if prevMembers[key] then return false end
+  end
+  return true
+end
+
+local function ExtractCreatureZoneUID(guid)
+  guid = Plain(guid)
+  if type(guid) ~= "string" or guid == "" then return nil, nil end
+  local kind, mapStr, zoneUID = guid:match("^([^-]+)%-%d+%-%d+%-(%d+)%-(%d+)%-")
+  if (kind == "Creature" or kind == "Vehicle") and zoneUID and zoneUID ~= "0" then
+    return tonumber(mapStr), zoneUID
+  end
+  return nil, nil
+end
+
 local function EnsureHistoryTable()
   if not settings then return nil end
   if type(settings.history) ~= "table" then settings.history = {} end
@@ -894,8 +946,11 @@ local function EnsureHistoryTable()
   if type(h.items) ~= "table" then h.items = {} end
   if type(h.runs) ~= "table" then h.runs = {} end
   if type(h.world) ~= "table" then h.world = {} end
+  if type(h.dungeon) == "string" and h.dungeon ~= "" and not h.runId then
+    h.runId = NextRunID(h, h.startedAt or Now())
+  end
   if #h.runs == 0 and type(h.dungeon) == "string" and h.dungeon ~= "" and #h.items > 0 then
-    local id = h.runId or (tostring(h.startedAt or Now()) .. "-0")
+    local id = h.runId or NextRunID(h, h.startedAt or Now())
     h.runId = id
     h.runs[1] = {
       id = id,
@@ -941,9 +996,8 @@ local function EnsureActiveRunArchived(h)
     h.runs[1].items = h.items
     return
   end
-  runSeq = runSeq + 1
   local started = h.startedAt or Now()
-  local id = tostring(started) .. "-" .. tostring(runSeq)
+  local id = h.runId or NextRunID(h, started)
   h.runId = id
   table.insert(h.runs, 1, {
     id = id,
@@ -969,10 +1023,18 @@ local function ResetHistoryForInstance(instanceName, mapID)
   if type(runs[1]) == "table" and type(runs[1].items) == "table" then
     ClassUtil.PackRun(runs[1])
   end
+  local started = Now()
+  local id = NextRunID(prev, started)
+  local groupMembers = CurrentGroupMembers()
   settings.history = {
+    runId = id,
+    nextRunSeq = runSeq,
     dungeon = instanceName,
     mapID = mapID or 0,
-    startedAt = Now(),
+    startedAt = started,
+    groupMembers = groupMembers,
+    zoneUID = nil,
+    sawOutside = nil,
     items = {},
     runs = runs,
     world = world,
@@ -989,14 +1051,50 @@ local function EnsureInstanceHistory(instanceName, mapID)
     or ((mapID or 0) > 0 and (h.mapID or 0) > 0 and h.mapID ~= mapID)
     or (((mapID or 0) == 0 or (h.mapID or 0) == 0) and h.dungeon ~= instanceName)
   local timedOut = h.outsideAt ~= nil and (now - h.outsideAt) > C.OUTSIDE_GRACE
-  if different or h.resetPending == true or timedOut then
+  local groupChanged = h.outsideAt ~= nil and GroupChangedSinceRun(h.groupMembers)
+  if different or h.resetPending == true or timedOut or groupChanged then
     return ResetHistoryForInstance(instanceName, mapID)
+  end
+  if h.outsideAt ~= nil then
+    h.sawOutside = true
   end
   h.dungeon = instanceName or h.dungeon
   if (mapID or 0) > 0 then h.mapID = mapID end
+  if not h.runId then
+    h.runId = NextRunID(h, h.startedAt or now)
+  end
+  local curMembers, curCount = CurrentGroupMembers()
+  if curCount > 0 then
+    h.groupMembers = curMembers
+  end
   h.outsideAt = nil
   h.resetPending = nil
   return h
+end
+
+local function ObserveInstanceZoneUID(guid)
+  if not settings or not settings.enabled then return end
+  local inTracked, instanceName, mapID = InTrackedInstance()
+  if not inTracked then return end
+  local gMapID, zoneUID = ExtractCreatureZoneUID(guid)
+  if not zoneUID then return end
+  if (mapID or 0) > 0 and gMapID and gMapID ~= mapID then return end
+  local h = EnsureInstanceHistory(instanceName, mapID)
+  if not h then return end
+  if not h.zoneUID then
+    h.zoneUID = zoneUID
+    h.sawOutside = nil
+    return
+  end
+  if h.zoneUID == zoneUID then
+    h.sawOutside = nil
+    return
+  end
+  if h.sawOutside == true then
+    local nh = ResetHistoryForInstance(instanceName, mapID)
+    if nh then nh.zoneUID = zoneUID end
+    NotifyDrawer(false)
+  end
 end
 
 local function RecordHistoryStart(roll)
@@ -4688,6 +4786,23 @@ function LootRoll.History()
   return EnsureHistoryTable() or { items = {}, runs = {}, world = {} }
 end
 
+function LootRoll.ActiveRunID()
+  local inTracked, instanceName, mapID = InTrackedInstance()
+  if not inTracked then return nil end
+  local h = EnsureInstanceHistory(instanceName, mapID)
+  if not h then return nil end
+  return h.runId, h.startedAt
+end
+
+function LootRoll.StartNewRun()
+  if not settings then return nil end
+  local inTracked, instanceName, mapID = InTrackedInstance()
+  if not inTracked then return nil end
+  local h = ResetHistoryForInstance(instanceName, mapID)
+  NotifyDrawer(false)
+  return h and h.runId or nil
+end
+
 function LootRoll.Runs()
   local h = EnsureHistoryTable()
   return (h and type(h.runs) == "table") and h.runs or {}
@@ -4704,12 +4819,25 @@ end
 
 function LootRoll.ClearHistory()
   if not settings then return end
+  local prev = settings.history
   ClassUtil.ClearRunCache()
   local inTracked, instanceName, mapID = InTrackedInstance()
   if inTracked then
-    settings.history = { dungeon = instanceName, mapID = mapID, startedAt = Now(), items = {}, runs = {}, world = {} }
+    local started = Now()
+    local id = NextRunID(prev, started)
+    settings.history = {
+      runId = id,
+      nextRunSeq = runSeq,
+      dungeon = instanceName,
+      mapID = mapID,
+      startedAt = started,
+      groupMembers = CurrentGroupMembers(),
+      items = {},
+      runs = {},
+      world = {},
+    }
   else
-    settings.history = { items = {}, runs = {}, world = {} }
+    settings.history = { nextRunSeq = runSeq, items = {}, runs = {}, world = {} }
   end
   CoalesceSettingsRefresh()
 end
@@ -5998,6 +6126,29 @@ Helper.Feature(function()
     if p.reset and MatchPattern(p.reset, text) then
       local h = EnsureHistoryTable()
       if h and h.dungeon then h.resetPending = true end
+    end
+  end)
+
+  if type(hooksecurefunc) == "function" and type(rawget(_G, "ResetInstances")) == "function" then
+    hooksecurefunc("ResetInstances", function()
+      if settings and settings.enabled then
+        local h = EnsureHistoryTable()
+        if h and h.dungeon then h.resetPending = true end
+      end
+    end)
+  end
+
+  Helper.On("PLAYER_TARGET_CHANGED", function()
+    if type(UnitGUID) == "function" then
+      ObserveInstanceZoneUID(Read(UnitGUID, "target"))
+    end
+  end)
+
+  Helper.On("LOOT_OPENED", function()
+    local getSrc = rawget(_G, "GetLootSourceInfo")
+    if type(getSrc) == "function" then
+      local ok, src = pcall(getSrc, 1)
+      if ok then ObserveInstanceZoneUID(src) end
     end
   end)
 

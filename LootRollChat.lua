@@ -440,9 +440,25 @@ local function InTrackedInstance()
   return false
 end
 
+local function CurrentActiveRunID()
+  if Helper.LootRoll and type(Helper.LootRoll.ActiveRunID) == "function" then
+    local ok, runId = pcall(Helper.LootRoll.ActiveRunID)
+    if ok and type(runId) == "string" and runId ~= "" then
+      return runId
+    end
+  end
+  return nil
+end
+
+local function SameRun(rec, activeRunId)
+  if not activeRunId or not rec or not rec.runId then return true end
+  return rec.runId == activeRunId
+end
+
 local function CreateRecord(link, lhID, rollID, dropKey)
   nextSeq = nextSeq + 1
   local inDungeon = InTrackedInstance()
+  local runId = inDungeon and CurrentActiveRunID() or nil
   local zone = nil
   if not inDungeon then
     local rawZone = Read(GetRealZoneText)
@@ -457,6 +473,7 @@ local function CreateRecord(link, lhID, rollID, dropKey)
   end
   local rec = {
     id = nextSeq,
+    runId = runId,
     lhID = lhID,
     rollID = rollID,
     dropKey = dropKey,
@@ -564,10 +581,12 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     return hasNum
   end
 
+  local activeRunId = InTrackedInstance() and CurrentActiveRunID() or nil
+
   -- Pass 0: exact encounter dropKey match
   if dropKey and recordsByDropKey[dropKey] then
     local rec = recordsByDropKey[dropKey]
-    if (not key and not id) or LinkMatchesRecord(rec, key, id) then
+    if SameRun(rec, activeRunId) and ((not key and not id) or LinkMatchesRecord(rec, key, id)) then
       return fillLink(rec)
     end
   end
@@ -576,7 +595,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
   if lhID then
     for i = 1, #records do
       local rec = records[i]
-      if not rec.resolved and rec.lhID == lhID
+      if SameRun(rec, activeRunId) and not rec.resolved and rec.lhID == lhID
           and ((not key and not id) or LinkMatchesRecord(rec, key, id))
           and (not dropKey or not rec.dropKey) and not playerAlreadyRolled(rec) then
         return fillLink(rec)
@@ -590,7 +609,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     if lhID then
       for i = #records, 1, -1 do
         local rec = records[i]
-        if rec.resolved and rec.lhID == lhID and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
+        if SameRun(rec, activeRunId) and rec.resolved and rec.lhID == lhID and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
             and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey) then
           local found, hasNum = PlayerRollState(rec, playerName)
           if found and not hasNum then return fillLink(rec) end
@@ -599,7 +618,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     end
     for i = #records, 1, -1 do
       local rec = records[i]
-      if rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
+      if SameRun(rec, activeRunId) and rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
           and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey) then
         local found, hasNum = PlayerRollState(rec, playerName)
         if found and not hasNum then return fillLink(rec) end
@@ -612,7 +631,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
   -- Pass 3: oldest UNRESOLVED record matching the item (rebinds reused lhID from resolved Orb #1 -> unresolved Orb #2)
   for i = 1, #records do
     local rec = records[i]
-    if not rec.resolved and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
+    if SameRun(rec, activeRunId) and not rec.resolved and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
         and (not lhID or not rec.lhID or rec.lhID == lhID) and not playerAlreadyRolled(rec) then
       if lhID then
         rec.lhID = lhID
@@ -627,7 +646,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     local now = Clock()
     for i = #records, 1, -1 do
       local rec = records[i]
-      if rec.resolvedByLootItem == true and rec.resolvedAt and (now - rec.resolvedAt) <= 10
+      if SameRun(rec, activeRunId) and rec.resolvedByLootItem == true and rec.resolvedAt and (now - rec.resolvedAt) <= 10
           and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
           and (not lhID or not rec.lhID or rec.lhID == lhID) then
         if lhID and not rec.lhID then
@@ -641,7 +660,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     if extra and (extra.winnerName or extra.allPassed) then
       for i = #records, 1, -1 do
         local rec = records[i]
-        if rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= 15
+        if SameRun(rec, activeRunId) and rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= 15
             and LinkMatchesRecord(rec, key, id)
             and (not lhID or not rec.lhID or rec.lhID == lhID) then
           local sameOutcome = (extra.allPassed and rec.allPassed)
@@ -665,7 +684,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     if extra.isSelection then
       for i = #records, 1, -1 do
         local rec = records[i]
-        if rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= 15
+        if SameRun(rec, activeRunId) and rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= 15
             and LinkMatchesRecord(rec, key, id)
             and ((lhID and rec.lhID == lhID) or (not rec.lhID and rec.dropKey ~= nil)) then
           local found, _, existingRoll = PlayerRollState(rec, playerName)
@@ -681,7 +700,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     elseif mode == "recent" and extra.rollNum then
       for i = #records, 1, -1 do
         local rec = records[i]
-        if rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= 15
+        if SameRun(rec, activeRunId) and rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= 15
             and LinkMatchesRecord(rec, key, id)
             and ((lhID and rec.lhID == lhID) or (not rec.lhID and rec.dropKey ~= nil)) then
           local found, _, existingRoll = PlayerRollState(rec, playerName)
@@ -702,7 +721,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     local now = Clock()
     for i = #records, 1, -1 do
       local rec = records[i]
-      if rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
+      if SameRun(rec, activeRunId) and rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
           and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
           and not playerAlreadyRolled(rec) then
         if lhID and not rec.lhID then
@@ -2096,14 +2115,17 @@ Helper.Feature(function()
     end
     if type(link) == "string" and link ~= "" then
       local lk, lid = ItemKeyOf(link), ItemIDOf(link)
+      local activeRunId = InTrackedInstance() and CurrentActiveRunID() or nil
       local nowClk = Clock()
       for i = #records, 1, -1 do
         local rec = records[i]
         if rec and rec.rollID == nil and not rec.resolved
             and (nowClk - (rec.createdAt or 0)) <= 15 and LinkMatchesRecord(rec, lk, lid) then
-          rec.rollID = id
-          recordsByRollID[id] = rec
-          return
+          if SameRun(rec, activeRunId) then
+            rec.rollID = id
+            recordsByRollID[id] = rec
+            return
+          end
         end
       end
       CreateRecord(link, nil, id)

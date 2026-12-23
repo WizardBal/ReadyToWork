@@ -473,6 +473,7 @@ UpdateUI = function()
 end
 
 local function OpenRecipientMenu(anchor)
+  if type(InCombatLockdown) == "function" and InCombatLockdown() then return end
   local alts, recent = Mail.Recipients()
   if _G.MenuUtil and _G.MenuUtil.CreateContextMenu then
     _G.MenuUtil.CreateContextMenu(anchor, function(_, root)

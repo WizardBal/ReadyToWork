@@ -3194,6 +3194,7 @@ local function build()
     local spec = Spec()
     if not spec then return end
     local function confirm() confirmBar.key = spec.key; confirmBar.text:SetText(("Put every %s setting back to its default? Lists, profiles and positions are kept."):format(spec.title)); confirmBar:Show() end
+    if type(InCombatLockdown) == "function" and InCombatLockdown() then return end
     if not (MenuUtil and MenuUtil.CreateContextMenu) then confirm(); return end
     MenuUtil.CreateContextMenu(self, function(_, root)
       root:CreateButton("Restore defaults...", confirm)
@@ -3329,6 +3330,7 @@ local function build()
   if undoButton.RegisterForClicks then undoButton:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
   undoButton:SetScript("OnClick", function(self, mouseBtn)
     if mouseBtn == "RightButton" then
+      if type(InCombatLockdown) == "function" and InCombatLockdown() then return end
       local count, _, _, since = Store.Count()
       if count > 0 and MenuUtil and MenuUtil.CreateContextMenu and Store.Recent then
         MenuUtil.CreateContextMenu(self, function(_, root)

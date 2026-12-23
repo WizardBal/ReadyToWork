@@ -142,6 +142,7 @@ local ViewCache = {
   needle = "",
   counts = scratchCounts,
   srcRun = nil,
+  srcRunId = nil,
   srcInInst = nil,
   srcHist = nil,
   srcHistLen = 0,
@@ -325,6 +326,7 @@ local function SetTexColor(tex, rgba)
 end
 
 local function EnsureMenuUtil()
+  if type(InCombatLockdown) == "function" and InCombatLockdown() then return false end
   if not MenuUtil and C_AddOns and type(C_AddOns.LoadAddOn) == "function" then
     pcall(C_AddOns.LoadAddOn, "Blizzard_Menu")
   end
@@ -946,8 +948,10 @@ local function BuildRunRecords()
   end
 
   local merged = {}
+  local activeRunId = nil
   if Helper.LootRoll and type(Helper.LootRoll.History) == "function" then
     local hist = Helper.LootRoll.History()
+    activeRunId = hist and hist.runId or nil
     if hist and type(hist.items) == "table" then
       for i = #hist.items, 1, -1 do
         local rec = NormalizeRecord(hist.items[i], "hist", i)
@@ -962,7 +966,8 @@ local function BuildRunRecords()
     if type(recent) == "table" then
       for i = #recent, 1, -1 do
         local raw = recent[i]
-        if raw and raw.inDungeon ~= false and (raw.resolved or #(raw.rolls or {}) > 0) then
+        if raw and raw.inDungeon ~= false and (raw.resolved or #(raw.rolls or {}) > 0)
+            and (not activeRunId or not raw.runId or raw.runId == activeRunId) then
           local rec = NormalizeRecord(raw, "chat", i)
           if rec then InsertOrMerge(merged, rec) end
         end
@@ -1120,6 +1125,13 @@ local function OpenHandleMenu(owner)
     end
 
     root:CreateDivider()
+    if IsInTrackedInstance() and Helper.LootRoll and type(Helper.LootRoll.StartNewRun) == "function" then
+      root:CreateButton("Start new run", function()
+        Helper.LootRoll.StartNewRun()
+        demoRecords = nil
+        Drawer.SelectRun("live")
+      end)
+    end
     root:CreateButton("Browse full history...", function()
       if Helper.LootRoll and Helper.LootRoll.OpenHistoryManager then
         Helper.LootRoll.OpenHistoryManager()
@@ -1211,6 +1223,13 @@ local function OpenRunMenu(owner)
       end
     end
     root:CreateDivider()
+    if IsInTrackedInstance() and Helper.LootRoll and type(Helper.LootRoll.StartNewRun) == "function" then
+      root:CreateButton("Start new run", function()
+        Helper.LootRoll.StartNewRun()
+        demoRecords = nil
+        Drawer.SelectRun("live")
+      end)
+    end
     root:CreateButton("Browse full history...", function()
       if Helper.LootRoll and Helper.LootRoll.OpenHistoryManager then
         Helper.LootRoll.OpenHistoryManager()
@@ -1888,6 +1907,7 @@ end
 
 local function SnapshotSource()
   local runKey = selectedRun
+  local runId = nil
   local inInst = nil
   local srcHist, srcHistLen, srcHistLast = nil, 0, nil
   local srcRecent, srcRecentLen, srcRecentLast = nil, 0, nil
@@ -1918,6 +1938,7 @@ local function SnapshotSource()
     if inInst then
       if Helper.LootRoll and type(Helper.LootRoll.History) == "function" then
         local hist = Helper.LootRoll.History()
+        runId = hist and hist.runId or nil
         srcHist = hist and hist.items or nil
         if type(srcHist) == "table" then
           srcHistLen = #srcHist
@@ -1959,13 +1980,14 @@ local function SnapshotSource()
       end
     end
   end
-  return runKey, inInst, srcHist, srcHistLen, srcHistLast, srcRecent, srcRecentLen, srcRecentLast
+  return runKey, runId, inInst, srcHist, srcHistLen, srcHistLast, srcRecent, srcRecentLen, srcRecentLast
 end
 
 IsSourceStale = function()
   if ViewCache.dataDirty then return true end
-  local runKey, inInst, srcHist, srcHistLen, srcHistLast, srcRecent, srcRecentLen, srcRecentLast = SnapshotSource()
+  local runKey, runId, inInst, srcHist, srcHistLen, srcHistLast, srcRecent, srcRecentLen, srcRecentLast = SnapshotSource()
   return runKey ~= ViewCache.srcRun
+    or runId ~= ViewCache.srcRunId
     or inInst ~= ViewCache.srcInInst
     or srcHist ~= ViewCache.srcHist
     or srcHistLen ~= ViewCache.srcHistLen
@@ -1977,6 +1999,12 @@ end
 
 RebuildViewCache = function()
   if ViewCache.dataDirty or IsSourceStale() then
+    local nextRunKey, nextRunId = SnapshotSource()
+    if nextRunKey == "live" and ViewCache.srcRunId ~= nil and nextRunId ~= nil and nextRunId ~= ViewCache.srcRunId then
+      unreadCount = 0
+      scrollOffset = 0
+      expandedKeys = {}
+    end
     local all = BuildRunRecords()
     ViewCache.buildCount = ViewCache.buildCount + 1
     ViewCache.all = all
@@ -1989,7 +2017,7 @@ RebuildViewCache = function()
     ViewCache.totalAll = totalAll
     ViewCache.totalWon = totalWon
     ViewCache.totalNeed = totalNeed
-    ViewCache.srcRun, ViewCache.srcInInst, ViewCache.srcHist, ViewCache.srcHistLen, ViewCache.srcHistLast,
+    ViewCache.srcRun, ViewCache.srcRunId, ViewCache.srcInInst, ViewCache.srcHist, ViewCache.srcHistLen, ViewCache.srcHistLast,
       ViewCache.srcRecent, ViewCache.srcRecentLen, ViewCache.srcRecentLast = SnapshotSource()
     ViewCache.dataDirty = false
     ViewCache.filterDirty = true
