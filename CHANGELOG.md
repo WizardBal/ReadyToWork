@@ -1,5 +1,10 @@
 # ReadyToWork Changelog
 
+## 2.7.6 (2026-12-22)
+- **Bar profiles auto-restore:** Silently puts back spells, items, and macros wiped by loading screens, zone changes, spec swaps, or shapeshift glitches without touching your own edits.
+- **Combat profile queue:** Clicking a bar profile during combat now queues it to load automatically as soon as combat ends.
+- **Gather tooltips:** Added missing WoW Forever herbs, mining veins, fishing pools, and fishing zones (including Demonsage, Marefoil, Heavy Thorium Vein, Amber, wreckage pools, Hyjal, Dalaran, and Zephras Isle).
+
 ## 2.7.5 (2026-12-21)
 - **Bar profiles:** Automatically restores spells whose older ranks were stripped off your bars after training new ranks on another spec, without ever putting back spells you removed yourself.
 - **Action bar sounds fix:** Fixed action-bar pickup sounds triggering when mousing over creatures or NPCs while a spell is waiting to be placed.

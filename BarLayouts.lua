@@ -52,6 +52,7 @@
 local _, Helper = ...
 
 local SETTLE_SECONDS, SETTLE_LIMIT = 3, 15
+local ZONE_SETTLE_SECONDS, WIPE_DEBOUNCE = 1.2, 0.35
 local RESCAN_WINDOW, LEARNED_WINDOW = 5, 10
 local APPLY_BATCH = 5
 local PROBLEMS_SHOWN = 6
@@ -59,14 +60,96 @@ local NAME_LIMIT = 32
 local T                                   -- Helper.BarTools (MaxSpells.lua)
 local settings                            -- Helper.db.barProfiles
 local unsettledSince, unsettledUntil, settleTimer, settleScheduledAt -- bars loading after login or a spec switch
+local activeSettleSeconds = SETTLE_SECONDS
 local settleToken = 0
 local SyncAutoUpdate, SyncPendingSlots, NoteUnlearnedSavedSpells, HasPendingWork, Character, CancelAutoWork, pendingTimer, pendingUpdate
+local RestoreWipedSlots, HasWipeWork, TalentPoints
 local lastSpent, respecArmed, respecSession = {}, nil, nil
 local talentRescanUntil, talentRescanPending = nil, {}
 local supersededCheckPending = {}
 local justLearned, seenUnlearned = {}, {}
 local applying = false   -- a load or undo is changing the slots (see Apply)
 local activeLoad
+local wipeState = {
+  preZone = nil,            -- { spec, key, slots, spent, at } captured on PLAYER_LEAVING_WORLD
+  zoneEdited = {},          -- [slot] = true edited by player while unsettled after zoning
+  userEmptied = {},         -- [spec] = { [slot] = true } explicitly dragged off by player
+  suspects = {},            -- [spec] = { [slot] = true } emptied by non-user ACTIONBAR_SLOT_CHANGED
+  fullScan = {},            -- [spec] = true
+  pending = {},             -- [spec] = true deferred wipe check (combat/cursor/cast/applying)
+  combatAnnounced = {},     -- [spec] = true
+  failed = {},              -- [failKey] = true
+  timer = nil,
+  job = nil,
+  queuedLoad = nil,         -- { key, name, spec, onComplete } clicked in combat
+}
+
+local function WipeGuardOn()
+  return settings ~= nil and settings.enabled == true and settings.wipeGuard ~= false
+end
+
+local function ClearFailedWipeSlots()
+  for k in pairs(wipeState.failed) do wipeState.failed[k] = nil end
+end
+
+local function ClearUserEmptied(spec)
+  if spec then
+    wipeState.userEmptied[spec] = nil
+  else
+    wipeState.userEmptied = {}
+  end
+end
+
+local function SlotOccupied(slot)
+  local has = C_ActionBar and C_ActionBar.HasAction or HasAction
+  if type(has) ~= "function" then
+    return true
+  end
+  local ok, occupied = pcall(has, slot)
+  if not ok or T.Secret(occupied) then
+    return true
+  end
+  return occupied == true
+end
+
+local function CancelWipeTimer()
+  if wipeState.timer and type(wipeState.timer.Cancel) == "function" then
+    wipeState.timer:Cancel()
+  end
+  wipeState.timer = nil
+end
+
+local function CancelWipeJob()
+  local job = wipeState.job
+  if not job then return end
+  job.cancelled = true
+  wipeState.job = nil
+  if not activeLoad and applying then
+    applying = false
+    T.EndOurs()
+  end
+end
+
+local function ClearWipeTracking(spec)
+  CancelWipeTimer()
+  CancelWipeJob()
+  if spec then
+    wipeState.suspects[spec] = nil
+    wipeState.fullScan[spec] = nil
+    wipeState.pending[spec] = nil
+    wipeState.combatAnnounced[spec] = nil
+    if wipeState.preZone and wipeState.preZone.spec == spec then
+      wipeState.preZone = nil
+    end
+  else
+    wipeState.suspects = {}
+    wipeState.fullScan = {}
+    wipeState.pending = {}
+    wipeState.combatAnnounced = {}
+    wipeState.preZone = nil
+    wipeState.zoneEdited = {}
+  end
+end
 
 local function RespecArmedFor(spec)
   if not respecArmed then return false end
@@ -135,25 +218,31 @@ local function ShouldScheduleSettleSync()
   if not settings or not settings.enabled then return false end
   if pendingUpdate ~= nil then return true end
   if HasPendingWork and HasPendingWork() then return true end
+  if WipeGuardOn() and (wipeState.preZone ~= nil or (HasWipeWork and HasWipeWork())) then return true end
   local spec = Bars.ActiveSpec()
   local character = spec and Character and Character(false)
   return character ~= nil and character.active[spec] ~= nil
 end
 
-local function Unsettle(wantSync)
+local function Unsettle(wantSync, settleDuration)
   local now = GetTime()
   -- (a wait that ran out unchecked starts afresh: keeping its old start skipped the wait after a later switch)
   if not Unsettling() then
     unsettledSince = now
+    activeSettleSeconds = SETTLE_SECONDS
   end
-  local newUntil = math.min(now + SETTLE_SECONDS, unsettledSince + SETTLE_LIMIT)
+  if type(settleDuration) == "number" and settleDuration > 0 then
+    activeSettleSeconds = settleDuration
+  end
+  local newUntil = math.min(now + activeSettleSeconds, unsettledSince + SETTLE_LIMIT)
   unsettledUntil = newUntil
   if wantSync == false then
     CancelSettleTimer()
     return
   end
   local needSync = (wantSync == true and ShouldScheduleSettleSync())
-    or (wantSync == nil and (settleTimer ~= nil or pendingUpdate ~= nil or (HasPendingWork and HasPendingWork())))
+    or (wantSync == nil and (settleTimer ~= nil or pendingUpdate ~= nil
+      or (HasPendingWork and HasPendingWork()) or (HasWipeWork and HasWipeWork())))
   if not needSync then
     return
   end
@@ -168,6 +257,7 @@ local function Unsettle(wantSync)
     if token ~= settleToken then return end
     settleTimer, settleScheduledAt = nil, nil
     if SyncPendingSlots then SyncPendingSlots(nil, true) end
+    if RestoreWipedSlots then RestoreWipedSlots(nil) end
     if NoteUnlearnedSavedSpells then NoteUnlearnedSavedSpells(Bars.ActiveSpec()) end
     if SyncAutoUpdate then SyncAutoUpdate(true) end
   end
@@ -1127,6 +1217,8 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
     Say(title .. ": that layout is from another class; nothing changed.")
     return false
   end
+  CancelWipeTimer()
+  CancelWipeJob()
   CancelAutoWork()
   local supersededPrev = CancelActiveLoad(true)
   local prevTouched = supersededPrev ~= nil and supersededPrev.touched == true
@@ -1365,6 +1457,9 @@ function Bars.SaveNew(rawName, forSpec)
     Say("Not saved: " .. text .. ". Pick another name; delete the old one when you no longer want it.")
     return false, text
   end
+  wipeState.queuedLoad = nil
+  ClearWipeTracking(spec)
+  ClearUserEmptied(spec)
   CancelAutoWork()
   local layout = Snapshot(spec)
   character.profiles[Key(name)] = { name = name, layout = layout }
@@ -1374,8 +1469,16 @@ function Bars.SaveNew(rawName, forSpec)
   return true
 end
 
+function Bars.QueuedLoad(spec)
+  local q = wipeState.queuedLoad
+  if q and (not spec or q.spec == spec) then
+    return q.name
+  end
+end
+
 function Bars.Load(rawName, forSpec, onComplete)
   ClearFailedPendingSpells()
+  ClearFailedWipeSlots()
   local character = Character(false)
   local profile = Find(character, rawName)
   if not profile then
@@ -1390,6 +1493,21 @@ function Bars.Load(rawName, forSpec, onComplete)
     Say(('"%s" is damaged; nothing changed.'):format(profile.name))
     return false
   end
+  local _, class = UnitClass("player")
+  if layout.class and class and layout.class ~= class then
+    local from = layout.spec ~= spec and (" (saved in %s)"):format(SpecName(layout.spec)) or ""
+    Say(('Loaded "%s"%s onto %s: that layout is from another class; nothing changed.'):format(
+      profile.name, from, SpecName(spec)))
+    return false
+  end
+  if T.Locked() then
+    wipeState.queuedLoad = { key = Key(profile.name), name = profile.name, spec = spec, onComplete = onComplete }
+    Report(('Queued "%s" for %s: will load as soon as combat ends.'):format(profile.name, SpecName(spec)))
+    return false
+  end
+  wipeState.queuedLoad = nil
+  ClearWipeTracking(spec)
+  ClearUserEmptied(spec)
   local from = layout.spec ~= spec and (" (saved in %s)"):format(SpecName(layout.spec)) or ""
   local done, _, _, _, async = Apply(character, layout, spec,
     ('Loaded "%s"%s onto %s'):format(profile.name, from, SpecName(spec)), true,
@@ -1577,11 +1695,14 @@ function Bars.UpdateActive(forSpec, forName, onlySlots)
   profile.layout = NewLayout(T.Number(layout.spec) and layout.spec or spec, slots)
   if scoped and oldState and SameRecord(oldState.base, key) then
     local baseSlots = CopySlots(oldState.base.slots)
+    local emptied = wipeState.userEmptied[spec]
     for slot, now in pairs(changed) do
       baseSlots[slot] = now or nil
+      if emptied then emptied[slot] = nil end
     end
     MarkLoaded(character, spec, key, baseSlots)
   else
+    ClearUserEmptied(spec)
     MarkLoaded(character, spec, key)
   end
   if remainingPending then
@@ -1714,11 +1835,66 @@ function Bars.NoteAutoPlace(slot)
 end
 
 local function SlotChanged(slot)
-  if applying or not YourEdit() then
+  if applying or T.Ours() then
     return
   end
   local spec = Bars.ActiveSpec()
+  if not YourEdit() then
+    if not Unsettling() and WipeGuardOn() and spec and not RespecArmedFor(spec) then
+      if slot == 0 then
+        wipeState.fullScan[spec] = true
+        if RestoreWipedSlots then
+          if wipeState.timer then wipeState.timer:Cancel(); wipeState.timer = nil end
+          if C_Timer and type(C_Timer.NewTimer) == "function" then
+            wipeState.timer = C_Timer.NewTimer(WIPE_DEBOUNCE, function()
+              wipeState.timer = nil
+              RestoreWipedSlots(spec)
+            end)
+          else
+            RestoreWipedSlots(spec)
+          end
+        end
+      elseif T.Number(slot) and slot >= 1 and slot <= T.SLOT_LIMIT and not SlotOccupied(slot) then
+        local emptied = wipeState.userEmptied[spec]
+        if not (emptied and emptied[slot]) then
+          local character = Character(false)
+          local key = character and character.active[spec]
+          local state = character and character.specs[spec]
+          if key and state and SameRecord(state.base, key) and state.base.slots[slot] ~= nil then
+            wipeState.suspects[spec] = wipeState.suspects[spec] or {}
+            wipeState.suspects[spec][slot] = true
+            if wipeState.timer then wipeState.timer:Cancel(); wipeState.timer = nil end
+            if C_Timer and type(C_Timer.NewTimer) == "function" then
+              wipeState.timer = C_Timer.NewTimer(WIPE_DEBOUNCE, function()
+                wipeState.timer = nil
+                RestoreWipedSlots(spec)
+              end)
+            else
+              RestoreWipedSlots(spec)
+            end
+          end
+        end
+      end
+    end
+    return
+  end
   if RespecArmedFor(spec) then return end
+  if T.Number(slot) and slot >= 1 and slot <= T.SLOT_LIMIT then
+    if Unsettling() then
+      wipeState.zoneEdited[slot] = true
+    end
+    if spec then
+      if wipeState.suspects[spec] then
+        wipeState.suspects[spec][slot] = nil
+      end
+      if not SlotOccupied(slot) then
+        wipeState.userEmptied[spec] = wipeState.userEmptied[spec] or {}
+        wipeState.userEmptied[spec][slot] = true
+      elseif wipeState.userEmptied[spec] then
+        wipeState.userEmptied[spec][slot] = nil
+      end
+    end
+  end
   local character = spec and T.Number(slot) and slot >= 1 and slot <= T.SLOT_LIMIT and Character(false)
   -- (an undo of the last load leaves the slots you changed since as you made them)
   local undo = character and UndoFor(spec)
@@ -1788,6 +1964,9 @@ function Bars.Undo(forSpec)
     end
   end
   local returnTo, returnBase = saved.active, saved.base
+  wipeState.queuedLoad = nil
+  ClearWipeTracking(spec)
+  ClearUserEmptied(spec)
   local started, _, _, _, async = Apply(character, undo, spec, ("Undid the last load on %s"):format(SpecName(spec)), nil,
     function(done, touched, _, afterSlots)
       if keptCount > 0 then
@@ -1927,6 +2106,9 @@ function Bars.Delete(rawName)
     return Missing(rawName)
   end
   local key = Key(profile.name)
+  if wipeState.queuedLoad and wipeState.queuedLoad.key == key then
+    wipeState.queuedLoad = nil
+  end
   if type(pendingUpdate) == "table" and pendingUpdate.key == key then
     CancelAutoWork()
   end
@@ -2298,6 +2480,290 @@ local function SchedulePendingSync()
   end
 end
 
+-- Action bar wipe guard: restores slots suddenly cleared by loading screens, spec swaps, or shapeshift bugs -
+
+local function WipeFailKey(spec, slot, want)
+  return tostring(spec) .. ":" .. tostring(slot) .. ":" .. tostring(want.kind) .. ":" .. tostring(want.id or want.name or "")
+end
+
+local function CanRestoreWipedEntry(want, maxRanks)
+  if type(want) ~= "table" or not Placeable(want) then
+    return false
+  end
+  if want.kind == "spell" then
+    return LoadSpellID(want, maxRanks) ~= nil
+  elseif want.kind == "item" then
+    return not failedUnownedItems[want.id] and ItemUtil.CanPickupNow(want.id)
+  elseif want.kind == "macro" then
+    return resolveMacro(want) ~= nil
+  elseif EquipmentSetName(want) then
+    return ResolveEquipmentSet(EquipmentSetName(want)) ~= nil
+  end
+  return false
+end
+
+HasWipeWork = function(forSpec)
+  if not WipeGuardOn() then return false end
+  local spec = forSpec or Bars.ActiveSpec()
+  if not spec then return false end
+  if wipeState.pending[spec] == true or wipeState.fullScan[spec] == true then return true end
+  local sus = wipeState.suspects[spec]
+  if type(sus) == "table" and next(sus) ~= nil then return true end
+  return wipeState.preZone ~= nil and wipeState.preZone.spec == spec
+end
+
+local function ScheduleWipeCheck(forSpec)
+  if not WipeGuardOn() then return end
+  CancelWipeTimer()
+  local spec = forSpec or Bars.ActiveSpec()
+  if not spec then return end
+  if C_Timer and type(C_Timer.NewTimer) == "function" then
+    wipeState.timer = C_Timer.NewTimer(WIPE_DEBOUNCE, function()
+      wipeState.timer = nil
+      RestoreWipedSlots(spec)
+    end)
+  else
+    RestoreWipedSlots(spec)
+  end
+end
+
+local function CollectWipedSteps(spec)
+  local currentSpent = TalentPoints and TalentPoints(spec) or nil
+  local pz = wipeState.preZone
+  if pz and pz.spec == spec and pz.spent ~= nil and currentSpent ~= nil and currentSpent < pz.spent then
+    wipeState.preZone = nil
+    return {}
+  end
+  if lastSpent[spec] ~= nil and currentSpent ~= nil and currentSpent < lastSpent[spec] then
+    return {}
+  end
+
+  local steps, stepBySlot = {}, {}
+  local emptied = wipeState.userEmptied[spec]
+  local suspects = wipeState.suspects[spec]
+
+  -- Layer 1: Exact diff against the live pre-loading-screen snapshot (even 1 missing slot or unsaved button).
+  if pz and pz.spec == spec and type(pz.slots) == "table" then
+    local preMax = LayoutMaxRanks(pz.slots)
+    for slot = 1, T.SLOT_LIMIT do
+      local want = pz.slots[slot]
+      if want ~= nil and not wipeState.zoneEdited[slot] and not (emptied and emptied[slot])
+          and Bars.ReadSlot(slot) == nil and CanRestoreWipedEntry(want, preMax)
+          and not wipeState.failed[WipeFailKey(spec, slot, want)] then
+        local step = { slot = slot, want = want, maxRanks = preMax }
+        steps[#steps + 1] = step
+        stepBySlot[slot] = step
+      end
+    end
+  end
+
+  -- Layer 2 & 3: Active profile + state.base multi-slot / bar-page wipe detector (and explicit non-user clears).
+  local character = Character(false)
+  local key = character and character.active[spec]
+  local profile = key and character.profiles[key]
+  local layout = profile and profile.layout
+  local state = character and character.specs[spec]
+  local hasBase = SameRecord(state and state.base, key)
+  if profile and type(layout) == "table" and type(layout.slots) == "table" and hasBase then
+    local layoutMax = LayoutMaxRanks(layout.slots)
+    local profileCandidates, pageCounts = {}, {}
+    local basePopulated, addedForeign = 0, 0
+    for slot = 1, T.SLOT_LIMIT do
+      local want = layout.slots[slot]
+      local was = state.base.slots[slot]
+      local now = Bars.ReadSlot(slot)
+      if want ~= nil and was ~= nil and Matches(want, was, layoutMax) then
+        basePopulated = basePopulated + 1
+        if now == nil and not stepBySlot[slot] and not wipeState.zoneEdited[slot]
+            and not (emptied and emptied[slot]) and CanRestoreWipedEntry(want, layoutMax)
+            and not wipeState.failed[WipeFailKey(spec, slot, want)] then
+          profileCandidates[#profileCandidates + 1] = { slot = slot, want = want, maxRanks = layoutMax }
+          local page = math.floor((slot - 1) / 12) + 1
+          pageCounts[page] = (pageCounts[page] or 0) + 1
+        end
+      elseif now ~= nil and was == nil and want == nil then
+        addedForeign = addedForeign + 1
+      end
+    end
+    if addedForeign == 0 and #profileCandidates > 0 then
+      local pageWipe = false
+      for _, count in pairs(pageCounts) do
+        if count >= 2 then pageWipe = true; break end
+      end
+      local multiWipe = #profileCandidates >= 3
+        or (#profileCandidates >= 2 and basePopulated >= 3 and (#profileCandidates / basePopulated) >= 0.4)
+      if pageWipe or multiWipe then
+        for _, cand in ipairs(profileCandidates) do
+          steps[#steps + 1] = cand
+          stepBySlot[cand.slot] = cand
+        end
+      elseif type(suspects) == "table" then
+        for _, cand in ipairs(profileCandidates) do
+          if suspects[cand.slot] then
+            steps[#steps + 1] = cand
+            stepBySlot[cand.slot] = cand
+          end
+        end
+      end
+    end
+  end
+
+  if #steps > 1 then
+    table.sort(steps, function(a, b) return a.slot < b.slot end)
+  end
+  return steps, profile, state, key
+end
+
+RestoreWipedSlots = function(forSpec)
+  CancelWipeTimer()
+  if not WipeGuardOn() then
+    ClearWipeTracking(forSpec)
+    return 0
+  end
+  local spec = forSpec or Bars.ActiveSpec()
+  if not spec or spec ~= Bars.ActiveSpec() then return 0 end
+  if RespecArmedFor(spec) then
+    ClearWipeTracking(spec)
+    return 0
+  end
+  if applying or activeLoad or wipeState.job then
+    wipeState.pending[spec] = true
+    return 0
+  end
+  if YourEdit() or CursorKind() ~= nil then
+    wipeState.pending[spec] = true
+    if CursorKind() ~= nil then
+      waitingForEmptyCursor = true
+    end
+    return 0
+  end
+  if ReadBlocker() then
+    wipeState.pending[spec] = true
+    return 0
+  end
+
+  local steps, profile, state, key = CollectWipedSteps(spec)
+  if #steps == 0 then
+    if wipeState.preZone and wipeState.preZone.spec == spec then
+      wipeState.preZone = nil
+    end
+    wipeState.zoneEdited = {}
+    wipeState.pending[spec] = nil
+    wipeState.suspects[spec] = nil
+    wipeState.fullScan[spec] = nil
+    wipeState.combatAnnounced[spec] = nil
+    return 0
+  end
+
+  if T.Locked() then
+    wipeState.pending[spec] = true
+    if not wipeState.combatAnnounced[spec] then
+      wipeState.combatAnnounced[spec] = true
+      Report(("Detected %d wiped action bar slot%s; will restore %s as soon as combat ends."):format(
+        #steps, #steps == 1 and "" or "s", #steps == 1 and "it" or "them"))
+    end
+    return 0
+  end
+
+  local hasBase = SameRecord(state and state.base, key)
+  local nextIndex, restored, interrupted = 1, 0, false
+  local job = { cancelled = false, finished = false, spec = spec }
+  wipeState.job = job
+  applying = true
+  T.BeginOurs()
+
+  local function finishWipe()
+    if job.finished then return restored end
+    job.finished = true
+    if wipeState.job == job then wipeState.job = nil end
+    if not activeLoad and applying then
+      applying = false
+      T.EndOurs()
+    end
+    if job.cancelled then
+      return restored
+    end
+    if interrupted then
+      wipeState.pending[spec] = true
+      if CursorKind() ~= nil then
+        waitingForEmptyCursor = true
+      end
+    else
+      if wipeState.preZone and wipeState.preZone.spec == spec then
+        wipeState.preZone = nil
+      end
+      wipeState.zoneEdited = {}
+      wipeState.pending[spec] = nil
+      wipeState.suspects[spec] = nil
+      wipeState.fullScan[spec] = nil
+      wipeState.combatAnnounced[spec] = nil
+    end
+    if restored > 0 then
+      if profile then
+        Report(('Restored %d wiped action bar slot%s from "%s".'):format(
+          restored, restored == 1 and "" or "s", profile.name))
+      else
+        Report(('Restored %d action bar slot%s wiped during the loading screen.'):format(
+          restored, restored == 1 and "" or "s"))
+      end
+      Changed()
+    end
+    return restored
+  end
+
+  local function runWipeBatch()
+    if job.cancelled or wipeState.job ~= job then return restored end
+    local ops, yielded = 0, false
+    local ok, err = pcall(function()
+      while nextIndex <= #steps do
+        if T.Locked() or Bars.ActiveSpec() ~= spec or CursorKind() ~= nil or T.TemporaryBar() then
+          interrupted = true
+          break
+        end
+        if ops >= APPLY_BATCH and C_Timer and type(C_Timer.After) == "function" then
+          yielded = true
+          break
+        end
+        local step = steps[nextIndex]
+        nextIndex = nextIndex + 1
+        if Bars.ReadSlot(step.slot) == nil then
+          if not T.IsTotemSlot(step.slot) then
+            ops = ops + 1
+          end
+          local done, _, _, nowSlot = Put(step.slot, step.want, step.maxRanks)
+          if done then
+            restored = restored + 1
+            if hasBase then
+              state.base.slots[step.slot] = nowSlot or Bars.ReadSlot(step.slot)
+            end
+          else
+            wipeState.failed[WipeFailKey(spec, step.slot, step.want)] = true
+            if step.want.kind == "item" and not ItemUtil.IsOwned(step.want.id) then
+              failedUnownedItems[step.want.id] = true
+            end
+          end
+        end
+      end
+    end)
+    if not ok then
+      if wipeState.job == job then wipeState.job = nil end
+      job.finished = true
+      if not activeLoad and applying then
+        applying = false
+        T.EndOurs()
+      end
+      error(err, 0)
+    end
+    if yielded and not interrupted and nextIndex <= #steps then
+      C_Timer.After(0, runWipeBatch)
+      return restored
+    end
+    return finishWipe()
+  end
+
+  return runWipeBatch()
+end
+
 local function ArmTalentRescan(forSpec)
   if not settings or not settings.enabled then return end
   local spec = forSpec or Bars.ActiveSpec()
@@ -2354,7 +2820,7 @@ end
 
 -- Respec & talent-reset protection -------------------------------------------------------------------------
 
-local function TalentPoints(spec)
+TalentPoints = function(spec)
   local traits = C_Traits
   local specInfo = C_SpecializationInfo
   if type(traits) == "table" and type(traits.GetConfigInfo) == "function"
@@ -2759,10 +3225,18 @@ local function Command(rest, typed)
     local what = argument:lower()
     settings.reportChat = what == "on" or (what ~= "off" and not settings.reportChat)
     Say(settings.reportChat and "Bar profile chat reports are on." or "Bar profile chat reports are off.")
+  elseif word == "guard" then
+    local what = argument:lower()
+    settings.wipeGuard = what == "on" or (what ~= "off" and settings.wipeGuard == false)
+    if not settings.wipeGuard then
+      ClearWipeTracking(nil)
+    end
+    Say(settings.wipeGuard and "Bar wipe auto-restore is on." or "Bar wipe auto-restore is off.")
+    Changed()
   else
     Bars.List()
     Say("  /rtw bars save Name | load Name | update | copy Old = New | rename Old = New | delete Name | undo")
-    Say("  /rtw bars button on | off | reset | chat on | off | on | off")
+    Say("  /rtw bars button on | off | reset | guard on | off | chat on | off | on | off")
   end
 end
 
@@ -2780,7 +3254,33 @@ Helper.Feature(function()
     if sp ~= nil then lastSpent[initSpec] = sp end
   end
   Helper.On("PLAYER_LEAVING_WORLD", function()
+    if WipeGuardOn() and not applying and not activeLoad and not wipeState.job
+        and Settled() and not T.TemporaryBar() then
+      local s = Bars.ActiveSpec()
+      if s and (wipeState.preZone == nil or wipeState.preZone.spec ~= s)
+          and not wipeState.pending[s] and not RespecArmedFor(s) then
+        local slots = {}
+        for slot = 1, T.SLOT_LIMIT do
+          if SlotOccupied(slot) then
+            slots[slot] = Bars.ReadSlot(slot)
+          end
+        end
+        if next(slots) ~= nil then
+          local character = Character(false)
+          wipeState.preZone = {
+            spec = s,
+            key = character and character.active[s] or nil,
+            slots = slots,
+            spent = TalentPoints(s),
+            at = GetTime(),
+          }
+        end
+      end
+    end
+    wipeState.queuedLoad = nil
     CancelActiveLoad(false)
+    CancelWipeTimer()
+    CancelWipeJob()
     CancelAutoWork()
     if pendingTimer then
       pendingTimer:Cancel()
@@ -2790,10 +3290,18 @@ Helper.Feature(function()
   end)
   Helper.On("PLAYER_ENTERING_WORLD", function(isInitialLogin, isReloadingUi)
     ClearFailedPendingSpells()
-    local wantSync = (isInitialLogin == true) or (isReloadingUi == true)
-      or pendingUpdate ~= nil or HasPendingWork()
-    Unsettle(wantSync)
+    ClearFailedWipeSlots()
+    wipeState.zoneEdited = {}
+    wipeState.combatAnnounced = {}
     local s = Bars.ActiveSpec()
+    if wipeState.preZone and s and wipeState.preZone.spec ~= s then
+      wipeState.preZone = nil
+    end
+    local isZoneTransfer = (isInitialLogin ~= true) and (isReloadingUi ~= true)
+    local wantSync = (isInitialLogin == true) or (isReloadingUi == true)
+      or (WipeGuardOn() and (wipeState.preZone ~= nil or ShouldScheduleSettleSync()))
+      or pendingUpdate ~= nil or HasPendingWork()
+    Unsettle(wantSync, isZoneTransfer and ZONE_SETTLE_SECONDS or SETTLE_SECONDS)
     if s then
       local sp = TalentPoints(s)
       if sp ~= nil then lastSpent[s] = sp end
@@ -2801,6 +3309,9 @@ Helper.Feature(function()
   end)
   Helper.On("ACTIVE_TALENT_GROUP_CHANGED", function()
     CancelAutoWork()
+    wipeState.queuedLoad = nil
+    ClearFailedWipeSlots()
+    ClearWipeTracking(nil)
     if respecArmed and respecArmed.spec ~= Bars.ActiveSpec() then
       respecArmed = nil
     end
@@ -2809,7 +3320,7 @@ Helper.Feature(function()
     supersededCheckPending = {}
     ClearFailedPendingSpells()
     justLearned = {}
-    Unsettle(true)
+    Unsettle(true, SETTLE_SECONDS)
     local s = Bars.ActiveSpec()
     if s then
       local sp = TalentPoints(s)
@@ -2842,6 +3353,8 @@ Helper.Feature(function()
   end)
   Helper.On("TALENTS_INVOLUNTARILY_RESET", function(isPetTalents)
     if T.Secret(isPetTalents) or isPetTalents == true or isPetTalents == 1 then return end
+    wipeState.queuedLoad = nil
+    ClearWipeTracking(nil)
     CancelActiveLoad(false)
     local s = Bars.ActiveSpec()
     if s then HandleRespec(s, "reset") end
@@ -2851,6 +3364,7 @@ Helper.Feature(function()
   Helper.On("CHARACTER_POINTS_CHANGED", OnTalentChange)
   Helper.On("SPELLS_CHANGED", function()
     ClearFailedPendingSpells()
+    ClearFailedWipeSlots()
     SchedulePendingSync()
   end)
   Helper.On("SKILL_LINES_CHANGED", function() SchedulePendingSync() end)
@@ -2866,7 +3380,19 @@ Helper.Feature(function()
     end
     SchedulePendingSync()
   end)
-  Helper.On("PLAYER_REGEN_ENABLED", function() SyncPendingSlots() end)
+  Helper.On("PLAYER_REGEN_ENABLED", function()
+    local q = wipeState.queuedLoad
+    if q and settings and settings.enabled and q.spec == Bars.ActiveSpec() and not T.Locked() then
+      wipeState.queuedLoad = nil
+      Bars.Load(q.key, q.spec, q.onComplete)
+      SyncPendingSlots()
+      return
+    end
+    SyncPendingSlots()
+    if HasWipeWork() then
+      RestoreWipedSlots(nil)
+    end
+  end)
   Helper.On("GET_ITEM_INFO_RECEIVED", function(_, success)
     if not T.Secret(success) and success ~= false and HasPendingWork() then
       SchedulePendingSync()
@@ -2878,10 +3404,44 @@ Helper.Feature(function()
       SchedulePendingSync()
     end
   end)
+  Helper.On("PLAYER_EQUIPMENT_CHANGED", ClearFailedWipeSlots)
   Helper.On("BAG_UPDATE_DELAYED", function()
     for id in pairs(failedUnownedItems) do failedUnownedItems[id] = nil end
+    ClearFailedWipeSlots()
     if HasPendingWork() then
       SchedulePendingSync()
+    end
+  end)
+  Helper.On("UPDATE_SHAPESHIFT_FORM", function()
+    if not WipeGuardOn() or applying or YourEdit() or not Settled() then return end
+    local spec = Bars.ActiveSpec()
+    if not spec or RespecArmedFor(spec) then return end
+    local character = Character(false)
+    local key = character and character.active[spec]
+    local state = character and character.specs[spec]
+    if not (key and state and SameRecord(state.base, key)) then return end
+    local emptied = wipeState.userEmptied[spec]
+    local missing, firstPage, secondPage = 0, nil, nil
+    for slot, entry in pairs(state.base.slots) do
+      if entry ~= nil and not (emptied and emptied[slot]) and not SlotOccupied(slot) then
+        missing = missing + 1
+        local page = math.floor((slot - 1) / 12) + 1
+        local samePage = (page == firstPage) or (page == secondPage)
+        if missing == 1 then
+          firstPage = page
+        elseif missing == 2 then
+          secondPage = page
+        end
+        if missing >= 3 or samePage then
+          wipeState.fullScan[spec] = true
+          if T.Locked() then
+            RestoreWipedSlots(spec)
+          else
+            ScheduleWipeCheck(spec)
+          end
+          return
+        end
+      end
     end
   end)
   Helper.On("ACTIONBAR_SLOT_CHANGED", function(slot)
@@ -2897,6 +3457,9 @@ Helper.Feature(function()
     if (wasHolding or waitingForEmptyCursor) and not CursorKind() then
       waitingForEmptyCursor = false
       SyncPendingSlots()
+      if HasWipeWork() then
+        RestoreWipedSlots(nil)
+      end
       if pendingUpdate then
         if applying then CancelAutoWork() else scheduleAutoUpdate() end
       end
@@ -2916,6 +3479,9 @@ Helper.Feature(function()
     -- (your casts only: other units' cast events can carry a hidden unit)
     Helper.OnUnit(event, { "player" }, function()
       SyncPendingSlots()
+      if HasWipeWork() then
+        RestoreWipedSlots(nil)
+      end
       if pendingUpdate then
         if applying then CancelAutoWork() else scheduleAutoUpdate() end
       end

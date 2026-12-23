@@ -226,6 +226,7 @@ end
 
 local function BuildBook()
     local revision = bookRevision
+    if type(C_SpellBook) ~= "table" or type(C_SpellBook.GetNumSpellBookSkillLines) ~= "function" then return false end
     local countOK, lineCount = pcall(C_SpellBook.GetNumSpellBookSkillLines)
     if not countOK or not Number(lineCount) or lineCount < 1 or lineCount > 1000 then return false end
     local nextFamilies, nextSpells, nextByName, nextBookSlots, nextProfBookSlots, seenSlot = {}, {}, {}, {}, {}, {}
@@ -1776,6 +1777,7 @@ driver:SetScript("OnEvent", function(self, event, arg1, arg2, guildPerk)
     if not ready then return end
     -- World entry only matters while the initial spellbook is becoming available.
     if event == "PLAYER_ENTERING_WORLD" then
+        if ours == 0 then oursUntil = nil end
         if not True(arg1) and not True(arg2) then return end
         ObserveShapeshiftBar()
     end

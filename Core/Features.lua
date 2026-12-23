@@ -1138,11 +1138,11 @@ Declare{
   frameWhen = function(db) return db.button == true end,
   description = "Saved action bar layouts you can swap between, per spec.",
   -- Feature switch and the optional swap button (BarSwap.lua). The profiles live in `bars`.
-  defaults = { enabled = true, button = false, direction = "auto", reportChat = false },
+  defaults = { enabled = true, button = false, direction = "auto", reportChat = false, wipeGuard = true },
   -- bars[character] = { name, profiles = { [name key] = { name, layout } }, active = { [spec] = name key },
   -- specs = { [spec] = { base, autoUpdate } } }. Undo of a load is kept for the session only.
   data = { bars = {} },
-  prefs = { "enabled", "button", "direction", "reportChat" },
+  prefs = { "enabled", "button", "direction", "reportChat", "wipeGuard" },
   watchProfiles = true,
   -- (every entry is built for the spec active when the page opens, and does nothing after a spec switch)
   context = function()
@@ -1249,6 +1249,9 @@ Declare{
       tip = "Writes your bar changes into the profile loaded on this spec as you make them.",
       get = function() return Helper.BarLayouts and Helper.BarLayouts.AutoUpdate and Helper.BarLayouts.AutoUpdate() == true or false end,
       set = function(value) if Helper.BarLayouts and Helper.BarLayouts.AutoUpdate then Helper.BarLayouts.AutoUpdate(value) end end },
+    { type = "toggle", key = "wipeGuard", label = "Auto-restore wiped bars", cmd = "guard", card = "sync",
+      hint = "Puts back spells cleared by loading screens or spec bugs",
+      tip = "Watches for action slots suddenly wiped by zoning, loading screens, or spec swaps and puts them back automatically out of combat without overwriting your edits." },
     { type = "toggle", key = "reportChat", label = "Report in chat", cmd = "chat", card = "sync",
       hint = "Logs profile loads, saves, renames, and undos",
       requires = MUTE_REQ, enabled = NotMuted,

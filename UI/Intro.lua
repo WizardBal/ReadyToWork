@@ -14,6 +14,15 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.6",
+    newModule = false,
+    notes = {
+      "Bar profiles auto-restore: silently puts back spells, items, and macros wiped by loading screens, zone changes, spec swaps, or shapeshift glitches without touching your own edits.",
+      "Combat profile queue: clicking a bar profile during combat now queues it to load automatically as soon as combat ends.",
+      "Gather tooltips: added missing WoW Forever herbs, mining veins, fishing pools, and fishing zones.",
+    },
+  },
+  {
     version = "2.7.5",
     newModule = false,
     notes = {
