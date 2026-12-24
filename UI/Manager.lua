@@ -98,6 +98,316 @@ local function MakeButton(parent, text, style, w, h)
   return b
 end
 
+local function SetButtonDropdown(btn, isDropdown)
+  if not btn then return end
+  if isDropdown then
+    if not btn.chevron then
+      local W = Helper.Widgets
+      if W and W.Glyph then
+        btn.chevron = W.Glyph(btn, "icon_chevron.png", 9, W.colors.dim)
+      else
+        btn.chevron = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        btn.chevron:SetText("v")
+      end
+      if btn.chevron.SetRotation then
+        pcall(btn.chevron.SetRotation, btn.chevron, -math.pi * 0.5)
+      end
+      btn.chevron:SetPoint("RIGHT", btn, "RIGHT", -7, 0)
+    end
+    btn.chevron:Show()
+    if btn.label then
+      btn.label:ClearAllPoints()
+      btn.label:SetPoint("LEFT", btn, "LEFT", 10, 0)
+      btn.label:SetPoint("RIGHT", btn.chevron, "LEFT", -4, 0)
+      btn.label:SetJustifyH("LEFT")
+    end
+  else
+    if btn.chevron then btn.chevron:Hide() end
+    if btn.label then
+      btn.label:ClearAllPoints()
+      btn.label:SetPoint("LEFT", btn, "LEFT", 4, 0)
+      btn.label:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
+      btn.label:SetJustifyH("CENTER")
+    end
+  end
+end
+
+-- Shared combat-safe Obsidian dropdown popup (strictly 12 pooled rows, O(1) widgets, 0 idle OnUpdate) ----
+
+local DD_MAX_ROWS = 12
+local DD_ROW_H = 24
+local DD_HEADER_H = 22
+local DD_FOOTER_H = 18
+local DD_PAD = 6
+
+local ddFrame, ddCatcher, ddAnchor, ddOpts
+local ddItems = {}
+local ddOffset = 0
+
+function Manager.CloseDropdown()
+  ddAnchor = nil
+  ddOpts = nil
+  if ddFrame and ddFrame:IsShown() then ddFrame:Hide() end
+  if ddCatcher and ddCatcher:IsShown() then ddCatcher:Hide() end
+end
+
+function Manager.ActiveDropdown()
+  return (ddFrame and ddFrame:IsShown()) and ddFrame or nil
+end
+
+local function RenderDropdown()
+  if not (ddFrame and ddFrame:IsShown()) then return end
+  local total = #ddItems
+  local vis = math.min(DD_MAX_ROWS, total)
+  local maxOff = math.max(0, total - vis)
+  if ddOffset > maxOff then ddOffset = maxOff end
+  if ddOffset < 0 then ddOffset = 0 end
+
+  local hasTitle = ddOpts and type(ddOpts.title) == "string" and ddOpts.title ~= ""
+  local hasScroll = total > DD_MAX_ROWS
+  local topY = DD_PAD + (hasTitle and DD_HEADER_H or 0)
+  local h = topY + vis * DD_ROW_H + (hasScroll and DD_FOOTER_H or 0) + DD_PAD
+  local w = (ddOpts and tonumber(ddOpts.width)) or 256
+  ddFrame:SetSize(w, math.max(36, h))
+
+  if hasTitle then
+    ddFrame.title:SetText(ddOpts.title)
+    ddFrame.title:Show()
+    ddFrame.titleLine:Show()
+  else
+    ddFrame.title:Hide()
+    ddFrame.titleLine:Hide()
+  end
+
+  for i = 1, DD_MAX_ROWS do
+    local row = ddFrame.rows[i]
+    local item = (i <= vis) and ddItems[ddOffset + i] or nil
+    if item then
+      row.item = item
+      row:ClearAllPoints()
+      row:SetPoint("TOPLEFT", DD_PAD, -(topY + (i - 1) * DD_ROW_H))
+      row:SetPoint("TOPRIGHT", -DD_PAD, -(topY + (i - 1) * DD_ROW_H))
+      row:SetHeight(DD_ROW_H)
+      if item.divider then
+        row.div:Show()
+        row.check:Hide()
+        row.label:Hide()
+        row.meta:Hide()
+        row.hl:Hide()
+        if row.EnableMouse then row:EnableMouse(false) end
+      else
+        row.div:Hide()
+        if row.EnableMouse then row:EnableMouse(true) end
+        row.check:SetShown(item.selected == true)
+        local metaText = type(item.meta) == "string" and item.meta or ""
+        local metaW = metaText ~= "" and math.min(130, math.max(54, #metaText * 6 + 8)) or 0
+        if metaW > 0 then
+          row.meta:ClearAllPoints()
+          row.meta:SetPoint("RIGHT", -8, 0)
+          row.meta:SetWidth(metaW)
+          row.meta:SetText(metaText)
+          row.meta:Show()
+        else
+          row.meta:SetText("")
+          row.meta:Hide()
+        end
+        row.label:ClearAllPoints()
+        row.label:SetPoint("LEFT", 24, 0)
+        row.label:SetPoint("RIGHT", metaW > 0 and -(metaW + 12) or -8, 0)
+        row.label:SetText(item.label or "")
+        if item.color and row.label.SetTextColor then
+          row.label:SetTextColor(item.color[1], item.color[2], item.color[3], item.color[4] or 1)
+        elseif item.selected and row.label.SetTextColor then
+          row.label:SetTextColor(0.32, 0.92, 0.68, 1)
+        elseif row.label.SetTextColor then
+          row.label:SetTextColor(0.92, 0.94, 0.97, 1)
+        end
+        row.hl:SetShown(item.selected == true)
+        if item.selected then
+          SetSolid(row.hl, 0.14, 0.36, 0.28, 0.42)
+        end
+        row.label:Show()
+      end
+      row:Show()
+    else
+      row.item = nil
+      row:Hide()
+    end
+  end
+
+  if hasScroll then
+    ddFrame.footer:SetText(("Showing %d-%d of %d (scroll)"):format(ddOffset + 1, math.min(total, ddOffset + vis), total))
+    ddFrame.footer:Show()
+  else
+    ddFrame.footer:Hide()
+  end
+end
+
+local function EnsureDropdown()
+  if ddFrame then return ddFrame end
+  if type(CreateFrame) ~= "function" then return nil end
+  local W = Helper.Widgets
+  local prefix = (Helper.APP and Helper.APP.framePrefix) or "ReadyToWork"
+
+  ddCatcher = CreateFrame("Button", prefix .. "ManagerDropdownCatcher", UIParent)
+  ddCatcher:SetAllPoints(UIParent)
+  ddCatcher:SetFrameStrata(MANAGER_STRATA)
+  ddCatcher:SetFrameLevel(59)
+  ddCatcher:EnableMouse(true)
+  ddCatcher:SetScript("OnClick", function() Manager.CloseDropdown() end)
+  ddCatcher:Hide()
+
+  ddFrame = CreateFrame("Frame", prefix .. "ManagerDropdown", UIParent)
+  ddFrame:SetFrameStrata(MANAGER_STRATA)
+  ddFrame:SetFrameLevel(60)
+  ddFrame:SetToplevel(true)
+  ddFrame:SetClampedToScreen(true)
+  ddFrame:EnableMouse(true)
+  if ddFrame.EnableMouseWheel then ddFrame:EnableMouseWheel(true) end
+  ddFrame:SetScript("OnMouseWheel", function(_, delta)
+    if type(delta) ~= "number" or delta == 0 then return end
+    local step = (type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true) and 5 or 2
+    ddOffset = ddOffset + (delta < 0 and step or -step)
+    RenderDropdown()
+  end)
+
+  if W and W.Shadow then W.Shadow(ddFrame, 14, 0.62) end
+  if W and W.Surface then
+    W.Surface(ddFrame, "md", W.colors.window, W.colors.borderStrong, "BACKGROUND", -1)
+  else
+    local bg = ddFrame:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints()
+    SetSolid(bg, 0.055, 0.06, 0.075, 0.98)
+    MakeBorder(ddFrame, 1)(1, 1, 1, 0.16)
+  end
+
+  ddFrame.title = (W and W.Font) and W.Font(ddFrame, "dim") or ddFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  ddFrame.title:SetPoint("TOPLEFT", 12, -DD_PAD)
+  ddFrame.title:SetPoint("TOPRIGHT", -12, -DD_PAD)
+  ddFrame.title:SetHeight(DD_HEADER_H - 4)
+  ddFrame.title:SetJustifyH("LEFT")
+  if ddFrame.title.SetWordWrap then ddFrame.title:SetWordWrap(false) end
+
+  ddFrame.titleLine = ddFrame:CreateTexture(nil, "ARTWORK")
+  SetSolid(ddFrame.titleLine, 1, 1, 1, 0.08)
+  ddFrame.titleLine:SetPoint("TOPLEFT", 8, -(DD_PAD + DD_HEADER_H - 2))
+  ddFrame.titleLine:SetPoint("TOPRIGHT", -8, -(DD_PAD + DD_HEADER_H - 2))
+  ddFrame.titleLine:SetHeight(1)
+
+  ddFrame.footer = (W and W.Font) and W.Font(ddFrame, "micro") or ddFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  ddFrame.footer:SetPoint("BOTTOMLEFT", 10, DD_PAD)
+  ddFrame.footer:SetPoint("BOTTOMRIGHT", -10, DD_PAD)
+  ddFrame.footer:SetHeight(DD_FOOTER_H - 2)
+  ddFrame.footer:SetJustifyH("CENTER")
+  if ddFrame.footer.SetWordWrap then ddFrame.footer:SetWordWrap(false) end
+
+  ddFrame.rows = {}
+  for i = 1, DD_MAX_ROWS do
+    local row = CreateFrame("Button", nil, ddFrame)
+    row:SetHeight(DD_ROW_H)
+    row.hl = row:CreateTexture(nil, "BACKGROUND")
+    row.hl:SetAllPoints()
+    SetSolid(row.hl, 0.18, 0.20, 0.25, 0.72)
+    row.hl:Hide()
+
+    row.div = row:CreateTexture(nil, "ARTWORK")
+    SetSolid(row.div, 1, 1, 1, 0.08)
+    row.div:SetPoint("LEFT", 6, 0)
+    row.div:SetPoint("RIGHT", -6, 0)
+    row.div:SetHeight(1)
+    row.div:Hide()
+
+    if W and W.Glyph then
+      row.check = W.Glyph(row, "icon_check.png", 11, { 0.32, 0.92, 0.68, 1 })
+    else
+      row.check = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+      row.check:SetText("*")
+    end
+    row.check:SetPoint("LEFT", 8, 0)
+    row.check:Hide()
+
+    row.meta = (W and W.Font) and W.Font(row, "dim") or row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.meta:SetHeight(16)
+    row.meta:SetJustifyH("RIGHT")
+    if row.meta.SetWordWrap then row.meta:SetWordWrap(false) end
+
+    row.label = (W and W.Font) and W.Font(row, "small") or row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.label:SetHeight(18)
+    row.label:SetJustifyH("LEFT")
+    if row.label.SetWordWrap then row.label:SetWordWrap(false) end
+
+    row:SetScript("OnEnter", function(self)
+      if not (self.item and not self.item.divider) then return end
+      SetSolid(self.hl, 0.18, 0.21, 0.27, 0.85)
+      self.hl:Show()
+    end)
+    row:SetScript("OnLeave", function(self)
+      if not (self.item and not self.item.divider) then return end
+      if self.item.selected then
+        SetSolid(self.hl, 0.14, 0.36, 0.28, 0.42)
+        self.hl:Show()
+      else
+        self.hl:Hide()
+      end
+    end)
+    row:SetScript("OnClick", function(self)
+      local item = self.item
+      if not (item and not item.divider) then return end
+      local after = ddOpts and ddOpts.onAfterSelect
+      Manager.CloseDropdown()
+      if type(item.onSelect) == "function" then
+        pcall(item.onSelect)
+      end
+      if type(after) == "function" then
+        pcall(after)
+      end
+    end)
+    row:Hide()
+    ddFrame.rows[i] = row
+  end
+
+  ddFrame:Hide()
+  return ddFrame
+end
+
+function Manager.OpenDropdown(anchorBtn, opts)
+  if not (anchorBtn and type(opts) == "table" and type(opts.items) == "table" and #opts.items > 0) then
+    Manager.CloseDropdown()
+    return nil
+  end
+  if ddFrame and ddFrame:IsShown() and ddAnchor == anchorBtn then
+    Manager.CloseDropdown()
+    return nil
+  end
+  local frame = EnsureDropdown()
+  if not frame then return nil end
+
+  ddAnchor = anchorBtn
+  ddOpts = opts
+  ddItems = opts.items
+  ddOffset = 0
+
+  -- Scroll initially to keep selected item in view when list is long
+  for i, item in ipairs(ddItems) do
+    if item.selected and i > DD_MAX_ROWS then
+      ddOffset = math.max(0, i - 3)
+      break
+    end
+  end
+
+  frame:ClearAllPoints()
+  if opts.anchor == "TOP" then
+    frame:SetPoint("BOTTOMRIGHT", anchorBtn, "TOPRIGHT", 0, 4)
+  else
+    frame:SetPoint("TOPRIGHT", anchorBtn, "BOTTOMRIGHT", 0, -4)
+  end
+  ddCatcher:Show()
+  frame:Show()
+  if frame.Raise then frame:Raise() end
+  RenderDropdown()
+  return frame
+end
+
 local function RegisterSpecial(name)
   if type(name) ~= "string" or name == "" or type(UISpecialFrames) ~= "table" then return end
   for _, existing in ipairs(UISpecialFrames) do
@@ -162,6 +472,7 @@ function Manager.HandleModifiedRowClick(rec)
 end
 
 function Manager.CloseAll(exceptName)
+  Manager.CloseDropdown()
   for _, mgr in ipairs(instances) do
     if mgr.win and mgr.win:IsShown() and mgr.config.frameName ~= exceptName then
       mgr.win._explicitClose = true
@@ -236,6 +547,7 @@ function Manager.Create(config)
       if not IsProtectedInCombat(self) then self:StopMovingOrSizing() end
     end)
     win:SetScript("OnHide", function(self)
+      Manager.CloseDropdown()
       if self.moving then
         self.moving = nil
         if not IsProtectedInCombat(self) then self:StopMovingOrSizing() end
@@ -420,6 +732,9 @@ function Manager.Create(config)
       for i = #barBtns, 1, -1 do
         local spec = barBtns[i]
         local b = MakeButton(win, spec.label, nil, spec.width or 106, 28)
+        if spec.dropdown == true or type(spec.getMenu) == "function" then
+          SetButtonDropdown(b, true)
+        end
         if not prevBarBtn then
           b:SetPoint("TOPRIGHT", -16, -100)
         else
@@ -428,6 +743,14 @@ function Manager.Create(config)
         b.spec = spec
         b:SetScript("OnClick", function()
           mgr.confirmClear = false
+          if type(spec.getMenu) == "function" then
+            local menuOpts = spec.getMenu(mgr, b)
+            if type(menuOpts) == "table" then
+              menuOpts.onAfterSelect = function() mgr:Refresh() end
+              Manager.OpenDropdown(b, menuOpts)
+            end
+            return
+          end
           if spec.onClick then spec.onClick(mgr, b) end
           mgr:Refresh()
         end)
@@ -574,8 +897,17 @@ function Manager.Create(config)
         btn:SetScript("OnClick", function()
           local rec = row.record
           local act = btn.actionSpec
-          if not (rec and act and act.onClick) then return end
+          if not (rec and act) then return end
           mgr.confirmClear = false
+          if type(act.getMenu) == "function" then
+            local menuOpts = act.getMenu(rec, btn, mgr)
+            if type(menuOpts) == "table" then
+              menuOpts.onAfterSelect = function() mgr:Refresh() end
+              Manager.OpenDropdown(btn, menuOpts)
+            end
+            return
+          end
+          if not act.onClick then return end
           act.onClick(rec, mgr)
           mgr:Refresh()
         end)
@@ -699,18 +1031,46 @@ function Manager.Create(config)
     win.pageBtn:SetSize(78, 28)
     win.pageBtn:SetPoint("RIGHT", win.nextBtn, "LEFT", -4, 0)
     if win.pageBtn.RegisterForClicks then win.pageBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
-    win.pageBtn:SetScript("OnClick", function(_, mouseBtn)
-      if mouseBtn == "RightButton" and mgr.page ~= 1 then
-        mgr.page = 1
-        mgr.confirmClear = false
-        mgr:Refresh()
+    win.pageBtn:SetScript("OnClick", function(self, mouseBtn)
+      if mouseBtn == "RightButton" then
+        Manager.CloseDropdown()
+        if mgr.page ~= 1 then
+          mgr.page = 1
+          mgr.confirmClear = false
+          mgr:Refresh()
+        end
+        return
       end
+      local totalPages = math.max(1, math.ceil(#mgr.currentMatches / PAGE_SIZE))
+      if totalPages <= 1 then return end
+      local items = {}
+      for p = 1, totalPages do
+        local first = (p - 1) * PAGE_SIZE + 1
+        local last = math.min(#mgr.currentMatches, p * PAGE_SIZE)
+        local pageNum = p
+        items[#items + 1] = {
+          label = ("Page %d"):format(pageNum),
+          meta = ("%d-%d"):format(first, last),
+          selected = mgr.page == pageNum,
+          onSelect = function()
+            mgr.page = pageNum
+            mgr.confirmClear = false
+          end,
+        }
+      end
+      Manager.OpenDropdown(self, {
+        title = ("Jump to page (%d total)"):format(totalPages),
+        width = 186,
+        anchor = "TOP",
+        items = items,
+        onAfterSelect = function() mgr:Refresh() end,
+      })
     end)
     win.pageBtn:SetScript("OnEnter", function(self)
       if not GameTooltip then return end
       GameTooltip:SetOwner(self, "ANCHOR_TOP")
       GameTooltip:SetText("Page navigation", 1, 1, 1)
-      GameTooltip:AddLine("Mouse wheel: flip pages · Shift-wheel: jump 5 pages · Right-click: jump to Page 1.", .78, .84, .90, true)
+      GameTooltip:AddLine("Click: jump to any page · Mouse wheel: flip pages · Shift-wheel: jump 5 · Right-click: Page 1.", .78, .84, .90, true)
       GameTooltip:Show()
     end)
     win.pageBtn:SetScript("OnLeave", function(self)
@@ -821,6 +1181,7 @@ function Manager.Create(config)
             btn:SetSize(bw, 26)
             btn:ClearAllPoints()
             btn:SetPoint("RIGHT", -rightOff, 0)
+            SetButtonDropdown(btn, act.dropdown == true or type(act.getMenu) == "function")
             btn.label:SetText(act.label or "")
             StyleButton(btn, act.primary == true, act.danger == true)
             if btn.SetEnabled then btn:SetEnabled(act.enabled ~= false) end

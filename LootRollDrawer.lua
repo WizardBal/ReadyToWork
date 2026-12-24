@@ -1215,7 +1215,7 @@ local function OpenRunMenu(owner)
             or (type(run.items) == "table" and #run.items or tonumber(run.itemCount) or 0)
           local label = ("%s (%d)"):format(dName, runCount)
           if (nameCounts[dName] or 0) > 1 and type(run.startedAt) == "number" and type(date) == "function" then
-            label = label .. " · " .. date("%b %d", run.startedAt)
+            label = label .. " · " .. date("%b %d %H:%M", run.startedAt)
           end
           local rid = run.id
           root:CreateRadio(label, function() return selectedRun == rid end, function()
