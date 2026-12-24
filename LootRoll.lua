@@ -16,6 +16,7 @@ local MIN_BTN_SIZE, MAX_BTN_SIZE = 24, 96
 local MIN_VISIBLE, MAX_VISIBLE = 1, 6
 C.CLICK_GRACE_SEC = 0.6
 C.OUTSIDE_GRACE = 15 * 60
+C.RAID_OUTSIDE_GRACE = 6 * 3600
 local MIN_HISTORY_RUNS, MAX_HISTORY_RUNS_LIMIT, DEFAULT_HISTORY_RUNS = 5, 100, 10
 C.MAX_HISTORY_ITEMS = 200
 C.MAX_WORLD_HISTORY_ITEMS = 50
@@ -907,11 +908,12 @@ local function CurrentGroupMembers()
   local prefix = inRaid and "raid" or "party"
   local limit = inRaid and math.min(40, n) or math.min(4, n - 1)
   local me = PlayerName()
+  local unknown = type(UNKNOWNOBJECT) == "string" and UNKNOWNOBJECT:lower() or "unknown"
   for i = 1, limit do
     local name = type(UnitName) == "function" and Read(UnitName, prefix .. i) or nil
     if type(name) == "string" and name ~= "" and (not me or not ClassUtil.SamePlayer(name, me)) then
       local key = name:lower()
-      if not members[key] then
+      if key ~= "unknown" and key ~= unknown and not members[key] then
         members[key] = true
         count = count + 1
       end
@@ -925,12 +927,52 @@ local function GroupChangedSinceRun(prevMembers)
   local prevCount = 0
   for _ in pairs(prevMembers) do prevCount = prevCount + 1 end
   local curMembers, curCount = CurrentGroupMembers()
-  if prevCount == 0 and curCount == 0 then return false end
-  if (prevCount == 0) ~= (curCount == 0) then return true end
+  -- Never treat an empty/unhydrated roster snapshot during a loading screen as a brand-new group.
+  if prevCount == 0 or curCount == 0 then return false end
   for key in pairs(curMembers) do
     if prevMembers[key] then return false end
   end
   return true
+end
+
+local lastRaidInfoReqAt = 0
+
+local function RequestRaidLockoutRefresh(force)
+  if type(RequestRaidInfo) ~= "function" then return end
+  local clk = Clock()
+  if not force and lastRaidInfoReqAt > 0 and (clk - lastRaidInfoReqAt) < 30 then return end
+  lastRaidInfoReqAt = clk
+  pcall(RequestRaidInfo)
+end
+
+local function CurrentRaidLockoutID(instanceName, mapID)
+  if type(GetNumSavedInstances) ~= "function" or type(GetSavedInstanceInfo) ~= "function" then
+    return nil
+  end
+  local n = tonumber(Read(GetNumSavedInstances)) or 0
+  if n <= 0 then return nil end
+  local targetMap = tonumber(mapID) or 0
+  for i = 1, n do
+    local ok, name, lockoutId, reset, _, locked, extended, _, isRaid, _, _, _, _, _, savedMapID =
+      pcall(GetSavedInstanceInfo, i)
+    if ok then
+      name = Plain(name)
+      lockoutId = Plain(lockoutId)
+      reset = tonumber(Plain(reset)) or 0
+      locked = Plain(locked) == true
+      extended = Plain(extended) == true
+      isRaid = Plain(isRaid) == true
+      savedMapID = tonumber(Plain(savedMapID)) or 0
+      if isRaid and (locked or extended) and reset > 0 and lockoutId ~= nil and tostring(lockoutId) ~= "0" then
+        local mapMatch = (targetMap > 0 and savedMapID > 0 and savedMapID == targetMap)
+        local nameMatch = (targetMap == 0 or savedMapID == 0) and type(name) == "string" and name == instanceName
+        if mapMatch or nameMatch then
+          return tostring(lockoutId)
+        end
+      end
+    end
+  end
+  return nil
 end
 
 local function ExtractCreatureZoneUID(guid)
@@ -998,6 +1040,8 @@ local function EnsureActiveRunArchived(h)
   if h.runId and h.runs[1] and h.runs[1].id == h.runId then
     h.runs[1].dungeon = h.dungeon or h.runs[1].dungeon
     h.runs[1].items = h.items
+    if h.instKind then h.runs[1].instKind = h.instKind end
+    if h.lockoutId then h.runs[1].lockoutId = h.lockoutId end
     return
   end
   local started = h.startedAt or Now()
@@ -1007,6 +1051,8 @@ local function EnsureActiveRunArchived(h)
     id = id,
     dungeon = h.dungeon or "Dungeon",
     mapID = h.mapID or 0,
+    instKind = h.instKind,
+    lockoutId = h.lockoutId,
     startedAt = started,
     items = h.items,
   })
@@ -1019,7 +1065,7 @@ local function EnsureActiveRunArchived(h)
   end
 end
 
-local function ResetHistoryForInstance(instanceName, mapID)
+local function ResetHistoryForInstance(instanceName, mapID, instKind, lockoutId)
   if not settings then return nil end
   local prev = EnsureHistoryTable()
   local runs = prev and type(prev.runs) == "table" and prev.runs or {}
@@ -1035,6 +1081,8 @@ local function ResetHistoryForInstance(instanceName, mapID)
     nextRunSeq = runSeq,
     dungeon = instanceName,
     mapID = mapID or 0,
+    instKind = instKind,
+    lockoutId = lockoutId,
     startedAt = started,
     groupMembers = groupMembers,
     zoneUID = nil,
@@ -1047,23 +1095,100 @@ local function ResetHistoryForInstance(instanceName, mapID)
   return settings.history
 end
 
-local function EnsureInstanceHistory(instanceName, mapID)
+local function FindAndResumeRaidRun(h, instanceName, mapID, lockoutId)
+  if not (h and lockoutId and type(h.runs) == "table") then return nil end
+  local targetMap = tonumber(mapID) or 0
+  for i = 1, #h.runs do
+    local run = h.runs[i]
+    if type(run) == "table" and run.lockoutId == lockoutId then
+      local rMap = tonumber(run.mapID) or 0
+      local mapMatch = (targetMap > 0 and rMap > 0 and rMap == targetMap)
+      local nameMatch = (targetMap == 0 or rMap == 0) and run.dungeon == instanceName
+      if mapMatch or nameMatch then
+        if i > 1 and type(h.runs[1]) == "table" and type(h.runs[1].items) == "table" then
+          ClassUtil.PackRun(h.runs[1])
+        end
+        local items = ClassUtil.RunItems(run)
+        if type(items) ~= "table" then items = {} end
+        run.items = items
+        run.packed = nil
+        if i > 1 then
+          table.remove(h.runs, i)
+          table.insert(h.runs, 1, run)
+        end
+        local curMembers, curCount = CurrentGroupMembers()
+        settings.history = {
+          runId = run.id,
+          nextRunSeq = runSeq,
+          dungeon = instanceName or run.dungeon,
+          mapID = targetMap > 0 and targetMap or rMap,
+          instKind = "raid",
+          lockoutId = lockoutId,
+          startedAt = run.startedAt or Now(),
+          groupMembers = curCount > 0 and curMembers or {},
+          zoneUID = nil,
+          sawOutside = nil,
+          items = items,
+          runs = h.runs,
+          world = h.world,
+        }
+        CoalesceSettingsRefresh()
+        return settings.history
+      end
+    end
+  end
+  return nil
+end
+
+local function EnsureInstanceHistory(instanceName, mapID, instKind)
   local h = EnsureHistoryTable()
   if not h then return nil end
   local now = Now()
+  local isRaid = instKind == "raid"
+  local curLockoutId = isRaid and CurrentRaidLockoutID(instanceName, mapID) or nil
   local different = (h.dungeon == nil)
     or ((mapID or 0) > 0 and (h.mapID or 0) > 0 and h.mapID ~= mapID)
     or (((mapID or 0) == 0 or (h.mapID or 0) == 0) and h.dungeon ~= instanceName)
-  local timedOut = h.outsideAt ~= nil and (now - h.outsideAt) > C.OUTSIDE_GRACE
-  local groupChanged = h.outsideAt ~= nil and GroupChangedSinceRun(h.groupMembers)
-  if different or h.resetPending == true or timedOut or groupChanged then
-    return ResetHistoryForInstance(instanceName, mapID)
+
+  if isRaid and different and curLockoutId then
+    local resumed = FindAndResumeRaidRun(h, instanceName, mapID, curLockoutId)
+    if resumed then return resumed end
   end
-  if h.outsideAt ~= nil then
+
+  local shouldReset
+  if different then
+    shouldReset = true
+  elseif isRaid then
+    if h.lockoutId and curLockoutId then
+      -- Authoritative server raid lockout ID: identical ID is ALWAYS the same run; different ID is a new lockout.
+      shouldReset = (h.lockoutId ~= curLockoutId)
+    else
+      local timedOut = h.outsideAt ~= nil and (now - h.outsideAt) > C.RAID_OUTSIDE_GRACE
+      local groupChanged = h.outsideAt ~= nil and GroupChangedSinceRun(h.groupMembers)
+      shouldReset = (h.resetPending == true and not curLockoutId) or timedOut or groupChanged
+    end
+  else
+    local timedOut = h.outsideAt ~= nil and (now - h.outsideAt) > C.OUTSIDE_GRACE
+    local groupChanged = h.outsideAt ~= nil and GroupChangedSinceRun(h.groupMembers)
+    shouldReset = h.resetPending == true or timedOut or groupChanged
+  end
+
+  if shouldReset then
+    return ResetHistoryForInstance(instanceName, mapID, instKind, curLockoutId)
+  end
+
+  if not isRaid and h.outsideAt ~= nil then
     h.sawOutside = true
   end
   h.dungeon = instanceName or h.dungeon
   if (mapID or 0) > 0 then h.mapID = mapID end
+  if instKind then h.instKind = instKind end
+  if curLockoutId then
+    h.lockoutId = curLockoutId
+    if type(h.runs) == "table" and type(h.runs[1]) == "table" and h.runs[1].id == h.runId then
+      h.runs[1].lockoutId = curLockoutId
+    end
+  end
   if not h.runId then
     h.runId = NextRunID(h, h.startedAt or now)
   end
@@ -1078,12 +1203,12 @@ end
 
 local function ObserveInstanceZoneUID(guid)
   if not settings or not settings.enabled then return end
-  local inTracked, instanceName, mapID = InTrackedInstance()
-  if not inTracked then return end
+  local inTracked, instanceName, mapID, instKind = InTrackedInstance()
+  if not inTracked or instKind == "raid" then return end
   local gMapID, zoneUID = ExtractCreatureZoneUID(guid)
   if not zoneUID then return end
   if (mapID or 0) > 0 and gMapID and gMapID ~= mapID then return end
-  local h = EnsureInstanceHistory(instanceName, mapID)
+  local h = EnsureInstanceHistory(instanceName, mapID, instKind)
   if not h then return end
   if not h.zoneUID then
     h.zoneUID = zoneUID
@@ -1095,14 +1220,14 @@ local function ObserveInstanceZoneUID(guid)
     return
   end
   if h.sawOutside == true then
-    local nh = ResetHistoryForInstance(instanceName, mapID)
+    local nh = ResetHistoryForInstance(instanceName, mapID, instKind)
     if nh then nh.zoneUID = zoneUID end
     NotifyDrawer(false)
   end
 end
 
 local function RecordHistoryStart(roll)
-  local inTracked, instanceName, mapID = InTrackedInstance()
+  local inTracked, instanceName, mapID, instKind = InTrackedInstance()
   local now = Now()
   if not inTracked then
     local h = EnsureHistoryTable()
@@ -1164,7 +1289,7 @@ local function RecordHistoryStart(roll)
     CoalesceSettingsRefresh()
     return entry
   end
-  local h = EnsureInstanceHistory(instanceName, mapID)
+  local h = EnsureInstanceHistory(instanceName, mapID, instKind)
   if not h then return nil end
   for i = #h.items, 1, -1 do
     local existing = h.items[i]
@@ -1224,7 +1349,7 @@ end
 
 local function RecordChatHistoryStart(link, lhID, opts)
   if type(link) ~= "string" or link == "" then return nil end
-  local inTracked, instanceName, mapID = InTrackedInstance()
+  local inTracked, instanceName, mapID, instKind = InTrackedInstance()
   local allowWorld = opts and opts.allowWorld == true
   if not inTracked and not allowWorld then return nil end
   local itemID = ItemIDOf(link)
@@ -1279,7 +1404,7 @@ local function RecordChatHistoryStart(link, lhID, opts)
     CoalesceSettingsRefresh()
     return entry
   end
-  local h = EnsureInstanceHistory(instanceName, mapID)
+  local h = EnsureInstanceHistory(instanceName, mapID, instKind)
   if not h then return nil end
   h.items[#h.items + 1] = entry
   while #h.items > C.MAX_HISTORY_ITEMS do
@@ -4694,9 +4819,10 @@ end
 
 local function SyncInstanceState(recover)
   if not settings or not settings.enabled then return end
-  local inTracked, instanceName, mapID = InTrackedInstance()
+  local inTracked, instanceName, mapID, instKind = InTrackedInstance()
   if inTracked then
-    EnsureInstanceHistory(instanceName, mapID)
+    if instKind == "raid" then RequestRaidLockoutRefresh(false) end
+    EnsureInstanceHistory(instanceName, mapID, instKind)
   else
     local h = settings.history
     if type(h) == "table" and h.dungeon and h.outsideAt == nil then
@@ -4800,9 +4926,10 @@ end
 
 function LootRoll.StartNewRun()
   if not settings then return nil end
-  local inTracked, instanceName, mapID = InTrackedInstance()
+  local inTracked, instanceName, mapID, instKind = InTrackedInstance()
   if not inTracked then return nil end
-  local h = ResetHistoryForInstance(instanceName, mapID)
+  local lockoutId = instKind == "raid" and CurrentRaidLockoutID(instanceName, mapID) or nil
+  local h = ResetHistoryForInstance(instanceName, mapID, instKind, lockoutId)
   NotifyDrawer(false)
   return h and h.runId or nil
 end
@@ -6154,7 +6281,27 @@ Helper.Feature(function()
 
   Helper.On("PLAYER_TARGET_CHANGED", function()
     if type(UnitGUID) == "function" then
+      if type(UnitPlayerControlled) == "function" and Read(UnitPlayerControlled, "target") == true then return end
       ObserveInstanceZoneUID(Read(UnitGUID, "target"))
+    end
+  end)
+
+  Helper.On("UPDATE_INSTANCE_INFO", function()
+    if not settings or not settings.enabled then return end
+    local inTracked, instanceName, mapID, instKind = InTrackedInstance()
+    if inTracked and instKind == "raid" then
+      EnsureInstanceHistory(instanceName, mapID, instKind)
+      NotifyDrawer(false)
+    end
+  end)
+
+  Helper.On("ENCOUNTER_END", function(_, _, _, _, success)
+    if not settings or not settings.enabled then return end
+    if Plain(success) == 1 then
+      local inTracked, _, _, instKind = InTrackedInstance()
+      if inTracked and instKind == "raid" then
+        RequestRaidLockoutRefresh(true)
+      end
     end
   end)
 

@@ -1,5 +1,8 @@
 # ReadyToWork Changelog
 
+## 2.7.9 (2026-12-23)
+- **Raid run history fix:** Fixed raid runs (such as The Barrow Deeps) splitting into multiple entries during the same raid after wipes, corpse runs, breaks, or loading screens—raids now stay grouped cleanly by your raid lockout.
+
 ## 2.7.8 (2026-12-23)
 - **Dropdown pickers in Manage lists:** Replaced click-to-cycle buttons with scrollable dropdowns—pick any saved dungeon, raid, or World Loot run directly in **Loot roll history** (with date and time for repeat runs), pick **Always Greed**, **Always Pass**, or **Ask every time** directly from any row's **Rule** button, choose **Quick destroy**'s drop mode clearly, and click **Page X / Y** in any list to jump straight to any page.
 - **Manager icons & repeat-run timestamps:** Fixed missing icons on Manage list headers and added run times alongside dates for same-day repeat dungeon runs in the Loot Window.

@@ -1,6 +1,6 @@
 # ReadyToWork
 
-Quality-of-life helpers for **World of Warcraft: Forever** (`v2.7.8`).
+Quality-of-life helpers for **World of Warcraft: Forever** (`v2.7.9`).
 
 Formerly **BalHelper** and **Minimap Fan** — existing settings carry over automatically, and `/bh`, `/balhelper`, `/minifan`, and `/mmfan` still work alongside `/rtw` and `/readytowork`.
 

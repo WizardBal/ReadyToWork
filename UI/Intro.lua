@@ -14,6 +14,13 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.9",
+    newModule = false,
+    notes = {
+      "Raid run history fix: fixed raid runs (such as The Barrow Deeps) splitting into multiple entries during the same raid after wipes, corpse runs, breaks, or loading screens — raids now stay grouped cleanly by your raid lockout.",
+    },
+  },
+  {
     version = "2.7.8",
     newModule = false,
     notes = {
