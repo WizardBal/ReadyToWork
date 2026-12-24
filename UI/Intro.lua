@@ -14,6 +14,15 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.8",
+    newModule = false,
+    notes = {
+      "Dropdown pickers in Manage lists: pick any saved dungeon, raid, or World Loot run directly in Loot roll history, pick Auto-Greed/Pass rules directly from any row's Rule button, choose Quick destroy's drop mode clearly, and click Page X / Y to jump straight to any page.",
+      "Manager icons & repeat-run timestamps: fixed missing icons on Manage list headers and added run times alongside dates for same-day repeat dungeon runs in the Loot Window.",
+      "Standalone BarVault & RollVault compatibility: ReadyToWork automatically stands down its built-in Bar profiles, Spell ranks, or Loot rolls when you run the standalone BarVault or RollVault addon.",
+    },
+  },
+  {
     version = "2.7.7",
     newModule = false,
     notes = {
