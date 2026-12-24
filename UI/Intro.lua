@@ -368,7 +368,8 @@ end
 local function SyncRow(row)
   local key = row.spec.key
   local db = Helper.db[key]
-  local on = db ~= nil and db.enabled == true and not (key == "minimapFan" and Helper.fanStandsDown)
+  local standsDown = Helper.FeatureStandsDown and Helper.FeatureStandsDown(key) or (key == "minimapFan" and Helper.fanStandsDown)
+  local on = db ~= nil and db.enabled == true and not standsDown
   row.setSwitch(on)
   row.icon:SetAlpha(on and 1 or .52)
   row.name:SetAlpha(on and 1 or .52)
@@ -438,7 +439,7 @@ local function ToggleHelper(spec)
     local oldOutput = Helper.EditorOutput
     Helper.EditorOutput = function() end
     local ok, err = pcall(function()
-      if key == "minimapFan" and Helper.fanStandsDown then
+      if Helper.FeatureStandsDown and Helper.FeatureStandsDown(key) then
         if command then command("on") end
         return
       end
@@ -524,7 +525,8 @@ local function Build()
     row:SetScript("OnClick", function(self) ToggleHelper(self.spec) end)
     W.Tooltip(row, spec.title, function()
       local db = Helper.db[spec.key]
-      local isOn = db and db.enabled == true and not (spec.key == "minimapFan" and Helper.fanStandsDown)
+      local standsDown = Helper.FeatureStandsDown and Helper.FeatureStandsDown(spec.key) or (spec.key == "minimapFan" and Helper.fanStandsDown)
+      local isOn = db and db.enabled == true and not standsDown
       return (spec.description or "") .. "\n\nClick to turn " .. (isOn and "off." or "on.")
     end, "ANCHOR_RIGHT")
     frame.Lines[index] = row

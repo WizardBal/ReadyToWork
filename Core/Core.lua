@@ -20,6 +20,47 @@ do
   Helper.version = ok and type(version) == "string" and version ~= "" and version or "2.7.2"
 end
 
+local APP = Helper.APP or {}
+if not APP.id then APP.id = ADDON end
+if not APP.title then APP.title = "ReadyToWork" end
+if not APP.shortCmd then APP.shortCmd = "/rtw" end
+if not APP.printColor then APP.printColor = "|cff79cfff" end
+if not APP.icon then APP.icon = "icon_rtw.png" end
+if not APP.framePrefix then APP.framePrefix = "ReadyToWork" end
+if not APP.bindingPrefix then APP.bindingPrefix = "READYTOWORK" end
+if not APP.linkPrefix then APP.linkPrefix = "addon:ReadyToWork:roll:" end
+if not APP.savedVar then APP.savedVar = "ReadyToWorkDB" end
+if APP.standalone == nil then APP.standalone = false end
+if not APP.defaultPage then APP.defaultPage = "home" end
+if APP.showHome == nil then APP.showHome = true end
+if APP.showUpdates == nil then APP.showUpdates = true end
+if APP.legacyBalHelperCheck == nil then APP.legacyBalHelperCheck = true end
+if not APP.slashKey then APP.slashKey = "READYTOWORK" end
+if not APP.slashList then APP.slashList = { "/readytowork", "/rtw", "/balhelper", "/bh" } end
+Helper.APP = APP
+
+function Helper.IsExternalLoaded(addonName)
+  local isLoaded = C_AddOns and C_AddOns.IsAddOnLoaded
+  if type(isLoaded) ~= "function" then return false end
+  local ok, loaded = pcall(isLoaded, addonName)
+  return ok and loaded == true
+end
+
+function Helper.FeatureStandsDown(key)
+  if Helper.APP and Helper.APP.standalone then return false end
+  if key == "minimapFan" then return Helper.fanStandsDown == true or Helper.IsExternalLoaded("MinimapFan") end
+  if key == "barProfiles" or key == "maxSpells" then return Helper.barVaultStandsDown == true or Helper.IsExternalLoaded("BarVault") end
+  if key == "lootRoll" then return Helper.rollVaultStandsDown == true or Helper.IsExternalLoaded("RollVault") end
+  return false
+end
+
+function Helper.StandDownOwner(key)
+  if key == "minimapFan" then return "MinimapFan" end
+  if key == "barProfiles" or key == "maxSpells" then return "BarVault" end
+  if key == "lootRoll" then return "RollVault" end
+  return nil
+end
+
 local POOR = Enum and Enum.ItemQuality and Enum.ItemQuality.Poor or 0
 Helper.POOR = POOR
 
@@ -33,7 +74,7 @@ function Helper.Print(message)
   if issecretvalue and issecretvalue(message) then message = "<secret>" end
   local text = tostring(message)
   if Helper.EditorOutput then Helper.EditorOutput(text); return end
-  print("|cff79cfffReadyToWork:|r " .. text)
+  print(APP.printColor .. APP.title .. ":|r " .. text)
 end
 
 function Helper.ChatMuted()
@@ -772,9 +813,12 @@ function Helper.PrepareSaved(saved)
   if not Helper.Migrate(saved, fresh) then
     return nil, saved
   end
+  if fresh and type(APP.onFirstFreshSaved) == "function" then
+    pcall(APP.onFirstFreshSaved, saved)
+  end
   FillDefaults(saved, Helper.Defaults())
   -- The introduction (Intro.lua) opens once on a fresh install (keeping all saved settings).
-  if type(saved.intro) ~= "table" then
+  if not APP.standalone and type(saved.intro) ~= "table" then
     saved.intro = { show = fresh }
   end
   return saved, saved
@@ -782,12 +826,14 @@ end
 
 local addonLoaded, started
 
+local ENV = type(getfenv) == "function" and getfenv(1) or _G
+
 Helper.On("ADDON_LOADED", function(name)
   if name == ADDON then
     if addonLoaded then return end
     addonLoaded = true
-    local db, saved = Helper.PrepareSaved(ReadyToWorkDB)
-    ReadyToWorkDB = saved
+    local db, saved = Helper.PrepareSaved(ENV[APP.savedVar])
+    ENV[APP.savedVar] = saved
     Helper.saved = db
     Helper.db = db
   end
@@ -797,17 +843,24 @@ Helper.On("PLAYER_LOGIN", function()
   if started then return end
   if not Helper.saved then
     if Helper.savedTooNew then
-      Helper.Print(("Your saved settings come from a newer ReadyToWork (saved-data version %s; this one reads up to %d), so ReadyToWork stays off and leaves them untouched. Install the newer version again."):format(tostring(Helper.savedTooNew), Helper.SCHEMA))
+      Helper.Print(("Your saved settings come from a newer %s (saved-data version %s; this one reads up to %d), so %s stays off and leaves them untouched. Install the newer version again."):format(APP.title, tostring(Helper.savedTooNew), Helper.SCHEMA, APP.title))
     end
     return
   end
-  -- ReadyToWork was BalHelper until 1.24.0: both at once would sell, open, place and mark everything twice.
-  local isLoaded = C_AddOns and C_AddOns.IsAddOnLoaded
-  local ok, oldLoaded = pcall(isLoaded or function() end, "BalHelper")
+  local ok, oldLoaded = false, false
+  if APP.legacyBalHelperCheck then
+    -- ReadyToWork was BalHelper until 1.24.0: both at once would sell, open, place and mark everything twice.
+    local isLoaded = C_AddOns and C_AddOns.IsAddOnLoaded
+    ok, oldLoaded = pcall(isLoaded or function() end, "BalHelper")
+  end
   if ok and oldLoaded then
     Helper.Print("The old BalHelper addon is still loaded, so ReadyToWork stays off. Remove the BalHelper folder from AddOns and /reload.")
     Helper.saved, Helper.db, Helper.charKey = nil, nil, nil
     return
+  end
+  if not APP.standalone then
+    Helper.barVaultStandsDown = Helper.IsExternalLoaded("BarVault")
+    Helper.rollVaultStandsDown = Helper.IsExternalLoaded("RollVault")
   end
   started = true
   Helper.BindCharacter(Helper.saved)
@@ -818,6 +871,11 @@ Helper.On("PLAYER_LOGIN", function()
   if Helper.db.renamedFrom then
     Helper.db.renamedFrom = nil
     Helper.Print("BalHelper is now called ReadyToWork, and Minimap Fan is part of it. Your settings came across. /rtw lists the commands and /rtw settings opens the settings; /bh and /minifan still work.")
+  end
+  if Helper.saved and Helper.saved.importedFromRTW then
+    local msg = Helper.saved.importedFromRTW
+    Helper.saved.importedFromRTW = nil
+    if type(msg) == "string" and msg ~= "" then Helper.Print(msg) end
   end
 end)
 
@@ -873,11 +931,11 @@ Helper.commands.copy = function(_, typed)
   end
   if not entry then
     if #others == 0 then
-      Helper.Print("Log in on another character first so ReadyToWork has a character to copy from.")
+      Helper.Print(("Log in on another character first so %s has a character to copy from."):format(APP.title))
     else
       local names = {}
       for _, info in ipairs(others) do names[#names + 1] = info.label end
-      Helper.Print("Usage: /rtw copy <character> [helper]  ·  Characters: " .. table.concat(names, ", "))
+      Helper.Print(("Usage: %s copy <character> [helper]  ·  Characters: %s"):format(APP.shortCmd, table.concat(names, ", ")))
     end
     return
   end
@@ -895,7 +953,7 @@ Helper.commands.copy = function(_, typed)
     local ok, changed, label = Helper.Characters.CopyFeature(entry.key, spec.key)
     if ok then
       Helper.Print(changed > 0
-        and ("Copied %s settings from %s. /rtw undo takes it back."):format(spec.title or spec.key, label)
+        and ("Copied %s settings from %s. %s undo takes it back."):format(spec.title or spec.key, label, APP.shortCmd)
         or ("%s settings already match %s."):format(spec.title or spec.key, label))
     end
     return
@@ -903,33 +961,52 @@ Helper.commands.copy = function(_, typed)
   local ok, copied, label = Helper.Characters.CopyAll(entry.key)
   if ok then
     Helper.Print(copied > 0
-      and ("Copied %d per-character helper%s from %s. /rtw undo takes it back."):format(copied, copied == 1 and "" or "s", label)
+      and ("Copied %d per-character helper%s from %s. %s undo takes it back."):format(copied, copied == 1 and "" or "s", label, APP.shortCmd)
       or ("Your per-character settings already match %s."):format(label))
   end
 end
-Helper.help[#Helper.help + 1] = "/rtw copy [character] [helper] - copy per-character settings from another character"
+Helper.help[#Helper.help + 1] = APP.shortCmd .. " copy [character] [helper] - copy per-character settings from another character"
 
--- /readytowork and /rtw (and /balhelper, /bh from its old name) -------------------
+-- Primary slash command registration ------------------------------------------------
 
-SLASH_READYTOWORK1, SLASH_READYTOWORK2, SLASH_READYTOWORK3, SLASH_READYTOWORK4 = "/readytowork", "/rtw", "/balhelper", "/bh"
-SlashCmdList.READYTOWORK = function(message)
+for i, slash in ipairs(APP.slashList) do
+  ENV["SLASH_" .. APP.slashKey .. i] = slash
+end
+SlashCmdList[APP.slashKey] = function(message)
   if not Helper.db then
     return
   end
   local word, rest = (message or ""):lower():match("^%s*(%S*)%s*(.-)%s*$")
+  if word == "" and type(APP.onDefaultSlash) == "function" then
+    Call(APP.onDefaultSlash)
+    return
+  end
+  if word == "help" or word == "?" then
+    Helper.Print("version " .. Helper.version)
+    for _, line in ipairs(Helper.help) do
+      print("  " .. line)
+    end
+    return
+  end
   local command = Helper.commands[word]
+  local effectiveWord = word
+  local effectiveRest = rest
+  local effectiveTyped = (message or ""):match("^%s*%S*%s*(.-)%s*$")
+  if not command and word ~= "" and APP.fallbackCommand and Helper.commands[APP.fallbackCommand] then
+    command = Helper.commands[APP.fallbackCommand]
+    effectiveWord = APP.fallbackCommand
+    effectiveRest = (message or ""):lower():match("^%s*(.-)%s*$")
+    effectiveTyped = (message or ""):match("^%s*(.-)%s*$")
+  end
   if command then
-    -- also the words as typed, for commands that take a name (bar profiles)
-    local typed = (message or ""):match("^%s*%S*%s*(.-)%s*$")
-    -- A feature's command is a settings edit like any other, so Undo covers it.
-    local feature = Helper.FeatureForCommand(word)
+    local feature = Helper.FeatureForCommand(effectiveWord)
     if feature and Helper.Store then
-      local label = ("/rtw %s%s"):format(word, rest ~= "" and (" " .. rest) or "")
+      local label = ("%s %s%s"):format(APP.shortCmd, effectiveWord, effectiveRest ~= "" and (" " .. effectiveRest) or "")
       local spec = Helper.features[feature]
-      Call(Helper.Store.Edit, feature, label, function() command(rest, typed) end,
+      Call(Helper.Store.Edit, feature, label, function() command(effectiveRest, effectiveTyped) end,
         { profiles = (feature == "barProfiles") or (spec and spec.watchProfiles == true) })
     else
-      Call(command, rest, typed)
+      Call(command, effectiveRest, effectiveTyped)
     end
     return
   end

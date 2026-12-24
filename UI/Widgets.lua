@@ -2,11 +2,11 @@
 -- surfaces, hairline borders, soft drop shadows, masked icons, pill switches, glowing status dots, and
 -- crisp vector glyphs. The settings window (UI\Window.lua), unlock mode and the introduction use them.
 
-local _, Helper = ...
+local ADDON, Helper = ...
 local W = {}
 Helper.Widgets = W
 
-W.MEDIA = "Interface\\AddOns\\ReadyToWork\\Media\\"
+W.MEDIA = "Interface\\AddOns\\" .. ADDON .. "\\Media\\"
 
 W.colors = {
   window = { .055, .059, .068, .985 },

@@ -1454,7 +1454,7 @@ end
 
 local function Debug()
     local version, build, _, interface = GetBuildInfo()
-    Say("max-rank spells, ReadyToWork v" .. Helper.version .. "; client=" .. Literal(version) .. "; build=" .. Literal(build) ..
+    Say("max-rank spells, " .. ((Helper.APP and Helper.APP.title) or "ReadyToWork") .. " v" .. Helper.version .. "; client=" .. Literal(version) .. "; build=" .. Literal(build) ..
         "; interface=" .. (Number(interface) and interface or "unknown") .. ".")
     Say("enabled=" .. tostring(db.enabled) .. "; cast checks=" .. tostring(db.castCheck) ..
         "; new-spell placement=" .. tostring(db.autoPlace) .. "; form/stance bars=" .. tostring(db.placeFormBars ~= false) ..
@@ -1571,17 +1571,20 @@ local function Command(message)
         if pushWaiting then Say("The game's setting changes when the fight ends.") end
     elseif command == "debug" or command == "status" then Debug()
     elseif command == "options" or command == "config" or command == "minimap" then
-        Say("Spell ranks settings are in ReadyToWork's settings window: /rtw settings spells.")
+        local cmd = (Helper.APP and Helper.APP.shortCmd) or "/rtw"
+        local title = (Helper.APP and Helper.APP.title) or "ReadyToWork"
+        Say(("Spell ranks settings are in %s's settings window: %s settings spells."):format(title, cmd))
         if Helper.OpenSettings and command ~= "minimap" then Helper.OpenSettings("maxSpells") end
     else
-        Say("/rtw spells scan | on | off | multi [on | off] | keep [id | clear] | place [on | off] | formbars [on | off] | casts [on | off] | status  (/bms and /mrb still work)")
+        local cmd = (Helper.APP and Helper.APP.shortCmd) or "/rtw"
+        Say(cmd .. " spells scan | on | off | multi [on | off] | keep [id | clear] | place [on | off] | formbars [on | off] | casts [on | off] | status  (/bms and /mrb still work)")
         Say("Rank upgrades are on by default. Lower ranks stay untouched when a higher rank is on your bars or pinned under Settings > Spell ranks.")
     end
 end
 
 Helper.commands.spells = Command
 Helper.commands.maxspells = Command
-Helper.help[#Helper.help + 1] = "/rtw spells [scan | on | off | multi | keep | place | formbars | status] - keep your bars on max ranks while protecting chosen downranks"
+Helper.help[#Helper.help + 1] = ((Helper.APP and Helper.APP.shortCmd) or "/rtw") .. " spells [scan | on | off | multi | keep | place | formbars | status] - keep your bars on max ranks while protecting chosen downranks"
 
 -- Shared with BarLayouts.lua, so saving and restoring bars reads spells, the cursor and combat exactly as
 -- the rank upgrades do.
@@ -1714,6 +1717,12 @@ end
 
 Helper.Feature(function()
     if ready then return end
+    if Helper.FeatureStandsDown and Helper.FeatureStandsDown("maxSpells") then
+        Helper.maxSpellsHeldBack = "BarVault is loaded, so ReadyToWork's built-in Spell ranks stands down. Use /bv spells or /bms."
+        Helper.commands.spells = function() Say(Helper.maxSpellsHeldBack) end
+        Helper.commands.maxspells = Helper.commands.spells
+        return
+    end
     if OldAddonLoaded() then
         Helper.maxSpellsHeldBack = "BalMaxSpells is now part of ReadyToWork, but the separate BalMaxSpells addon is " ..
             "still loaded, so it keeps your bars. Disable BalMaxSpells in the AddOns list and /reload."

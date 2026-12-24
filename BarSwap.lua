@@ -55,8 +55,10 @@ local DIALOG_STRATA = "FULLSCREEN_DIALOG"
 
 local function BuildBox()
   local W = Helper.Widgets
+  local framePrefix = (Helper.APP and Helper.APP.framePrefix) or "ReadyToWork"
+  local boxName = framePrefix .. "BarProfileBox"
   if W then
-    box = CreateFrame("Frame", "ReadyToWorkBarProfileBox", UIParent)
+    box = CreateFrame("Frame", boxName, UIParent)
     box:SetSize(376, 144)
     box:SetFrameStrata(DIALOG_STRATA)
     box:SetToplevel(true)
@@ -99,7 +101,7 @@ local function BuildBox()
     box.Cancel:SetPoint("BOTTOMLEFT", box, "BOTTOM", 6, 14)
     box.Cancel:SetScript("OnClick", function() box:Hide() end)
   else
-    box = CreateFrame("Frame", "ReadyToWorkBarProfileBox", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+    box = CreateFrame("Frame", boxName, UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     box:SetSize(360, 132)
     box:SetFrameStrata(DIALOG_STRATA)
     box:SetToplevel(true)
@@ -145,7 +147,7 @@ local function BuildBox()
       local closedAt = type(GetTime) == "function" and GetTime() or 0
       if C_Timer and C_Timer.After then
         C_Timer.After(0, function()
-          local sw = _G.ReadyToWorkSettingsWindow
+          local sw = (type(getfenv) == "function" and getfenv(1) or _G)[((Helper.APP and Helper.APP.framePrefix) or "ReadyToWork") .. "SettingsWindow"]
           if sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
             if Helper.OpenSettings then Helper.OpenSettings() end
           end
@@ -160,7 +162,7 @@ local function BuildBox()
   end
   box:Hide()
   if type(UISpecialFrames) == "table" then
-    table.insert(UISpecialFrames, "ReadyToWorkBarProfileBox")   -- Escape closes it
+    table.insert(UISpecialFrames, boxName)   -- Escape closes it
   end
 end
 
@@ -182,7 +184,7 @@ local function Ask(title, okText, default, accept)
   box.OK:SetText(okText)
   box.Error:SetText("")
   box.accept = accept
-  local sw = _G.ReadyToWorkSettingsWindow
+  local sw = (type(getfenv) == "function" and getfenv(1) or _G)[((Helper.APP and Helper.APP.framePrefix) or "ReadyToWork") .. "SettingsWindow"]
   box._openedOverSettings = (sw and sw:IsShown()) == true
   box:SetFrameStrata(DIALOG_STRATA)
   box:Show()
@@ -249,7 +251,7 @@ end
 function UI.AskDelete(name)
   local current = Bars.Exists(name)
   if not current then
-    Helper.Print(name == "" and "/rtw bars delete Name" or ('There is no profile named "%s".'):format(tostring(name)))
+    Helper.Print(name == "" and (((Helper.APP and Helper.APP.shortCmd) or "/rtw") .. " bars delete Name") or ('There is no profile named "%s".'):format(tostring(name)))
     return
   end
   Ask(('Delete the profile "%s"? Your bars stay as they are; only the saved profile goes.'):format(current), "Delete",
@@ -677,7 +679,7 @@ end
 local function BuildButton()
   if button then return end
   local W = Helper.Widgets
-  button = CreateFrame("Button", "ReadyToWorkBarProfilesButton", UIParent)
+  button = CreateFrame("Button", ((Helper.APP and Helper.APP.framePrefix) or "ReadyToWork") .. "BarProfilesButton", UIParent)
   button:SetFrameStrata("MEDIUM")
   button:Hide()
   if W then
@@ -774,7 +776,7 @@ end
 local function BuildRespecCard()
   if respecCard then return end
   local W = Helper.Widgets
-  local card = CreateFrame("Frame", "ReadyToWorkBarRespecCard", UIParent,
+  local card = CreateFrame("Frame", ((Helper.APP and Helper.APP.framePrefix) or "ReadyToWork") .. "BarRespecCard", UIParent,
     (not W and BackdropTemplateMixin) and "BackdropTemplate" or nil)
   card:SetSize(304, 150)
   card:SetFrameStrata("DIALOG")
@@ -1016,6 +1018,9 @@ function UI.ResetButton()
 end
 
 Helper.Feature(function()
+  if Helper.FeatureStandsDown and Helper.FeatureStandsDown("barProfiles") then
+    return
+  end
   Bars, settings = Helper.BarLayouts, Helper.db.barProfiles
   if not Helper.BarTools or not Bars then
     return

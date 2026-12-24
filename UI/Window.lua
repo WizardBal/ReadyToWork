@@ -13,7 +13,7 @@ local W, Options, Store = Helper.Widgets, Helper.Options, Helper.Store
 local window, scroll, content, heading, subheading, enabled, sidebar, ghost, headerIcon, headerLine, scrollbar
 local headerBadge, headerWash, scopeBadge, railDivider, footerBg, footerLine, updatesTab
 local moreButton, moveFramesButton, showAllButton, closeButton, searchBox, confirmBar
-local current, focused, searchText, lastDrawnPage = "home", false, "", nil
+local current, focused, searchText, lastDrawnPage = (Helper.APP and Helper.APP.defaultPage) or "home", false, "", nil
 local minHeight = 540   -- raised to fit the rail when it holds more pages
 local tabs, pools, used, cardExpanded, activeSubTab = {}, {}, {}, {}, {}
 local WIDTH, GAP, RAIL = 760, 10, 214
@@ -37,14 +37,15 @@ function Helper.ActiveSubTab(key)
 end
 
 local function Spec() return Helper.features[current] end
-local rtwIcon = W.MEDIA .. "icon_rtw.png"
+local rtwIcon = W.MEDIA .. ((Helper.APP and Helper.APP.icon) or "icon_rtw.png")
 local function iconPath(name)
   if not name then return questionMark end
   return name:find("\\", 1, true) and name or ("Interface\\Icons\\" .. name)
 end
 local function columnSize(count) return math.floor((CW - (count - 1) * GAP) / count) end
 local function isFeatureActive(key, db)
-  return db ~= nil and db.enabled == true and not (key == "minimapFan" and Helper.fanStandsDown)
+  local standsDown = Helper.FeatureStandsDown and Helper.FeatureStandsDown(key) or (key == "minimapFan" and Helper.fanStandsDown)
+  return db ~= nil and db.enabled == true and not standsDown
 end
 
 local function MeasureTextWidth(fs, fallback, maxW)
@@ -97,10 +98,13 @@ local function toggleFeature(key)
   local db = s and Helper.db[s.key]
   if not (s and db and s.defaults and s.defaults.enabled ~= nil) then return end
   local command = s.command and Helper.commands[s.command]
-  if key == "minimapFan" and Helper.fanStandsDown then
+  if Helper.FeatureStandsDown and Helper.FeatureStandsDown(key) then
     if command then
       edit(s.title, function() command("on") end, s.key)
       draw()
+    else
+      local owner = Helper.StandDownOwner and Helper.StandDownOwner(key) or "standalone"
+      Helper.Print(("The separate %s addon is loaded, so %s's built-in %s stands down."):format(owner, (Helper.APP and Helper.APP.title) or "ReadyToWork", s.title or key))
     end
     return
   end
@@ -1714,10 +1718,11 @@ local MODIFIER_KEYS = {
   LALT = true, RALT = true, LMETA = true, RMETA = true,
 }
 
+local BIND_PREFIX = (Helper.APP and Helper.APP.bindingPrefix) or "READYTOWORK"
 local BIND_SLOTS = {
-  { kind = "need", title = "Need (#1)", cmd = "READYTOWORK_LOOT_NEED", border = { 0.22, 0.92, 0.48, 0.72 }, labelColor = { 0.72, 1.0, 0.80, 1 } },
-  { kind = "greed", title = "Greed (#1)", cmd = "READYTOWORK_LOOT_GREED", border = { 1.00, 0.82, 0.22, 0.72 }, labelColor = { 1.0, 0.92, 0.65, 1 } },
-  { kind = "pass", title = "Pass (#1)", cmd = "READYTOWORK_LOOT_PASS", border = { 0.98, 0.34, 0.36, 0.72 }, labelColor = { 1.0, 0.76, 0.76, 1 } },
+  { kind = "need", title = "Need (#1)", cmd = BIND_PREFIX .. "_LOOT_NEED", border = { 0.22, 0.92, 0.48, 0.72 }, labelColor = { 0.72, 1.0, 0.80, 1 } },
+  { kind = "greed", title = "Greed (#1)", cmd = BIND_PREFIX .. "_LOOT_GREED", border = { 1.00, 0.82, 0.22, 0.72 }, labelColor = { 1.0, 0.92, 0.65, 1 } },
+  { kind = "pass", title = "Pass (#1)", cmd = BIND_PREFIX .. "_LOOT_PASS", border = { 0.98, 0.34, 0.36, 0.72 }, labelColor = { 1.0, 0.76, 0.76, 1 } },
 }
 
 local function buildBindCombo(key)
@@ -2863,10 +2868,22 @@ draw = function()
     confirmBar:Hide()
   end
   local spec = Spec()
+  local allowHome = not Helper.APP or Helper.APP.showHome ~= false
+  local allowUpdates = not Helper.APP or Helper.APP.showUpdates ~= false
   if searchText ~= "" then drawSearch()
-  elseif current == "updates" then drawUpdates()
+  elseif current == "updates" and allowUpdates then drawUpdates()
   elseif spec and spec.section then drawFeature(spec)
-  else current = "home"; drawHome() end
+  elseif allowHome then current = "home"; drawHome()
+  else
+    local fallbackKey = (Helper.APP and Helper.APP.defaultPage) or Helper.featureOrder[1]
+    local fallbackSpec = fallbackKey and Helper.features[fallbackKey]
+    if fallbackSpec and fallbackSpec.section then
+      current = fallbackKey
+      drawFeature(fallbackSpec)
+    else
+      current = "home"; drawHome()
+    end
+  end
   updateRail()
   showAllButton:SetShown(focused)
   placeHeaderButtons()
@@ -3004,7 +3021,9 @@ syncWindowUpdate = function()
 end
 
 local function build()
-  window = CreateFrame("Frame", "ReadyToWorkSettingsWindow", UIParent)
+  local framePrefix = (Helper.APP and Helper.APP.framePrefix) or "ReadyToWork"
+  local appTitle = (Helper.APP and Helper.APP.title) or "ReadyToWork"
+  window = CreateFrame("Frame", framePrefix .. "SettingsWindow", UIParent)
   window:SetPoint("CENTER"); window:SetFrameStrata("DIALOG")
   if window.SetToplevel then window:SetToplevel(true) end
   window:SetClampedToScreen(true); window:EnableMouse(true); window:SetMovable(true)
@@ -3067,12 +3086,12 @@ local function build()
   local brandBadge = W.IconBadge(sidebar, rtwIcon, 18, 26)
   brandBadge:SetPoint("TOPLEFT", 14, -14)
   local brand = W.Font(sidebar, "brand")
-  brand:SetPoint("LEFT", brandBadge, "RIGHT", 8, 0); brand:SetText("ReadyToWork")
+  brand:SetPoint("LEFT", brandBadge, "RIGHT", 8, 0); brand:SetText(appTitle)
   local ver = W.Font(sidebar, "micro")
   ver:SetPoint("LEFT", brand, "RIGHT", 6, -1)
   ver:SetText("v" .. (Helper.version or ""))
 
-  local box = W.Input(sidebar, "ReadyToWorkSettingsSearch", "Search settings...")
+  local box = W.Input(sidebar, framePrefix .. "SettingsSearch", "Search settings...")
   searchBox = box
   box:SetSize(RAIL - 28, 28); box:SetPoint("TOPLEFT", 14, -52)
   box:HookScript("OnTextChanged", function(self)
@@ -3084,7 +3103,9 @@ local function build()
 
   tabs = {}
   local navY = 98
-  railEntry("home", "Home", rtwIcon, navY, false, 30); navY = navY + 32
+  if not Helper.APP or Helper.APP.showHome ~= false then
+    railEntry("home", "Home", rtwIcon, navY, false, 30); navY = navY + 32
+  end
   local generalSpec = Helper.features.general
   if generalSpec and generalSpec.section then
     railEntry("general", generalSpec.title, generalSpec.icon, navY, false, 28); navY = navY + 34
@@ -3114,42 +3135,44 @@ local function build()
     end
   end
 
-  local updatesLine = W.Solid(sidebar, "BORDER", cDiv[1], cDiv[2], cDiv[3], cDiv[4] or .065)
-  updatesLine:SetPoint("BOTTOMLEFT", 14, 40); updatesLine:SetPoint("BOTTOMRIGHT", -14, 40); updatesLine:SetHeight(1)
-  updatesTab = CreateFrame("Button", nil, sidebar)
-  updatesTab.isRailTab = true
-  updatesTab.bg, updatesTab.border = W.Surface(updatesTab, "md", { 1, 1, 1, 0 }, { 1, 1, 1, 0 })
-  updatesTab:SetSize(RAIL - 16, 26); updatesTab:SetPoint("BOTTOMLEFT", 8, 7)
-  updatesTab.accent = updatesTab:CreateTexture(nil, "ARTWORK")
-  W.Slice(updatesTab.accent, "pill_fill.png", 12, 6, 12, 6)
-  W.SetColor(updatesTab.accent, unpack(W.colors.accent))
-  updatesTab.accent:SetSize(3, 14); updatesTab.accent:SetPoint("LEFT", 3, 0)
-  W.Highlight(updatesTab, "md")
-  local uText = W.Font(updatesTab, "dim")
-  uText:SetPoint("LEFT", 12, 0); uText:SetPoint("RIGHT", -22, 0)
-  if uText.SetWordWrap then uText:SetWordWrap(false) end
-  uText:SetText("What's new  ·  v" .. (Helper.version or ""))
-  updatesTab.name = uText
-  local setDot, unreadDot, unreadGlow = W.Dot(updatesTab)
-  unreadDot:SetPoint("RIGHT", -10, 0)
-  local function setUnread(unread)
-    if unread then
-      setDot(true)
-      unreadDot:Show()
-    else
-      unreadDot:Hide()
-      unreadGlow:Hide()
+  if not Helper.APP or Helper.APP.showUpdates ~= false then
+    local updatesLine = W.Solid(sidebar, "BORDER", cDiv[1], cDiv[2], cDiv[3], cDiv[4] or .065)
+    updatesLine:SetPoint("BOTTOMLEFT", 14, 40); updatesLine:SetPoint("BOTTOMRIGHT", -14, 40); updatesLine:SetHeight(1)
+    updatesTab = CreateFrame("Button", nil, sidebar)
+    updatesTab.isRailTab = true
+    updatesTab.bg, updatesTab.border = W.Surface(updatesTab, "md", { 1, 1, 1, 0 }, { 1, 1, 1, 0 })
+    updatesTab:SetSize(RAIL - 16, 26); updatesTab:SetPoint("BOTTOMLEFT", 8, 7)
+    updatesTab.accent = updatesTab:CreateTexture(nil, "ARTWORK")
+    W.Slice(updatesTab.accent, "pill_fill.png", 12, 6, 12, 6)
+    W.SetColor(updatesTab.accent, unpack(W.colors.accent))
+    updatesTab.accent:SetSize(3, 14); updatesTab.accent:SetPoint("LEFT", 3, 0)
+    W.Highlight(updatesTab, "md")
+    local uText = W.Font(updatesTab, "dim")
+    uText:SetPoint("LEFT", 12, 0); uText:SetPoint("RIGHT", -22, 0)
+    if uText.SetWordWrap then uText:SetWordWrap(false) end
+    uText:SetText("What's new  ·  v" .. (Helper.version or ""))
+    updatesTab.name = uText
+    local setDot, unreadDot, unreadGlow = W.Dot(updatesTab)
+    unreadDot:SetPoint("RIGHT", -10, 0)
+    local function setUnread(unread)
+      if unread then
+        setDot(true)
+        unreadDot:Show()
+      else
+        unreadDot:Hide()
+        unreadGlow:Hide()
+      end
     end
+    setUnread(false)
+    updatesTab.setUnread = setUnread
+    updatesTab:SetScript("OnClick", function()
+      stopDrag()
+      clearSearchFocus()
+      if searchBox and searchBox:GetText() ~= "" then searchBox:SetText(""); searchText = "" end
+      current = "updates"; scroll:SetVerticalScroll(0); draw()
+    end)
+    W.Tooltip(updatesTab, "What's new", "View recent " .. appTitle .. " updates and release notes.", "ANCHOR_RIGHT")
   end
-  setUnread(false)
-  updatesTab.setUnread = setUnread
-  updatesTab:SetScript("OnClick", function()
-    stopDrag()
-    clearSearchFocus()
-    if searchBox and searchBox:GetText() ~= "" then searchBox:SetText(""); searchText = "" end
-    current = "updates"; scroll:SetVerticalScroll(0); draw()
-  end)
-  W.Tooltip(updatesTab, "What's new", "View recent ReadyToWork updates and release notes.", "ANCHOR_RIGHT")
 
   minHeight = math.max(560, navY + 58)
 
@@ -3503,9 +3526,14 @@ end
 
 open = function(name, oneFeature, keepVisit)
   local spec = Helper.FeatureByName(name)
-  if name == "updates" or name == "changelog" then current = "updates"
+  local allowHome = not Helper.APP or Helper.APP.showHome ~= false
+  local allowUpdates = not Helper.APP or Helper.APP.showUpdates ~= false
+  if (name == "updates" or name == "changelog") and allowUpdates then current = "updates"
   elseif spec and spec.section then current = spec.key
-  elseif name == "home" then current = "home" end
+  elseif name == "home" and allowHome then current = "home"
+  elseif not allowHome and (current == "home" or current == "updates") then
+    current = (Helper.APP and Helper.APP.defaultPage) or Helper.featureOrder[1]
+  end
   if not window then build() end
   finishResize(); stopDrag()
   if not window:IsShown() and not keepVisit then Store.StartVisit() end
@@ -3582,4 +3610,4 @@ Store.OnChange(function(feature)
 end)
 
 Helper.commands.settings = function(rest) Helper.OpenSettings(rest ~= "" and rest or nil) end
-Helper.help[#Helper.help + 1] = "/rtw settings [page] - open the settings window"
+Helper.help[#Helper.help + 1] = ((Helper.APP and Helper.APP.shortCmd) or "/rtw") .. " settings [page] - open the settings window"

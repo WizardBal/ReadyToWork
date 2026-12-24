@@ -520,6 +520,7 @@ Helper.commands.undo = function()
 end
 
 Helper.commands.reset = function(rest)
+  local shortCmd = (Helper.APP and Helper.APP.shortCmd) or "/rtw"
   local feature = FindFeature(rest)
   if not feature or not Helper.features[feature].prefs[1] then
     local names = {}
@@ -527,16 +528,19 @@ Helper.commands.reset = function(rest)
       local spec = Helper.features[key]
       if spec.prefs[1] and spec.command then names[#names + 1] = spec.command end
     end
-    Helper.Print("/rtw reset <name> puts one helper's settings back to their defaults: " .. table.concat(names, ", ") .. ".")
+    Helper.Print(shortCmd .. " reset <name> puts one helper's settings back to their defaults: " .. table.concat(names, ", ") .. ".")
     return
   end
   local spec = Helper.features[feature]
   if Store.Reset(feature) then
-    Helper.Print(("%s settings are back to their defaults. Lists you made are kept. /rtw undo takes it back."):format(spec.title or feature))
+    Helper.Print(("%s settings are back to their defaults. Lists you made are kept. %s undo takes it back."):format(spec.title or feature, shortCmd))
   else
     Helper.Print(("%s settings were already at their defaults."):format(spec.title or feature))
   end
 end
 
-Helper.help[#Helper.help + 1] = "/rtw undo - undo the last settings change, wherever it was made"
-Helper.help[#Helper.help + 1] = "/rtw reset <name> - put one helper's settings back to their defaults"
+do
+  local shortCmd = (Helper.APP and Helper.APP.shortCmd) or "/rtw"
+  Helper.help[#Helper.help + 1] = shortCmd .. " undo - undo the last settings change, wherever it was made"
+  Helper.help[#Helper.help + 1] = shortCmd .. " reset <name> - put one helper's settings back to their defaults"
+end

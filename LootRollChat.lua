@@ -11,7 +11,7 @@
 --   - ScrollingMessageFrame:TransformMessages updates the line in place, preserving
 --     chat timestamps and skipping secret chat messages in historyBuffer.
 
-local _, Helper = ...
+local ADDON, Helper = ...
 
 local Chat = {}
 Helper.LootRollChat = Chat
@@ -20,7 +20,7 @@ local MAX_RECORDS = 80
 local MAX_LINE_CACHE = 64
 local LOOT_ABSORB_WINDOW_SEC = 8
 local LATE_ROLL_WINDOW_SEC = 8
-local LINK_PREFIX = "addon:ReadyToWork:roll:"
+local LINK_PREFIX = (Helper.APP and Helper.APP.linkPrefix) or "addon:ReadyToWork:roll:"
 local SEP_COLOR = "|cff7f8794"
 local NUM_COLOR = "|cfff3f5f8"
 local WIN_NUM_COLOR = "|cffffe27a"
@@ -28,9 +28,9 @@ local MUTED_COLOR = "|cff9aa3ad"
 local LINK_COLOR = "|cff66c8ff"
 local WIN_ICON = "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_1:11:11:0:0|t"
 local WIN_ICON_WIDTH = 14
-local SELF_ICON = "|TInterface\\AddOns\\ReadyToWork\\Media\\circle.png:7:7:0:0:32:32:0:32:0:32:94:232:156|t"
+local SELF_ICON = "|TInterface\\AddOns\\" .. ADDON .. "\\Media\\circle.png:7:7:0:0:32:32:0:32:0:32:94:232:156|t"
 local SELF_ICON_WIDTH = 10
-local SPACER_TEX = "Interface\\AddOns\\ReadyToWork\\Media\\spacer.png"
+local SPACER_TEX = "Interface\\AddOns\\" .. ADDON .. "\\Media\\spacer.png"
 local PASS_SUMMARY_THRESHOLD = 6
 local TOOLTIP_RAID_THRESHOLD = 6
 local TOOLTIP_MAX_RAID_ACTIVE = 40
@@ -1983,7 +1983,8 @@ end
 function Chat.PrintSample(targetFrame)
   if IsDrawerRedirecting() then
     if Helper.Print then
-      Helper.Print("Loot window is on, so loot rolls are hidden from chat. Use /rtw rolls window test to preview the window, or /rtw rolls window off to use compact rolls in chat.")
+      local cmd = (Helper.APP and Helper.APP.shortCmd) or "/rtw"
+    Helper.Print(("Loot window is on, so loot rolls are hidden from chat. Use %s rolls window test to preview the window, or %s rolls window off to use compact rolls in chat."):format(cmd, cmd))
     end
     return false
   end
@@ -2047,6 +2048,7 @@ end
 -- Startup & event wiring ----------------------------------------------------------------------------------
 
 Helper.Feature(function()
+  if Helper.FeatureStandsDown and Helper.FeatureStandsDown("lootRoll") then return end
   settings = Helper.db and Helper.db.lootRoll or nil
   if type(settings) ~= "table" then return end
 

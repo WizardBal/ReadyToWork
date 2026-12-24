@@ -248,7 +248,8 @@ local function Build(entry)
 end
 
 local function BuildBar()
-  bar = CreateFrame("Frame", "ReadyToWorkUnlockBar", UIParent)
+  local unlockBarName = ((Helper.APP and Helper.APP.framePrefix) or "ReadyToWork") .. "UnlockBar"
+  bar = CreateFrame("Frame", unlockBarName, UIParent)
   bar:SetFrameStrata("FULLSCREEN_DIALOG")
   bar:SetSize(620, 42)
   bar:SetPoint("TOP", UIParent, "TOP", 0, -90)
@@ -292,7 +293,7 @@ local function BuildBar()
     ClearResetConfirm()
     if active then Unlock.Stop(true) end
   end)
-  if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, "ReadyToWorkUnlockBar") end
+  if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, unlockBarName) end
   bar:Hide()
 end
 
@@ -365,7 +366,8 @@ function Unlock.ShowPreviewTooltip(owner, anchor)
     end
     GameTooltip:AddLine("Click to drag, scroll to resize, or right-click any frame to reset it.", .78, .82, .88, true)
   else
-    GameTooltip:AddLine("No ReadyToWork movable frames are built yet. Turn on a helper with a movable frame first.", nil, nil, nil, true)
+    local appTitle = (Helper.APP and Helper.APP.title) or "ReadyToWork"
+    GameTooltip:AddLine(("No %s movable frames are built yet. Turn on a helper with a movable frame first."):format(appTitle), nil, nil, nil, true)
   end
   GameTooltip:Show()
 end
@@ -405,7 +407,8 @@ function Unlock.Start(key, onStop)
     stopCallback = nil
     RestoreAllTargets()
     if bar then bar:Hide() end
-    Helper.Print(key and "That frame hasn't been made yet: switch its helper on first." or "No ReadyToWork frames to move yet.")
+    local appTitle = (Helper.APP and Helper.APP.title) or "ReadyToWork"
+    Helper.Print(key and "That frame hasn't been made yet: switch its helper on first." or ("No %s frames to move yet."):format(appTitle))
     return false
   end
   stopCallback = type(onStop) == "function" and onStop or nil
@@ -445,4 +448,8 @@ end
 Helper.commands.unlock = function()
   if active then Unlock.Stop() else Unlock.Start() end
 end
-Helper.help[#Helper.help + 1] = "/rtw unlock - move, resize or reset ReadyToWork's frames"
+do
+  local shortCmd = (Helper.APP and Helper.APP.shortCmd) or "/rtw"
+  local appTitle = (Helper.APP and Helper.APP.title) or "ReadyToWork"
+  Helper.help[#Helper.help + 1] = shortCmd .. " unlock - move, resize or reset " .. appTitle .. "'s frames"
+end

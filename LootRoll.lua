@@ -104,10 +104,14 @@ C.CHILD_BUTTON_KEYS = {
   "IconFrame", "LootButtonContainer",
 }
 
+local APP_BIND_PREFIX = (Helper.APP and Helper.APP.bindingPrefix) or "READYTOWORK"
+local APP_FRAME_PREFIX = (Helper.APP and Helper.APP.framePrefix) or "ReadyToWork"
+local APP_SHORT_CMD = (Helper.APP and Helper.APP.shortCmd) or "/rtw"
+
 C.BINDING_CMDS = {
-  need = "READYTOWORK_LOOT_NEED",
-  greed = "READYTOWORK_LOOT_GREED",
-  pass = "READYTOWORK_LOOT_PASS",
+  need = APP_BIND_PREFIX .. "_LOOT_NEED",
+  greed = APP_BIND_PREFIX .. "_LOOT_GREED",
+  pass = APP_BIND_PREFIX .. "_LOOT_PASS",
 }
 
 C.BINDING_TITLES = {
@@ -3442,7 +3446,7 @@ end
 
 local function EnsureAnchor()
   if anchor then return anchor end
-  anchor = CreateFrame("Frame", "ReadyToWorkLootRollAnchor", UIParent)
+  anchor = CreateFrame("Frame", APP_FRAME_PREFIX .. "LootRollAnchor", UIParent)
   anchor:SetFrameStrata("HIGH")
   local m = CardMetrics(false)
   anchor:SetSize(m.cardW, m.cardH)
@@ -3455,7 +3459,7 @@ local function EnsureAnchor()
   if anchor.EnableMouse then anchor:EnableMouse(false) end
   if anchor.EnableMouseWheel then anchor:EnableMouseWheel(false) end
 
-  overflowBanner = CreateFrame("Frame", "ReadyToWorkLootRollOverflow", anchor)
+  overflowBanner = CreateFrame("Frame", APP_FRAME_PREFIX .. "LootRollOverflow", anchor)
   if overflowBanner.EnableMouse then overflowBanner:EnableMouse(false) end
   overflowBanner:SetHeight(24)
   local W = Helper.Widgets
@@ -3557,7 +3561,7 @@ function CardUI.GetCard(index)
   if cardPool[index] then return cardPool[index] end
   EnsureAnchor()
   local W = Helper.Widgets
-  local card = CreateFrame("Frame", "ReadyToWorkLootRollCard" .. index, anchor)
+  local card = CreateFrame("Frame", APP_FRAME_PREFIX .. "LootRollCard" .. index, anchor)
   card:EnableMouse(true)
   card:RegisterForDrag("LeftButton")
   card:SetScript("OnDragStart", function(self) CardUI.ForwardDragStart(self) end)
@@ -5053,7 +5057,7 @@ end
 function Prev.EnsurePreviewBar()
   if Prev.previewBar then return Prev.previewBar end
   local W = Helper.Widgets
-  local bar = CreateFrame("Frame", "ReadyToWorkLootRollPreviewBar", UIParent)
+  local bar = CreateFrame("Frame", APP_FRAME_PREFIX .. "LootRollPreviewBar", UIParent)
   bar:SetFrameStrata("FULLSCREEN_DIALOG")
   bar:SetSize(640, 122)
   bar:SetPoint("TOP", UIParent, "TOP", 0, -28)
@@ -5160,7 +5164,7 @@ function Prev.EnsurePreviewBar()
     end
   end)
   if type(UISpecialFrames) == "table" then
-    table.insert(UISpecialFrames, "ReadyToWorkLootRollPreviewBar")
+    table.insert(UISpecialFrames, APP_FRAME_PREFIX .. "LootRollPreviewBar")
   end
   Prev.previewBar = bar
   return bar
@@ -5408,7 +5412,7 @@ RulesUI.RULES_MANAGER_STRATA = "FULLSCREEN_DIALOG"
 function RulesUI.EnsureRulesManager()
   if RulesUI.rulesWin then return RulesUI.rulesWin end
   local W = Helper.Widgets
-  local win = CreateFrame("Frame", "ReadyToWorkLootRollRulesWindow", UIParent)
+  local win = CreateFrame("Frame", APP_FRAME_PREFIX .. "LootRollRulesWindow", UIParent)
   win:SetSize(560, 560)
   win:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
   win:SetFrameStrata(RulesUI.RULES_MANAGER_STRATA)
@@ -5456,7 +5460,7 @@ function RulesUI.EnsureRulesManager()
       if win.searchBox and win.searchBox.SetText then win.searchBox:SetText("") end
       if C_Timer and C_Timer.After then
         C_Timer.After(0, function()
-          local sw = _G.ReadyToWorkSettingsWindow
+          local sw = (type(getfenv) == "function" and getfenv(1) or _G)[APP_FRAME_PREFIX .. "SettingsWindow"]
           if keepOver and sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
             if Helper.OpenSettings then Helper.OpenSettings() end
           end
@@ -5472,7 +5476,7 @@ function RulesUI.EnsureRulesManager()
       self._openedOverSettings = nil
       if C_Timer and C_Timer.After then
         C_Timer.After(0, function()
-          local sw = _G.ReadyToWorkSettingsWindow
+          local sw = (type(getfenv) == "function" and getfenv(1) or _G)[APP_FRAME_PREFIX .. "SettingsWindow"]
           if sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
             if Helper.OpenSettings then Helper.OpenSettings() end
           end
@@ -5572,9 +5576,9 @@ function RulesUI.EnsureRulesManager()
 
   local searchBox
   if W and W.Input then
-    searchBox = W.Input(win, "ReadyToWorkLootRollRulesSearch", "Search by name or item ID...")
+    searchBox = W.Input(win, APP_FRAME_PREFIX .. "LootRollRulesSearch", "Search by name or item ID...")
   else
-    searchBox = CreateFrame("EditBox", "ReadyToWorkLootRollRulesSearch", win)
+    searchBox = CreateFrame("EditBox", APP_FRAME_PREFIX .. "LootRollRulesSearch", win)
     if searchBox.SetAutoFocus then searchBox:SetAutoFocus(false) end
     local sbg = searchBox:CreateTexture(nil, "BACKGROUND")
     sbg:SetAllPoints()
@@ -5886,7 +5890,7 @@ function RulesUI.EnsureRulesManager()
 
   win:Hide()
   if type(UISpecialFrames) == "table" then
-    table.insert(UISpecialFrames, "ReadyToWorkLootRollRulesWindow")
+    table.insert(UISpecialFrames, APP_FRAME_PREFIX .. "LootRollRulesWindow")
   end
   RulesUI.rulesWin = win
   return win
@@ -5897,9 +5901,9 @@ function LootRoll.OpenRulesManager(tab)
   if not win then return nil end
   if Helper.Store and Helper.Store.EnsureVisit then Helper.Store.EnsureVisit() end
   if Helper.Manager and Helper.Manager.CloseAll then
-    Helper.Manager.CloseAll("ReadyToWorkLootRollRulesWindow")
+    Helper.Manager.CloseAll(APP_FRAME_PREFIX .. "LootRollRulesWindow")
   end
-  local sw = _G.ReadyToWorkSettingsWindow
+  local sw = (type(getfenv) == "function" and getfenv(1) or _G)[APP_FRAME_PREFIX .. "SettingsWindow"]
   win._openedOverSettings = (sw and sw:IsShown()) == true
   RulesUI.rulesPicker = nil
   if tab == "all" or tab == "greed" or tab == "pass" then
@@ -5970,6 +5974,16 @@ end
 -- Startup & events ----------------------------------------------------------------------------------------
 
 Helper.Feature(function()
+  if Helper.FeatureStandsDown and Helper.FeatureStandsDown("lootRoll") then
+    local stoodDown = function()
+      Helper.Print("RollVault is loaded, so ReadyToWork's built-in Loot rolls stands down. Use /rv or /rollvault.")
+    end
+    Helper.commands.rolls = stoodDown
+    Helper.commands.roll = stoodDown
+    Helper.commands.lootroll = stoodDown
+    Helper.commands.lootrolls = stoodDown
+    return
+  end
   settings = Helper.db.lootRoll
   if type(settings) ~= "table" then return end
   ClassUtil.loggingOut = false
@@ -6534,7 +6548,7 @@ Helper.Feature(function()
   Helper.commands.lootroll = command
   Helper.commands.lootrolls = command
   Helper.help[#Helper.help + 1] =
-    "/rtw rolls [on|off|test|manage|confirm|chat|compact [on|off|test]|window|greed|pass|clearrule|rules|contrast|grace|size <24-96>|max <1-6>|grow up|down|timer|keybinds|bind|history <5-100>|clear|reset] - loot roll window"
+    APP_SHORT_CMD .. " rolls [on|off|test|manage|confirm|chat|compact [on|off|test]|window|greed|pass|clearrule|rules|contrast|grace|size <24-96>|max <1-6>|grow up|down|timer|keybinds|bind|history <5-100>|clear|reset] - loot roll window"
 
   ClassUtil.loggingOut = false
   EnsureHistoryTable()

@@ -168,7 +168,8 @@ function Manager.CloseAll(exceptName)
       mgr.win:Hide()
     end
   end
-  for _, name in ipairs({ "ReadyToWorkVendorItemsWindow", "ReadyToWorkLootRollRulesWindow" }) do
+  local prefix = (Helper.APP and Helper.APP.framePrefix) or "ReadyToWork"
+  for _, name in ipairs({ prefix .. "VendorItemsWindow", prefix .. "LootRollRulesWindow" }) do
     if name ~= exceptName then
       local f = _G[name]
       if f and f.IsShown and f:IsShown() and f.Hide then
@@ -250,7 +251,7 @@ function Manager.Create(config)
         if win.searchBox and win.searchBox.SetText then win.searchBox:SetText("") end
         if C_Timer and C_Timer.After then
           C_Timer.After(0, function()
-            local sw = _G.ReadyToWorkSettingsWindow
+            local sw = (type(getfenv) == "function" and getfenv(1) or _G)[((Helper.APP and Helper.APP.framePrefix) or "ReadyToWork") .. "SettingsWindow"]
             if keepOver and sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
               if Helper.ReopenSettings then Helper.ReopenSettings()
               elseif Helper.OpenSettings then Helper.OpenSettings() end
@@ -268,7 +269,7 @@ function Manager.Create(config)
         self._openedOverSettings = nil
         if C_Timer and C_Timer.After then
           C_Timer.After(0, function()
-            local sw = _G.ReadyToWorkSettingsWindow
+            local sw = (type(getfenv) == "function" and getfenv(1) or _G)[((Helper.APP and Helper.APP.framePrefix) or "ReadyToWork") .. "SettingsWindow"]
             if sw and not sw:IsShown() and sw._closedAt and math.abs(sw._closedAt - closedAt) < 0.05 then
               if Helper.ReopenSettings then Helper.ReopenSettings()
               elseif Helper.OpenSettings then Helper.OpenSettings() end
@@ -925,7 +926,7 @@ function Manager.Create(config)
     self.page = 1
     self.confirmClear = false
     if config.onOpen then pcall(config.onOpen, self) end
-    local sw = _G.ReadyToWorkSettingsWindow
+    local sw = (type(getfenv) == "function" and getfenv(1) or _G)[((Helper.APP and Helper.APP.framePrefix) or "ReadyToWork") .. "SettingsWindow"]
     win._openedOverSettings = (sw and sw.IsShown and sw:IsShown()) == true
     win:SetFrameStrata(MANAGER_STRATA)
     win:Show()

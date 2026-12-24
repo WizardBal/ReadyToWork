@@ -861,7 +861,7 @@ local function PickUp(want, maxRanks)
     end
     return { kind = "equipmentset", name = name }
   end
-  return nil, "ReadyToWork can't place these"
+  return nil, ((Helper.APP and Helper.APP.title) or "ReadyToWork") .. " can't place these"
 end
 
 local function DropCursor()
@@ -1262,7 +1262,7 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
       -- (the right spell on a lower rank than a load gives, with rank upgrades on, is put on the higher rank)
       if want then right = right + 1 end
     elseif not Placeable(want) then
-      problems[#problems + 1] = ("%s (slot %d): ReadyToWork can't place these"):format(Label(want), slot)
+      problems[#problems + 1] = ("%s (slot %d): %s can't place these"):format(Label(want), slot, (Helper.APP and Helper.APP.title) or "ReadyToWork")
     elseif not Replaceable(have) then
       -- (named as the profile's button that wasn't loaded, and what is in its way)
       problems[#problems + 1] = ("%s (slot %d): %s is there and couldn't be put back"):format(
@@ -1323,7 +1323,7 @@ local function Apply(character, layout, spec, title, trackPending, onDone)
       summary = summary .. " Stopped early: " .. stopped .. "."
     end
     if anyTouched then
-      summary = summary .. " Undo: /rtw bars undo."
+      summary = summary .. " Undo: " .. ((Helper.APP and Helper.APP.shortCmd) or "/rtw") .. " bars undo."
     end
     local speak = stopped and Say or Report
     speak(summary)
@@ -3143,7 +3143,7 @@ function Bars.List()
   local own, other = Bars.Profiles(spec)
   Say(("Bar profiles (you are in %s):"):format(spec and SpecName(spec) or "an unknown spec"))
   if #own + #other == 0 then
-    Say("  none yet. Save one with /rtw bars save Name, or in Settings > Bar profiles.")
+    Say("  none yet. Save one with " .. ((Helper.APP and Helper.APP.shortCmd) or "/rtw") .. " bars save Name, or in Settings > Bar profiles.")
     return
   end
   for _, entry in ipairs(own) do
@@ -3166,7 +3166,7 @@ local function Command(rest, typed)
     Helper.Toggle(settings, word, "Bar profiles")
     Changed()
   elseif not settings.enabled and word ~= "list" and word ~= "" and word ~= "chat" and word ~= "button" then
-    Say("Bar profiles are off: /rtw bars on, or the ReadyToWork menu.")
+    Say("Bar profiles are off: " .. ((Helper.APP and Helper.APP.shortCmd) or "/rtw") .. " bars on, or the " .. ((Helper.APP and Helper.APP.title) or "ReadyToWork") .. " menu.")
   elseif word == "save" then
     if argument == "" and UI then
       UI.AskSaveNew()
@@ -3234,13 +3234,20 @@ local function Command(rest, typed)
     Say(settings.wipeGuard and "Bar wipe auto-restore is on." or "Bar wipe auto-restore is off.")
     Changed()
   else
+    local cmd = (Helper.APP and Helper.APP.shortCmd) or "/rtw"
     Bars.List()
-    Say("  /rtw bars save Name | load Name | update | copy Old = New | rename Old = New | delete Name | undo")
-    Say("  /rtw bars button on | off | reset | guard on | off | chat on | off | on | off")
+    Say("  " .. cmd .. " bars save Name | load Name | update | copy Old = New | rename Old = New | delete Name | undo")
+    Say("  " .. cmd .. " bars button on | off | reset | guard on | off | chat on | off | on | off")
   end
 end
 
 Helper.Feature(function()
+  if Helper.FeatureStandsDown and Helper.FeatureStandsDown("barProfiles") then
+    Helper.commands.bars = function()
+      Helper.Print("BarVault is loaded, so ReadyToWork's built-in Bar profiles stands down. Use /bv or /barvault.")
+    end
+    return
+  end
   T = Helper.BarTools
   settings = Helper.db.barProfiles
   if not T then
@@ -3488,5 +3495,5 @@ Helper.Feature(function()
     end)
   end
   Helper.commands.bars = Command
-  Helper.help[#Helper.help + 1] = "/rtw bars [save | load | update | rename | delete | undo | list] Name - named action bar profiles"
+  Helper.help[#Helper.help + 1] = ((Helper.APP and Helper.APP.shortCmd) or "/rtw") .. " bars [save | load | update | rename | delete | undo | list] Name - named action bar profiles"
 end)

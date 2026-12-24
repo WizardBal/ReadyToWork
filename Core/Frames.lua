@@ -373,8 +373,10 @@ function Helper.MakeMovable(target, key, needsAlt, ...)
       target:HookScript("OnShow", function(self)
         local cur = self._rtwMovableEntry
         if not cur or not cur.title or OWN_HINTS[cur.key] then return end
-        Frames.Hint(cur.key, ("%s: %s to move it, Alt-scroll to resize it. /rtw unlock moves, resizes or resets any ReadyToWork frame.")
-          :format(cur.title, cur.needsAlt and "Alt-drag" or "drag"))
+        local shortCmd = (Helper.APP and Helper.APP.shortCmd) or "/rtw"
+        local appTitle = (Helper.APP and Helper.APP.title) or "ReadyToWork"
+        Frames.Hint(cur.key, ("%s: %s to move it, Alt-scroll to resize it. %s unlock moves, resizes or resets any %s frame.")
+          :format(cur.title, cur.needsAlt and "Alt-drag" or "drag", shortCmd, appTitle))
       end)
     end
   end

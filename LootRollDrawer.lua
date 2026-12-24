@@ -11,7 +11,7 @@
 --     opens quickdrop Auto-Greed / Auto-Pass menu (NO "+ Auto" clutter on cards).
 --   - Zero OnUpdate scripts; zero frames allocated while OFF by default.
 
-local _, Helper = ...
+local ADDON, Helper = ...
 
 local Drawer = {}
 Helper.LootRollDrawer = Drawer
@@ -38,7 +38,9 @@ local DETAIL_HDR_H = 16
 local PASS_SUMMARY_THRESHOLD = 6
 local DEFAULT_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
 local DICE_ICON = "Interface\\Icons\\INV_Misc_Dice_01"
-local MEDIA = "Interface\\AddOns\\ReadyToWork\\Media\\"
+local MEDIA = "Interface\\AddOns\\" .. ADDON .. "\\Media\\"
+local APP_FRAME_PREFIX = (Helper.APP and Helper.APP.framePrefix) or "ReadyToWork"
+local APP_SHORT_CMD = (Helper.APP and Helper.APP.shortCmd) or "/rtw"
 
 local EDGE_DEFAULTS = {
   left   = { "LEFT",   "LEFT",    12,   0 },
@@ -2227,7 +2229,7 @@ RenderVisibleCards = function()
       emptyFS:SetText(('No drops match "%s".'):format(shownQ))
       statusFS:SetText("Esc or X to clear search")
     elseif totalAll == 0 then
-      emptyFS:SetText("No loot drops recorded yet. Use /rtw rolls window test to preview.")
+      emptyFS:SetText("No loot drops recorded yet. Use " .. APP_SHORT_CMD .. " rolls window test to preview.")
       statusFS:SetText("Right-click any drop for Auto-rule")
     else
       emptyFS:SetText("No drops match this filter.")
@@ -2536,7 +2538,7 @@ EnsureUI = function()
   local w = ClampWidth(settings and settings.drawerWidth)
   local def = EDGE_DEFAULTS[edge]
 
-  anchor = CreateFrame("Frame", "ReadyToWorkLootDrawer", UIParent)
+  anchor = CreateFrame("Frame", APP_FRAME_PREFIX .. "LootDrawer", UIParent)
   anchor:SetFrameStrata("MEDIUM")
   anchor:SetClampedToScreen(true)
   anchor:SetSize((edge == "left" or edge == "right") and HANDLE_W or w, (edge == "left" or edge == "right") and HANDLE_H or BAR_H)
@@ -2627,7 +2629,7 @@ EnsureUI = function()
   WireHandleScripts(edgeBar)
 
   -- Expandable drawer panel (anchored outward from fixed anchor; sits behind edge handle/bar while sliding)
-  drawer = CreateFrame("Frame", "ReadyToWorkLootDrawerPanel", anchor)
+  drawer = CreateFrame("Frame", APP_FRAME_PREFIX .. "LootDrawerPanel", anchor)
   drawer:SetFrameStrata("MEDIUM")
   drawer:SetClampedToScreen(true)
   drawer:EnableMouse(true)
@@ -2786,7 +2788,7 @@ EnsureUI = function()
     ClearSearchFocus()
   end)
 
-  searchEdit = CreateFrame("EditBox", "ReadyToWorkLootWindowSearch", searchBar)
+  searchEdit = CreateFrame("EditBox", APP_FRAME_PREFIX .. "LootWindowSearch", searchBar)
   if searchEdit.SetAutoFocus then searchEdit:SetAutoFocus(false) end
   if searchEdit.SetFontObject then searchEdit:SetFontObject("GameFontHighlightSmall") end
   if searchEdit.GetFont and searchEdit.SetFont then
@@ -2906,7 +2908,7 @@ end
 local function EnsureToastUI()
   if toastStack then return toastStack end
   EnsureUI()
-  toastStack = CreateFrame("Frame", "ReadyToWorkLootRollToastStack", anchor)
+  toastStack = CreateFrame("Frame", APP_FRAME_PREFIX .. "LootRollToastStack", anchor)
   toastStack:SetFrameStrata("MEDIUM")
   toastStack:SetFrameLevel(anchor:GetFrameLevel() + 1)
   toastStack:EnableMouse(false)
@@ -4050,6 +4052,7 @@ end
 local zoneSubscribed = false
 
 Helper.Feature(function()
+  if Helper.FeatureStandsDown and Helper.FeatureStandsDown("lootRoll") then return end
   settings = Helper.db and Helper.db.lootRoll or nil
   if type(settings) ~= "table" then return end
 
