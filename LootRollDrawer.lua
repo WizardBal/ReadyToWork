@@ -654,12 +654,15 @@ local function NormalizeRecord(raw, keyPrefix, idx)
   local clockAt = tonumber(Plain(raw.clockAt)) or tonumber(Plain(raw.resolvedAt)) or tonumber(Plain(raw.createdAt)) or 0
   local resolvedClock = tonumber(Plain(raw.resolvedClock)) or tonumber(Plain(raw.resolvedAt)) or 0
 
+  local rawLh = tonumber(Plain(raw.lhID)) or tonumber(Plain(raw.lootHistoryID))
+  local lhID = (rawLh and rawLh > 0) and rawLh or nil
+
   return {
     key = key,
     uid = uid,
     id = raw.id,
     rollID = raw.rollID,
-    lhID = raw.lhID or raw.lootHistoryID,
+    lhID = lhID,
     dropKey = dropKey,
     itemID = itemID,
     link = link,

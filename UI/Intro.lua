@@ -14,6 +14,13 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.10",
+    newModule = false,
+    notes = {
+      "All-Pass duplicate fix: fixed items everyone passed on (including Auto-Pass items) appearing twice in your Loot Window and loot roll history. Existing duplicates from recent runs are cleaned up automatically on reload.",
+    },
+  },
+  {
     version = "2.7.9",
     newModule = false,
     notes = {

@@ -817,15 +817,91 @@ function ClassUtil.PackRun(run)
   return true
 end
 
+local sanitizedLists = setmetatable({}, { __mode = "k" })
+
+local function EntryLhID(entry)
+  local v = type(entry) == "table" and entry.lootHistoryID or nil
+  return (type(v) == "number" and v > 0) and v or nil
+end
+
+local function ParseLootHistoryID(text)
+  if type(text) ~= "string" then return nil end
+  local n = tonumber(text:match("|HlootHistory:(%d+)|h"))
+  return (n and n > 0) and n or nil
+end
+
+local function SanitizeHistoryList(list)
+  if type(list) ~= "table" or sanitizedLists[list] then return list end
+  local hasZero = false
+  for i = 1, #list do
+    local e = list[i]
+    if type(e) == "table" and type(e.lootHistoryID) == "number" and e.lootHistoryID <= 0 then
+      hasZero = true
+      break
+    end
+  end
+  sanitizedLists[list] = true
+  if not hasZero then return list end
+
+  local zeroGhosts = {}
+  for i = 1, #list do
+    local e = list[i]
+    if type(e) == "table" and type(e.lootHistoryID) == "number" and e.lootHistoryID <= 0 then
+      e.lootHistoryID = nil
+      if e.allPassed == true and e.resolved == true and not e.rollID and not e.dropKey
+          and (type(e.rolls) ~= "table" or #e.rolls == 0) then
+        zeroGhosts[e] = true
+      end
+    end
+  end
+
+  local function closeInTime(a, b)
+    local ca = a.resolvedClock or a.clockAt or 0
+    local cb = b.resolvedClock or b.clockAt or 0
+    if ca > 0 and cb > 0 and ((ca > 1000000000) == (cb > 1000000000)) then
+      return math.abs(ca - cb) <= 15
+    end
+    local aa, ab = a.at or 0, b.at or 0
+    if aa > 0 and ab > 0 then
+      return math.abs(aa - ab) <= 15
+    end
+    return false
+  end
+
+  for i = #list, 1, -1 do
+    local e = list[i]
+    if zeroGhosts[e] then
+      local dup = false
+      for j = 1, #list do
+        if j ~= i then
+          local other = list[j]
+          if type(other) == "table" and not zeroGhosts[other]
+              and other.allPassed == true and other.resolved == true
+              and other.itemID ~= nil and other.itemID == e.itemID
+              and closeInTime(e, other) then
+            dup = true
+            break
+          end
+        end
+      end
+      if dup then
+        table.remove(list, i)
+      end
+    end
+  end
+  return list
+end
+
 function ClassUtil.RunItems(run)
   if type(run) ~= "table" then return {} end
-  if type(run.items) == "table" then return run.items end
+  if type(run.items) == "table" then return SanitizeHistoryList(run.items) end
   if run.id ~= nil and settings and type(settings.history) == "table"
       and settings.history.runId == run.id and type(settings.history.items) == "table" then
-    return settings.history.items
+    return SanitizeHistoryList(settings.history.items)
   end
   if type(run.packed) == "string" and run.packed ~= "" then
-    return ClassUtil.DecodePacked(run.packed) or {}
+    local decoded = ClassUtil.DecodePacked(run.packed)
+    return decoded and SanitizeHistoryList(decoded) or {}
   end
   return {}
 end
@@ -1023,6 +1099,14 @@ local function EnsureHistoryTable()
         h.runs[1].items = h.items
       end
       h.runs[1].packed = nil
+    end
+  end
+  SanitizeHistoryList(h.items)
+  SanitizeHistoryList(h.world)
+  for i = 1, #h.runs do
+    local r = h.runs[i]
+    if type(r) == "table" and type(r.items) == "table" then
+      SanitizeHistoryList(r.items)
     end
   end
   return h
@@ -1369,6 +1453,7 @@ local function RecordChatHistoryStart(link, lhID, opts)
   end
   local now = Now()
   local clk = Clock()
+  lhID = (type(lhID) == "number" and lhID > 0) and lhID or nil
   local entry = {
     uid = NextEntryUID(),
     lootHistoryID = lhID,
@@ -1482,7 +1567,7 @@ local function FindHistoryInList(list, key, id, opts)
   if type(list) ~= "table" or #list == 0 then return nil end
   opts = type(opts) == "table" and opts or {}
   local preferUnresolved = opts.preferUnresolved
-  local lootHistoryID = opts.lootHistoryID
+  local lootHistoryID = (type(opts.lootHistoryID) == "number" and opts.lootHistoryID > 0) and opts.lootHistoryID or nil
   local allowLootUpgrade = opts.allowLootUpgrade
   local isNumericRoll = opts.isNumericRoll == true
   local playerName = opts.playerName
@@ -1516,7 +1601,7 @@ local function FindHistoryInList(list, key, id, opts)
   if lootHistoryID then
     for i = 1, #list do
       local entry = list[i]
-      if not entry.resolved and entry.lootHistoryID == lootHistoryID and matches(entry)
+      if not entry.resolved and EntryLhID(entry) == lootHistoryID and matches(entry)
           and (not dropKey or not entry.dropKey) and not playerAlreadyRolled(entry) then
         return entry
       end
@@ -1531,7 +1616,7 @@ local function FindHistoryInList(list, key, id, opts)
     if lootHistoryID then
       for i = #list, 1, -1 do
         local entry = list[i]
-        if entry.resolved and not entry.directLoot and entry.lootHistoryID == lootHistoryID
+        if entry.resolved and not entry.directLoot and EntryLhID(entry) == lootHistoryID
             and matches(entry) and (not dropKey or not entry.dropKey)
             and EntryWithinSec(entry, C.LATE_ROLL_WINDOW_SEC, now, clk) then
           local found, hasNum = PlayerRollState(entry, playerName)
@@ -1554,8 +1639,9 @@ local function FindHistoryInList(list, key, id, opts)
   if preferUnresolved ~= false then
     for i = 1, #list do
       local entry = list[i]
+      local eLh = EntryLhID(entry)
       if not entry.resolved and matches(entry) and (not dropKey or not entry.dropKey)
-          and (not lootHistoryID or not entry.lootHistoryID or entry.lootHistoryID == lootHistoryID)
+          and (not lootHistoryID or not eLh or eLh == lootHistoryID)
           and not playerAlreadyRolled(entry) then
         if lootHistoryID then entry.lootHistoryID = lootHistoryID end
         return entry
@@ -1569,7 +1655,7 @@ local function FindHistoryInList(list, key, id, opts)
       local entry = list[i]
       if entry.resolvedByLootItem == true and matches(entry) and (not dropKey or not entry.dropKey)
           and EntryWithinSec(entry, 15, now, clk) then
-        if lootHistoryID and not entry.lootHistoryID then entry.lootHistoryID = lootHistoryID end
+        if lootHistoryID and not EntryLhID(entry) then entry.lootHistoryID = lootHistoryID end
         return entry
       end
     end
@@ -1619,13 +1705,14 @@ local function FindHistoryInList(list, key, id, opts)
   if opts.isResolve then
     for i = #list, 1, -1 do
       local entry = list[i]
+      local eLh = EntryLhID(entry)
       if entry.resolved and not entry.directLoot and matches(entry)
-          and (not lootHistoryID or not entry.lootHistoryID or entry.lootHistoryID == lootHistoryID)
+          and (not lootHistoryID or not eLh or eLh == lootHistoryID)
           and EntryWithinSec(entry, 15, now, clk) then
         if (allPassed and entry.allPassed)
             or (winnerName and ClassUtil.SamePlayer(entry.winner, winnerName)
               and (not winnerRoll or not entry.winnerRoll or entry.winnerRoll == winnerRoll)) then
-          if lootHistoryID and not entry.lootHistoryID then entry.lootHistoryID = lootHistoryID end
+          if lootHistoryID and not eLh then entry.lootHistoryID = lootHistoryID end
           return entry
         end
       end
@@ -1633,13 +1720,14 @@ local function FindHistoryInList(list, key, id, opts)
   elseif opts.isSelection and playerName then
     for i = #list, 1, -1 do
       local entry = list[i]
+      local eLh = EntryLhID(entry)
       if entry.resolved and not entry.directLoot and matches(entry)
-          and ((lootHistoryID and entry.lootHistoryID == lootHistoryID)
-            or (not entry.lootHistoryID and entry.dropKey ~= nil))
+          and ((lootHistoryID and eLh == lootHistoryID)
+            or (not eLh and entry.dropKey ~= nil))
           and EntryWithinSec(entry, 15, now, clk) then
         local found, _, existingRoll = PlayerRollState(entry, playerName)
         if (not found) or (existingRoll and opts.choice and existingRoll.choice == opts.choice) then
-          if lootHistoryID and not entry.lootHistoryID then entry.lootHistoryID = lootHistoryID end
+          if lootHistoryID and not eLh then entry.lootHistoryID = lootHistoryID end
           return entry
         end
       end
@@ -1647,13 +1735,14 @@ local function FindHistoryInList(list, key, id, opts)
   elseif isNumericRoll and playerName and opts.rollNum then
     for i = #list, 1, -1 do
       local entry = list[i]
+      local eLh = EntryLhID(entry)
       if entry.resolved and not entry.directLoot and matches(entry)
-          and ((lootHistoryID and entry.lootHistoryID == lootHistoryID)
-            or (not entry.lootHistoryID and entry.dropKey ~= nil))
+          and ((lootHistoryID and eLh == lootHistoryID)
+            or (not eLh and entry.dropKey ~= nil))
           and EntryWithinSec(entry, 15, now, clk) then
         local found, _, existingRoll = PlayerRollState(entry, playerName)
         if found and existingRoll and existingRoll.roll == opts.rollNum then
-          if lootHistoryID and not entry.lootHistoryID then entry.lootHistoryID = lootHistoryID end
+          if lootHistoryID and not eLh then entry.lootHistoryID = lootHistoryID end
           return entry
         end
       end
@@ -1976,7 +2065,7 @@ local function OnLootChat(text)
   text = Plain(text)
   if type(text) ~= "string" or text == "" then return end
   local p = Patterns()
-  local lhID = tonumber(text:match("|HlootHistory:(%d+)|h"))
+  local lhID = ParseLootHistoryID(text)
 
   local function findOrStart(link, opts)
     if not link then return nil end
