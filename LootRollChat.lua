@@ -659,7 +659,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
       local rLh = RecLhID(rec)
       local idMatch = (rLh == lhID) or (not rLh and DropKeyLhID(rec.dropKey) == lhID)
       if SameRun(rec, activeRunId) and rec.resolved and idMatch
-          and rec.resolvedAt and (now1b - rec.resolvedAt) <= 30
+          and rec.resolvedAt and (now1b - rec.resolvedAt) <= 360
           and ((not key and not id) or LinkMatchesRecord(rec, key, id))
           and (not dropKey or not rec.dropKey or rec.dropKey == dropKey) then
         if mode == "resolve" or (extra and extra.fromLootHistory) then
@@ -720,8 +720,10 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     end
     for i = #records, 1, -1 do
       local rec = records[i]
+      local boundLh = RecLhID(rec) or DropKeyLhID(rec.dropKey)
       if SameRun(rec, activeRunId) and rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
-          and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey) then
+          and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
+          and (not lhID or not boundLh or boundLh == lhID) then
         local found, hasNum = PlayerRollState(rec, playerName)
         if found and not hasNum then return fillLink(rec) end
       end
@@ -751,9 +753,10 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     for i = #records, 1, -1 do
       local rec = records[i]
       local rLh = RecLhID(rec)
+      local boundLh = rLh or DropKeyLhID(rec.dropKey)
       if SameRun(rec, activeRunId) and rec.resolvedByLootItem == true and rec.resolvedAt and (now - rec.resolvedAt) <= 10
           and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
-          and (not lhID or not rLh or rLh == lhID) then
+          and (not lhID or not boundLh or boundLh == lhID) then
         if lhID and not (extra and extra.fromLootHistory) and not rLh then
           rec.lhID = lhID
           recordsByLhID[lhID] = rec
@@ -832,8 +835,10 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     local now = Clock()
     for i = #records, 1, -1 do
       local rec = records[i]
+      local boundLh = RecLhID(rec) or DropKeyLhID(rec.dropKey)
       if SameRun(rec, activeRunId) and rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= LATE_ROLL_WINDOW_SEC
           and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
+          and (not lhID or not boundLh or boundLh == lhID)
           and not playerAlreadyRolled(rec) then
         if lhID and not RecLhID(rec) then
           rec.lhID = lhID

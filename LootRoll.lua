@@ -1741,7 +1741,7 @@ local function FindHistoryInList(list, key, id, opts)
       local idMatch = (eLh == lootHistoryID) or (not eLh and DropKeyLhID(entry.dropKey) == lootHistoryID)
       if entry.resolved and not entry.directLoot and idMatch
           and matches(entry) and (not dropKey or not entry.dropKey or entry.dropKey == dropKey)
-          and EntryWithinSec(entry, 30, now, clk) then
+          and EntryWithinSec(entry, 360, now, clk) then
         if opts.isResolve or opts.fromLootHistory then
           local noConflict = (entry.resolvedByLootItem == true)
             or (allPassed and entry.allPassed)
@@ -1788,8 +1788,10 @@ local function FindHistoryInList(list, key, id, opts)
     end
     for i = #list, 1, -1 do
       local entry = list[i]
+      local boundLh = EntryLhID(entry) or DropKeyLhID(entry.dropKey)
       if entry.resolved and not entry.directLoot and matches(entry)
           and (not dropKey or not entry.dropKey)
+          and (not lootHistoryID or not boundLh or boundLh == lootHistoryID)
           and EntryWithinSec(entry, C.LATE_ROLL_WINDOW_SEC, now, clk) then
         local found, hasNum = PlayerRollState(entry, playerName)
         if found and not hasNum then return entry end
@@ -1816,7 +1818,9 @@ local function FindHistoryInList(list, key, id, opts)
   if allowLootUpgrade then
     for i = #list, 1, -1 do
       local entry = list[i]
+      local boundLh = EntryLhID(entry) or DropKeyLhID(entry.dropKey)
       if entry.resolvedByLootItem == true and matches(entry) and (not dropKey or not entry.dropKey)
+          and (not lootHistoryID or not boundLh or boundLh == lootHistoryID)
           and EntryWithinSec(entry, 15, now, clk) then
         if lootHistoryID and not opts.fromLootHistory and not EntryLhID(entry) then entry.lootHistoryID = lootHistoryID end
         return entry
@@ -1916,8 +1920,10 @@ local function FindHistoryInList(list, key, id, opts)
   if isNumericRoll then
     for i = #list, 1, -1 do
       local entry = list[i]
+      local boundLh = EntryLhID(entry) or DropKeyLhID(entry.dropKey)
       if entry.resolved and not entry.directLoot and matches(entry)
           and (not dropKey or not entry.dropKey)
+          and (not lootHistoryID or not boundLh or boundLh == lootHistoryID)
           and EntryWithinSec(entry, C.LATE_ROLL_WINDOW_SEC, now, clk)
           and not playerAlreadyRolled(entry) then
         return entry

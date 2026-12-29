@@ -14,6 +14,13 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.13",
+    newModule = false,
+    notes = {
+      "Strict per-drop roll isolation: tightened late roll matching so a player's roll on one copy of a multi-drop raid item can never bleed onto another copy that just finished rolling.",
+    },
+  },
+  {
     version = "2.7.12",
     newModule = false,
     notes = {
