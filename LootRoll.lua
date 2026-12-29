@@ -838,60 +838,162 @@ end
 
 local function SanitizeHistoryList(list)
   if type(list) ~= "table" or sanitizedLists[list] then return list end
-  local hasZero = false
+  local hasZero, hasCrossWire, hasOrphan, hasAuth = false, false, false, false
   for i = 1, #list do
     local e = list[i]
-    if type(e) == "table" and type(e.lootHistoryID) == "number" and e.lootHistoryID <= 0 then
-      hasZero = true
-      break
-    end
-  end
-  sanitizedLists[list] = true
-  if not hasZero then return list end
-
-  local zeroGhosts = {}
-  for i = 1, #list do
-    local e = list[i]
-    if type(e) == "table" and type(e.lootHistoryID) == "number" and e.lootHistoryID <= 0 then
-      e.lootHistoryID = nil
-      if e.allPassed == true and e.resolved == true and not e.rollID and not e.dropKey
-          and (type(e.rolls) ~= "table" or #e.rolls == 0) then
-        zeroGhosts[e] = true
+    if type(e) == "table" then
+      local rawLh = e.lootHistoryID
+      if type(rawLh) == "number" and rawLh <= 0 then
+        hasZero = true
+      end
+      local eLh = (type(rawLh) == "number" and rawLh > 0) and rawLh or nil
+      local dLh = DropKeyLhID(e.dropKey)
+      if e.dropKey and dLh and dLh >= 100000 then
+        hasAuth = true
+        if eLh and eLh >= 100000 and eLh ~= dLh then
+          hasCrossWire = true
+        end
+      elseif not e.rollID and not e.dropKey and eLh and eLh >= 100000 then
+        hasOrphan = true
       end
     end
   end
+  sanitizedLists[list] = true
+  if not hasZero and not hasCrossWire and not (hasOrphan and hasAuth) then
+    return list
+  end
 
-  local function closeInTime(a, b)
+  local function closeInTime(a, b, maxSec)
+    local limit = maxSec or 15
     local ca = a.resolvedClock or a.clockAt or 0
     local cb = b.resolvedClock or b.clockAt or 0
     if ca > 0 and cb > 0 and ((ca > 1000000000) == (cb > 1000000000)) then
-      return math.abs(ca - cb) <= 15
+      return math.abs(ca - cb) <= limit
     end
     local aa, ab = a.at or 0, b.at or 0
     if aa > 0 and ab > 0 then
-      return math.abs(aa - ab) <= 15
+      return math.abs(aa - ab) <= limit
     end
     return false
   end
 
-  for i = #list, 1, -1 do
-    local e = list[i]
-    if zeroGhosts[e] then
-      local dup = false
-      for j = 1, #list do
-        if j ~= i then
-          local other = list[j]
-          if type(other) == "table" and not zeroGhosts[other]
-              and other.allPassed == true and other.resolved == true
-              and other.itemID ~= nil and other.itemID == e.itemID
-              and closeInTime(e, other) then
-            dup = true
-            break
+  if hasZero then
+    local zeroGhosts = {}
+    for i = 1, #list do
+      local e = list[i]
+      if type(e) == "table" and type(e.lootHistoryID) == "number" and e.lootHistoryID <= 0 then
+        e.lootHistoryID = nil
+        if e.allPassed == true and e.resolved == true and not e.rollID and not e.dropKey
+            and (type(e.rolls) ~= "table" or #e.rolls == 0) then
+          zeroGhosts[e] = true
+        end
+      end
+    end
+    for i = #list, 1, -1 do
+      local e = list[i]
+      if zeroGhosts[e] then
+        local dup = false
+        for j = 1, #list do
+          if j ~= i then
+            local other = list[j]
+            if type(other) == "table" and not zeroGhosts[other]
+                and other.allPassed == true and other.resolved == true
+                and other.itemID ~= nil and other.itemID == e.itemID
+                and closeInTime(e, other, 15) then
+              dup = true
+              break
+            end
+          end
+        end
+        if dup then
+          table.remove(list, i)
+        end
+      end
+    end
+  end
+
+  if hasCrossWire or (hasOrphan and hasAuth) then
+    local authByKey = {}
+    for i = 1, #list do
+      local e = list[i]
+      if type(e) == "table" and e.dropKey then
+        local dLh = DropKeyLhID(e.dropKey)
+        local eLh = EntryLhID(e)
+        if dLh and dLh >= 100000 then
+          if eLh and eLh >= 100000 and eLh ~= dLh then
+            e.lootHistoryID = dLh
+          end
+          if e.itemID then
+            authByKey[tostring(e.itemID) .. ":" .. tostring(dLh)] = e
           end
         end
       end
-      if dup then
-        table.remove(list, i)
+    end
+
+    local function findPlayerRoll(rolls, who)
+      if type(rolls) ~= "table" or type(who) ~= "string" or who == "" then return nil end
+      for k = 1, #rolls do
+        local r = rolls[k]
+        if type(r) == "table" and ClassUtil.SamePlayer(r.name, who) then
+          return r
+        end
+      end
+      return nil
+    end
+
+    for i = #list, 1, -1 do
+      local e = list[i]
+      if type(e) == "table" and not e.rollID and not e.dropKey and e.itemID then
+        local eLh = EntryLhID(e)
+        local auth = eLh and eLh >= 100000 and authByKey[tostring(e.itemID) .. ":" .. tostring(eLh)] or nil
+        if auth and auth ~= e then
+          local sameWin = auth.winner and e.winner and ClassUtil.SamePlayer(auth.winner, e.winner)
+            and (not auth.winnerRoll or not e.winnerRoll or auth.winnerRoll == e.winnerRoll)
+          if sameWin then
+            if type(auth.winnerRoll) == "number" and auth.winnerRoll > 0 and type(e.rolls) == "table" and #e.rolls > 0 then
+              local authWinR = findPlayerRoll(auth.rolls, auth.winner)
+              local orphanWinR = findPlayerRoll(e.rolls, auth.winner)
+              if orphanWinR and orphanWinR.roll == auth.winnerRoll
+                  and (not authWinR or authWinR.roll ~= auth.winnerRoll) then
+                -- Repair pre-v2.7.11 cross-wired numeric rolls on auth using the true orphan rolls.
+                local repaired = {}
+                local seen = {}
+                for k = 1, #e.rolls do
+                  local r = e.rolls[k]
+                  if type(r) == "table" and type(r.name) == "string" then
+                    repaired[#repaired + 1] = r
+                    seen[r.name:lower()] = true
+                  end
+                end
+                for k = 1, #(auth.rolls or {}) do
+                  local r = auth.rolls[k]
+                  if type(r) == "table" and type(r.name) == "string"
+                      and not seen[r.name:lower()] and not (type(r.roll) == "number" and r.roll > 0) then
+                    repaired[#repaired + 1] = r
+                    seen[r.name:lower()] = true
+                  end
+                end
+                auth.rolls = repaired
+              end
+            end
+            table.remove(list, i)
+          elseif e.resolved and not e.winnerRoll and type(e.winner) == "string" and e.winner ~= "" then
+            -- Orphan LOOT_ITEM ghost whose lhID belongs to auth and whose winner won another drop of this item.
+            local wonOther = false
+            for j = 1, #list do
+              local other = list[j]
+              if type(other) == "table" and other ~= e and other.dropKey and other.itemID == e.itemID
+                  and other.winner and ClassUtil.SamePlayer(other.winner, e.winner)
+                  and closeInTime(e, other, 360) then
+                wonOther = true
+                break
+              end
+            end
+            if wonOther then
+              table.remove(list, i)
+            end
+          end
+        end
       end
     end
   end
@@ -1700,8 +1802,9 @@ local function FindHistoryInList(list, key, id, opts)
     for i = 1, #list do
       local entry = list[i]
       local eLh = EntryLhID(entry)
+      local boundLh = eLh or DropKeyLhID(entry.dropKey)
       if not entry.resolved and matches(entry) and (not dropKey or not entry.dropKey)
-          and (not lootHistoryID or not eLh or eLh == lootHistoryID)
+          and (not lootHistoryID or not boundLh or boundLh == lootHistoryID)
           and not playerAlreadyRolled(entry) then
         if lootHistoryID and not opts.fromLootHistory then entry.lootHistoryID = lootHistoryID end
         return entry
@@ -2534,7 +2637,10 @@ local function OnLootChat(text)
     if link and (lootIsSelf or (type(who) == "string" and who ~= "")) then
       local winnerName = lootIsSelf and PlayerName() or (IsMe(who) and PlayerName() or who)
       local mine = lootIsSelf or IsMe(who)
-      local entry = LootRoll.FindUnresolvedEntryForItem and LootRoll.FindUnresolvedEntryForItem(link)
+      if HasRecentRollWinMatch(h, link, winnerName) then
+        return
+      end
+      local entry = LootRoll.FindUnresolvedEntryForItem and LootRoll.FindUnresolvedEntryForItem(link, winnerName)
       if entry then
         entry.winner = winnerName
         entry.winnerIsMe = mine
@@ -2556,9 +2662,6 @@ local function OnLootChat(text)
         entry.resolvedByLootItem = true
         NotifyDrawer(true, entry)
         CoalesceSettingsRefresh()
-        return
-      end
-      if HasRecentRollWinMatch(h, link, winnerName) then
         return
       end
       local quality = QualityFromLink(link) or 0
@@ -5260,11 +5363,17 @@ function LootRoll.HasPendingVisibleRoll(itemID, rollID)
   return false
 end
 
-function LootRoll.FindUnresolvedEntryForItem(link)
+function LootRoll.FindUnresolvedEntryForItem(link, winnerName)
   local entry = FindHistoryForChat(link, true)
   if not entry or entry.resolved then return nil end
-  if (Now() - (entry.at or 0)) > 150 then return nil end
+  if (Now() - (entry.at or 0)) > 360 then return nil end
   if LootRoll.HasPendingVisibleRoll(entry.itemID, entry.rollID) then return nil end
+  if type(winnerName) == "string" and winnerName ~= "" then
+    local found, hasNum, existingRoll = PlayerRollState(entry, winnerName)
+    if found and not hasNum and existingRoll and (existingRoll.choice == "pass" or existingRoll.choice == "autopass") then
+      return nil
+    end
+  end
   return entry
 end
 

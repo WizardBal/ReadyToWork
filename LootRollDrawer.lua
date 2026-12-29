@@ -751,7 +751,7 @@ local function SameDrop(a, b)
   if a.lhID and b.lhID then
     if a.lhID ~= b.lhID then return false end
     local dt = cd or ad
-    if dt ~= nil then return dt <= 180 end
+    if dt ~= nil then return dt <= 360 end
     return true
   end
 
@@ -782,12 +782,12 @@ local function SameDrop(a, b)
 
   if a.rollID and b.rollID and a.rollID == b.rollID then
     local rcd = SameScaleDiff(a.clockAt, b.clockAt)
-    if rcd ~= nil then return rcd <= 180 end
-    if ad ~= nil then return ad <= 180 end
+    if rcd ~= nil then return rcd <= 360 end
+    if ad ~= nil then return ad <= 360 end
     return true
   end
 
-  local winSec = useRes and 30 or 90
+  local winSec = useRes and 30 or 360
 
   if a.itemID and b.itemID and a.itemID == b.itemID then
     if a.resolved and b.resolved and a.allPassed == b.allPassed
@@ -800,8 +800,8 @@ local function SameDrop(a, b)
       return false
     end
     if (not a.resolved) or (not b.resolved) then
-      if cd ~= nil then return cd <= 90 end
-      if ad ~= nil then return ad <= 90 end
+      if cd ~= nil then return cd <= 360 end
+      if ad ~= nil then return ad <= 360 end
     end
   end
   return false

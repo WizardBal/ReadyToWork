@@ -1,5 +1,8 @@
 # ReadyToWork Changelog
 
+## 2.7.12 (2026-12-29)
+- **Multi-copy raid loot fix:** Fixed receiving a won item from one copy of a raid drop prematurely closing another copy still being rolled on, extended raid roll tracking to cover full 5-minute 40-player rolls, and automatically cleans up previously mixed-up multi-drop raid entries on reload.
+
 ## 2.7.11 (2026-12-29)
 - **Raid multi-drop roll fix:** Fixed duplicate and mixed-up roll cards when a raid boss drops multiple copies of the same item at once (such as Tier helms on Onyxia) so every copy tracks its own votes and winner cleanly.
 - **Reliable 40-player raid winners:** Opening the Loot Window or finishing a burst of raid rolls now automatically fills in any winners that arrived during heavy raid chat traffic instead of leaving items stuck as unresolved.

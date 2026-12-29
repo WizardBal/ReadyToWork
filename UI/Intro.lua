@@ -14,6 +14,13 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.12",
+    newModule = false,
+    notes = {
+      "Multi-copy raid loot fix: fixed receiving a won item from one copy of a raid drop prematurely closing another copy still being rolled on, extended raid roll tracking for full 5-minute 40-player rolls, and automatically cleans up previously mixed-up multi-drop raid entries on reload.",
+    },
+  },
+  {
     version = "2.7.11",
     newModule = false,
     notes = {

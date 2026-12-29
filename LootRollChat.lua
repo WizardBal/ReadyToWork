@@ -18,7 +18,7 @@ Helper.LootRollChat = Chat
 
 local MAX_RECORDS = 80
 local MAX_LINE_CACHE = 64
-local LOOT_ABSORB_WINDOW_SEC = 8
+local LOOT_ABSORB_WINDOW_SEC = 25
 local LATE_ROLL_WINDOW_SEC = 8
 local LINK_PREFIX = (Helper.APP and Helper.APP.linkPrefix) or "addon:ReadyToWork:roll:"
 local SEP_COLOR = "|cff7f8794"
@@ -576,7 +576,12 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
       if rec.resolved and not rec.allPassed and not rec.lootLineAbsorbed
         and rec.resolvedAt and (now - rec.resolvedAt) <= LOOT_ABSORB_WINDOW_SEC
         and LinkMatchesRecord(rec, key, id) then
-        return rec
+        local winnerOk = (not playerName)
+          or (IsMe(playerName) and rec.winnerIsMe)
+          or (rec.winner and SamePlayer(playerName, rec.winner))
+        if winnerOk then
+          return rec
+        end
       end
     end
     return nil
@@ -587,9 +592,16 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     for i = 1, #records do
       local rec = records[i]
       if not rec.resolved and LinkMatchesRecord(rec, key, id)
-        and (now - (rec.createdAt or 0)) <= 150
+        and (now - (rec.createdAt or 0)) <= 360
         and not HasPendingVisibleRoll(rec.itemID, rec.rollID) then
-        return rec
+        local passSkip = false
+        if type(playerName) == "string" and playerName ~= "" then
+          local found, hasNum, existingRoll = PlayerRollState(rec, playerName)
+          if found and not hasNum and existingRoll and (existingRoll.choice == "pass" or existingRoll.choice == "autopass") then
+            passSkip = true
+          end
+        end
+        if not passSkip then return rec end
       end
     end
     return nil
@@ -722,8 +734,9 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
   for i = 1, #records do
     local rec = records[i]
     local rLh = RecLhID(rec)
+    local boundLh = rLh or DropKeyLhID(rec.dropKey)
     if SameRun(rec, activeRunId) and not rec.resolved and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
-        and (not lhID or not rLh or rLh == lhID) and not playerAlreadyRolled(rec) then
+        and (not lhID or not boundLh or boundLh == lhID) and not playerAlreadyRolled(rec) then
       if lhID and not (extra and extra.fromLootHistory) then
         rec.lhID = lhID
         recordsByLhID[lhID] = rec
@@ -2015,17 +2028,18 @@ local function IngestChatMessage(text, lineID)
   if lootArgs then
     local link, _, who = ExtractRollArgs(lootArgs)
     if link and (lootIsSelf or (type(who) == "string" and who ~= "")) then
-      if settings and settings.compactChatHideLooted ~= false then
-        local absorbed = FindRecord(link, nil, "lootAbsorb")
-        if absorbed and ((lootIsSelf and absorbed.winnerIsMe)
-            or (not lootIsSelf and absorbed.winner and SamePlayer(who, absorbed.winner))) then
-          absorbed.lootLineAbsorbed = true
+      local winnerName = lootIsSelf and PlayerName() or (IsMe(who) and PlayerName() or who)
+      local absorbed = FindRecord(link, nil, "lootAbsorb", winnerName)
+      if absorbed then
+        absorbed.lootLineAbsorbed = true
+        if settings and settings.compactChatHideLooted ~= false then
           return finish("suppress", absorbed)
         end
+        return finish("pass", absorbed)
       end
-      local pending = FindRecord(link, nil, "pendingLootResolve")
+      local pending = FindRecord(link, nil, "pendingLootResolve", winnerName)
       if not pending and Helper.LootRoll and type(Helper.LootRoll.FindUnresolvedEntryForItem) == "function" then
-        local ok, entry = pcall(Helper.LootRoll.FindUnresolvedEntryForItem, link)
+        local ok, entry = pcall(Helper.LootRoll.FindUnresolvedEntryForItem, link, winnerName)
         if ok and type(entry) == "table" then
           pending = CreateRecord(entry.link or link, entry.lootHistoryID, entry.rollID)
           if type(entry.rolls) == "table" then
@@ -2039,7 +2053,6 @@ local function IngestChatMessage(text, lineID)
         end
       end
       if pending then
-        local winnerName = lootIsSelf and PlayerName() or (IsMe(who) and PlayerName() or who)
         pending.winner = winnerName
         pending.winnerIsMe = lootIsSelf or IsMe(who)
         SyncWinnerFromRolls(pending)
