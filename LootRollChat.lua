@@ -461,9 +461,25 @@ local function ParseLootHistoryID(text)
   return (n and n > 0) and n or nil
 end
 
+local function ExtractLootListID(llk, info)
+  local n = tonumber(Plain(llk))
+  if n and n > 0 then return n end
+  if type(info) == "table" then
+    n = tonumber(Plain(info.lootListKey)) or tonumber(Plain(info.lootListID))
+    if n and n > 0 then return n end
+  end
+  return nil
+end
+
 local function RecLhID(rec)
   local v = type(rec) == "table" and rec.lhID or nil
   return (type(v) == "number" and v > 0) and v or nil
+end
+
+local function DropKeyLhID(dropKey)
+  if type(dropKey) ~= "string" then return nil end
+  local n = tonumber(dropKey:match(":(%d+)$"))
+  return (n and n > 0) and n or nil
 end
 
 local function CreateRecord(link, lhID, rollID, dropKey)
@@ -604,14 +620,75 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     end
   end
 
-  -- Pass 1: exact lhID on an UNRESOLVED record (never blindly return a resolved Orb #1 when Orb #2 is active)
+  -- Pass 1a: exact lhID on an UNRESOLVED record (never blindly return a resolved Orb #1 when Orb #2 is active)
   if lhID then
     for i = 1, #records do
       local rec = records[i]
-      if SameRun(rec, activeRunId) and not rec.resolved and RecLhID(rec) == lhID
+      local rLh = RecLhID(rec)
+      local idMatch = (rLh == lhID) or (not rLh and DropKeyLhID(rec.dropKey) == lhID)
+      if SameRun(rec, activeRunId) and not rec.resolved and idMatch
           and ((not key and not id) or LinkMatchesRecord(rec, key, id))
-          and (not dropKey or not rec.dropKey) and not playerAlreadyRolled(rec) then
+          and (not dropKey or not rec.dropKey or rec.dropKey == dropKey) and not playerAlreadyRolled(rec) then
+        if not (extra and extra.fromLootHistory) and not rLh then
+          rec.lhID = lhID
+          recordsByLhID[lhID] = rec
+        end
         return fillLink(rec)
+      end
+    end
+  end
+
+  -- Pass 1b: exact lhID on a RECENTLY RESOLVED record (runs BEFORE Pass 3 so late lines for resolved
+  -- drop #1 can NEVER steal an unbound unresolved copy #2 of the same item!)
+  if lhID then
+    local now1b = Clock()
+    for i = #records, 1, -1 do
+      local rec = records[i]
+      local rLh = RecLhID(rec)
+      local idMatch = (rLh == lhID) or (not rLh and DropKeyLhID(rec.dropKey) == lhID)
+      if SameRun(rec, activeRunId) and rec.resolved and idMatch
+          and rec.resolvedAt and (now1b - rec.resolvedAt) <= 30
+          and ((not key and not id) or LinkMatchesRecord(rec, key, id))
+          and (not dropKey or not rec.dropKey or rec.dropKey == dropKey) then
+        if mode == "resolve" or (extra and extra.fromLootHistory) then
+          local noConflict = (rec.resolvedByLootItem == true)
+            or (extra and extra.allPassed and rec.allPassed)
+            or (extra and extra.winnerName and rec.winner and SamePlayer(rec.winner, extra.winnerName)
+              and (not extra.winnerRoll or not rec.winnerRoll or rec.winnerRoll == extra.winnerRoll))
+            or (extra and extra.fromLootHistory and not extra.winnerName and not extra.allPassed)
+          if noConflict then
+            if dropKey and not rec.dropKey then
+              rec.dropKey = dropKey
+              recordsByDropKey[dropKey] = rec
+            end
+            if not (extra and extra.fromLootHistory) and not rLh then
+              rec.lhID = lhID
+              recordsByLhID[lhID] = rec
+            end
+            return fillLink(rec)
+          end
+        elseif mode == "recent" and playerName then
+          local found, hasNum, existingRoll = PlayerRollState(rec, playerName)
+          if (found and not hasNum)
+              or (found and extra and extra.rollNum and existingRoll and existingRoll.roll == extra.rollNum) then
+            if not (extra and extra.fromLootHistory) and not rLh then
+              rec.lhID = lhID
+              recordsByLhID[lhID] = rec
+            end
+            return fillLink(rec)
+          end
+        elseif extra and extra.isSelection and playerName then
+          local found, hasNum, existingRoll = PlayerRollState(rec, playerName)
+          if (not found)
+              or (not hasNum and existingRoll and extra.choice and existingRoll.choice == extra.choice)
+              or (hasNum and (now1b - rec.resolvedAt) <= 1.0 and existingRoll and extra.choice and existingRoll.choice == extra.choice) then
+            if not (extra and extra.fromLootHistory) and not rLh then
+              rec.lhID = lhID
+              recordsByLhID[lhID] = rec
+            end
+            return fillLink(rec)
+          end
+        end
       end
     end
   end
@@ -647,7 +724,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
     local rLh = RecLhID(rec)
     if SameRun(rec, activeRunId) and not rec.resolved and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
         and (not lhID or not rLh or rLh == lhID) and not playerAlreadyRolled(rec) then
-      if lhID then
+      if lhID and not (extra and extra.fromLootHistory) then
         rec.lhID = lhID
         recordsByLhID[lhID] = rec
       end
@@ -664,7 +741,7 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
       if SameRun(rec, activeRunId) and rec.resolvedByLootItem == true and rec.resolvedAt and (now - rec.resolvedAt) <= 10
           and LinkMatchesRecord(rec, key, id) and (not dropKey or not rec.dropKey)
           and (not lhID or not rLh or rLh == lhID) then
-        if lhID and not rLh then
+        if lhID and not (extra and extra.fromLootHistory) and not rLh then
           rec.lhID = lhID
           recordsByLhID[lhID] = rec
         end
@@ -676,14 +753,17 @@ local function FindRecord(link, lhID, mode, playerName, dropKey, extra)
       for i = #records, 1, -1 do
         local rec = records[i]
         local rLh = RecLhID(rec)
-        if SameRun(rec, activeRunId) and rec.resolved and rec.resolvedAt and (now - rec.resolvedAt) <= 15
-            and LinkMatchesRecord(rec, key, id)
-            and (not lhID or not rLh or rLh == lhID) then
+        local lhOk = (not lhID or not rLh or rLh == lhID)
+          or (extra.fromLootHistory and dropKey ~= nil and not rec.dropKey)
+        local timeOk = (extra.fromLootHistory and dropKey ~= nil and not rec.dropKey)
+          or (rec.resolvedAt and (now - rec.resolvedAt) <= 15)
+        if SameRun(rec, activeRunId) and rec.resolved and timeOk
+            and LinkMatchesRecord(rec, key, id) and lhOk then
           local sameOutcome = (extra.allPassed and rec.allPassed)
             or (extra.winnerName and rec.winner and SamePlayer(rec.winner, extra.winnerName)
               and (not extra.winnerRoll or not rec.winnerRoll or rec.winnerRoll == extra.winnerRoll))
           if sameOutcome then
-            if lhID and not rLh then
+            if lhID and not rLh and not (extra.fromLootHistory and dropKey ~= nil and rec.resolved) then
               rec.lhID = lhID
               recordsByLhID[lhID] = rec
             end
@@ -931,7 +1011,9 @@ local function UpsertRoll(rec, name, choice, rollNum, isSelf, explicitClass)
     entry.classFile = LookupClass(displayName, mine)
   end
   local lockedFinal = (rec.resolved == true and rec.resolvedByLootItem ~= true)
-  if choice and not (lockedFinal and entry.choice and entry.roll and entry.roll > 0) then
+  local addingMissingRoll = (type(rollNum) == "number" and rollNum > 0)
+    and not (type(entry.roll) == "number" and entry.roll > 0)
+  if choice and not (lockedFinal and entry.choice and not addingMissingRoll) then
     entry.choice = choice
   end
   if type(rollNum) == "number" and rollNum > 0 then
@@ -941,7 +1023,9 @@ local function UpsertRoll(rec, name, choice, rollNum, isSelf, explicitClass)
   end
   if mine then
     entry.isMe = true
-    if choice and not (lockedFinal and rec.myChoice and rec.myRoll and rec.myRoll > 0) then
+    local addingMyRoll = (type(rollNum) == "number" and rollNum > 0)
+      and not (type(rec.myRoll) == "number" and rec.myRoll > 0)
+    if choice and not (lockedFinal and rec.myChoice and not addingMyRoll) then
       rec.myChoice = choice
     end
     if type(rollNum) == "number" and rollNum > 0 then
@@ -2179,13 +2263,8 @@ Helper.Feature(function()
     end
   end)
 
-  Helper.On("LOOT_HISTORY_UPDATE_DROP", function(encounterID, lootListKey)
-    if not IsActive() then return end
-    if not (C_LootHistory and type(C_LootHistory.GetSortedInfoForDrop) == "function") then return end
-    local enc = Plain(encounterID)
-    local llk = Plain(lootListKey)
-    local ok, info = pcall(C_LootHistory.GetSortedInfoForDrop, enc, llk)
-    if not (ok and type(info) == "table") then return end
+  local function ProcessLootHistoryDrop(enc, llk, info, fallbackIdx)
+    if type(info) ~= "table" then return end
     local link = Plain(info.itemHyperlink)
     if type(link) ~= "string" or link == "" then return end
     local keyPart = llk
@@ -2193,17 +2272,34 @@ Helper.Feature(function()
       keyPart = Plain(info.lootListKey)
       if keyPart == nil then keyPart = Plain(info.lootListID) end
     end
+    if keyPart == nil then keyPart = fallbackIdx end
     local dropKey = (enc ~= nil or keyPart ~= nil)
       and (tostring(enc or "") .. ":" .. tostring(keyPart or "")) or nil
+    local lhID = ExtractLootListID(llk, info)
     local infoAllPassed = Plain(info.allPassed) == true
-    local infoWName, infoWRoll
-    if type(info.winner) == "table" then
-      local wSelf = Plain(info.winner.isSelf) == true
-      infoWName = wSelf and PlayerName() or Plain(info.winner.playerName)
-      infoWRoll = tonumber(Plain(info.winner.roll))
+    local winnerInfo = type(info.winner) == "table" and info.winner or nil
+    if not winnerInfo and type(info.rollInfos) == "table" then
+      for i = 1, #info.rollInfos do
+        local r = info.rollInfos[i]
+        if type(r) == "table" and Plain(r.isWinner) == true then
+          winnerInfo = r
+          break
+        end
+      end
     end
-    local extra = (infoWName or infoAllPassed) and { winnerName = infoWName, winnerRoll = infoWRoll, allPassed = infoAllPassed } or nil
-    local rec = FindRecord(link, nil, "resolve", nil, dropKey, extra) or FindRecord(link, nil, "recent", nil, dropKey, extra)
+    local infoWName, infoWRoll
+    if type(winnerInfo) == "table" then
+      local wSelf = Plain(winnerInfo.isSelf) == true
+      infoWName = wSelf and PlayerName() or Plain(winnerInfo.playerName)
+      infoWRoll = tonumber(Plain(winnerInfo.roll))
+    end
+    local extra = {
+      winnerName = infoWName,
+      winnerRoll = infoWRoll,
+      allPassed = infoAllPassed,
+      fromLootHistory = true,
+    }
+    local rec = FindRecord(link, lhID, "resolve", nil, dropKey, extra)
     if rec and dropKey and not rec.dropKey then
       rec.dropKey = dropKey
       recordsByDropKey[dropKey] = rec
@@ -2211,6 +2307,7 @@ Helper.Feature(function()
     local S = Enum and Enum.EncounterLootDropRollState or {}
     local function mapState(st)
       if st == (S.NeedMainSpec or 0) or st == (S.NeedOffSpec or 1) then return "need" end
+      if st == (S.Transmog or 2) then return "transmog" end
       if st == (S.Greed or 3) then return "greed" end
       if st == (S.Pass or 5) then return "pass" end
     end
@@ -2223,7 +2320,7 @@ Helper.Feature(function()
             local rollVal = tonumber(Plain(r.roll))
             local who = Plain(r.playerName)
             if who and choice then
-              ForwardLiveVote(link, nil, nil, who, choice, rollVal)
+              ForwardLiveVote(link, nil, lhID, who, choice, rollVal)
             end
           end
         end
@@ -2244,33 +2341,33 @@ Helper.Feature(function()
           if who and (choice or rollVal) then
             UpsertRoll(rec, who, choice, rollVal, isSelf, rCls)
             if not isSelf and choice then
-              ForwardLiveVote(link, rec.rollID, nil, who, choice, rollVal)
+              ForwardLiveVote(link, rec.rollID, lhID, who, choice, rollVal)
             end
           end
         end
       end
     end
-    if Plain(info.allPassed) == true then
+    if infoAllPassed then
       rec.allPassed = true
       rec.resolved = true
       rec.resolvedByLootItem = nil
       if not rec.resolvedAt then rec.resolvedAt = Clock() end
-    elseif type(info.winner) == "table" then
-      local wSelf = Plain(info.winner.isSelf) == true
-      local wName = wSelf and PlayerName() or Plain(info.winner.playerName)
+    elseif type(winnerInfo) == "table" then
+      local wSelf = Plain(winnerInfo.isSelf) == true
+      local wName = wSelf and PlayerName() or Plain(winnerInfo.playerName)
       if type(wName) == "string" and wName ~= "" then
         rec.winner = wName
         rec.winnerIsMe = wSelf or IsMe(wName)
-        local wCls = ClassFromRollInfo(info.winner)
+        local wCls = ClassFromRollInfo(winnerInfo)
         if wCls then
           StoreNameClass(wName, wCls)
           rec.winnerClass = wCls
         elseif not rec.winnerClass then
           rec.winnerClass = LookupClass(wName, rec.winnerIsMe)
         end
-        local wRoll = tonumber(Plain(info.winner.roll))
+        local wRoll = tonumber(Plain(winnerInfo.roll))
         if wRoll and wRoll > 0 then rec.winnerRoll = wRoll end
-        local wChoice = mapState(Plain(info.winner.state))
+        local wChoice = mapState(Plain(winnerInfo.state))
         if wChoice then rec.winnerChoice = wChoice end
         rec.resolved = true
         rec.resolvedByLootItem = nil
@@ -2282,6 +2379,29 @@ Helper.Feature(function()
       UpdateRenderedFrames(rec)
       if not wasResolved then
         NotifyListeners(rec, "resolved")
+      end
+    end
+  end
+
+  Helper.On("LOOT_HISTORY_UPDATE_DROP", function(encounterID, lootListKey)
+    if not IsActive() then return end
+    if not (C_LootHistory and type(C_LootHistory.GetSortedInfoForDrop) == "function") then return end
+    local enc = Plain(encounterID)
+    local llk = Plain(lootListKey)
+    local ok, info = pcall(C_LootHistory.GetSortedInfoForDrop, enc, llk)
+    if ok and type(info) == "table" then
+      ProcessLootHistoryDrop(enc, llk, info)
+    end
+  end)
+
+  Helper.On("LOOT_HISTORY_UPDATE_ENCOUNTER", function(encounterID)
+    if not IsActive() then return end
+    if not (C_LootHistory and type(C_LootHistory.GetSortedDropsForEncounter) == "function") then return end
+    local enc = Plain(encounterID)
+    local ok, drops = pcall(C_LootHistory.GetSortedDropsForEncounter, enc)
+    if ok and type(drops) == "table" then
+      for idx = 1, #drops do
+        ProcessLootHistoryDrop(enc, nil, drops[idx], idx)
       end
     end
   end)

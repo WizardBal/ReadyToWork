@@ -732,12 +732,14 @@ end
 
 local function SameDrop(a, b)
   if a.itemID and b.itemID and a.itemID ~= b.itemID then return false end
-  if a.dropKey and b.dropKey and a.dropKey ~= b.dropKey then return false end
-  if a.rollID and b.rollID and a.rollID ~= b.rollID then return false end
   if OutcomesConflict(a, b) then return false end
 
   if a.uid and b.uid and a.uid == b.uid then return true end
-  if a.dropKey and b.dropKey and a.dropKey == b.dropKey then return true end
+
+  -- Authoritative server dropKey (encounterID:lootListKey) takes priority over local client rollID.
+  if a.dropKey and b.dropKey then
+    return a.dropKey == b.dropKey
+  end
 
   local useRes = (a.resolvedClock or 0) > 0 and (b.resolvedClock or 0) > 0
   local ca = useRes and a.resolvedClock or (a.clockAt or 0)
@@ -745,8 +747,28 @@ local function SameDrop(a, b)
   local cd = SameScaleDiff(ca, cb)
   local ad = SameScaleDiff(a.at, b.at)
 
+  -- Authoritative server lootHistoryID (lhID) takes priority over local client rollID.
+  if a.lhID and b.lhID then
+    if a.lhID ~= b.lhID then return false end
+    local dt = cd or ad
+    if dt ~= nil then return dt <= 180 end
+    return true
+  end
+
+  if a.rollID and b.rollID and a.rollID ~= b.rollID then
+    if a.uid and b.uid then return false end
+    if a.resolved and b.resolved and not a.directLoot and not b.directLoot then
+      local sameWin = (a.allPassed and b.allPassed)
+        or (a.winner and b.winner and SamePlayerCI(a.winner, b.winner)
+          and a.winnerRoll and b.winnerRoll and a.winnerRoll == b.winnerRoll
+          and (not a.winnerChoice or not b.winnerChoice or a.winnerChoice == b.winnerChoice))
+      local dt = cd or ad
+      if sameWin and dt ~= nil and dt <= 15 then return true end
+    end
+    return false
+  end
+
   if a.uid and b.uid and a.uid ~= b.uid then
-    if a.lhID and b.lhID and a.lhID ~= b.lhID then return false end
     if not (a.resolved and b.resolved) or a.directLoot or b.directLoot then return false end
     if a.myChoice and b.myChoice and a.myChoice ~= b.myChoice then return false end
     local sameWin = (a.allPassed and b.allPassed)
@@ -760,21 +782,14 @@ local function SameDrop(a, b)
 
   if a.rollID and b.rollID and a.rollID == b.rollID then
     local rcd = SameScaleDiff(a.clockAt, b.clockAt)
-    if rcd ~= nil then return rcd <= 120 end
-    if ad ~= nil then return ad <= 120 end
+    if rcd ~= nil then return rcd <= 180 end
+    if ad ~= nil then return ad <= 180 end
     return true
   end
 
   local winSec = useRes and 30 or 90
 
-  if a.lhID and b.lhID and a.lhID == b.lhID then
-    if cd ~= nil then return cd <= winSec end
-    if ad ~= nil then return ad <= winSec end
-    return true
-  end
-
   if a.itemID and b.itemID and a.itemID == b.itemID then
-    if a.lhID and b.lhID and a.lhID ~= b.lhID then return false end
     if a.resolved and b.resolved and a.allPassed == b.allPassed
         and ((a.allPassed and b.allPassed)
           or (a.winner and b.winner and SamePlayerCI(a.winner, b.winner)
@@ -785,14 +800,15 @@ local function SameDrop(a, b)
       return false
     end
     if (not a.resolved) or (not b.resolved) then
-      if cd ~= nil then return cd <= 15 end
-      if ad ~= nil then return ad <= 15 end
+      if cd ~= nil then return cd <= 90 end
+      if ad ~= nil then return ad <= 90 end
     end
   end
   return false
 end
 
 local function MergeDrop(dst, src)
+  local promoted = src.resolved and not dst.resolved
   if not dst.uid and src.uid then dst.uid = src.uid end
   if not dst.id and src.id then dst.id = src.id end
   if not dst.rollID and src.rollID then dst.rollID = src.rollID end
@@ -805,23 +821,23 @@ local function MergeDrop(dst, src)
   if not dst.quality and src.quality then dst.quality = src.quality end
   if not dst.count and src.count then dst.count = src.count end
   if src.directLoot then dst.directLoot = true end
-  if src.resolved and not dst.resolved then dst.resolved = true end
-  if not dst.winner and src.winner then dst.winner = src.winner end
-  if not dst.winnerClass and src.winnerClass then dst.winnerClass = src.winnerClass end
+  if promoted then dst.resolved = true end
+  if (promoted or not dst.winner) and src.winner then dst.winner = src.winner end
+  if (promoted or not dst.winnerClass) and src.winnerClass then dst.winnerClass = src.winnerClass end
   if src.winnerIsMe then dst.winnerIsMe = true end
-  if not dst.winnerChoice and src.winnerChoice then dst.winnerChoice = src.winnerChoice end
-  if not dst.winnerRoll and src.winnerRoll then dst.winnerRoll = src.winnerRoll end
+  if (promoted or not dst.winnerChoice) and src.winnerChoice then dst.winnerChoice = src.winnerChoice end
+  if (promoted or not dst.winnerRoll) and src.winnerRoll then dst.winnerRoll = src.winnerRoll end
   if not dst.myChoice and src.myChoice then dst.myChoice = src.myChoice end
   if not dst.myRoll and src.myRoll then dst.myRoll = src.myRoll end
   if not dst.zone and src.zone then dst.zone = src.zone end
   if src.isWorld then dst.isWorld = true end
   if src.inDungeon then dst.inDungeon = true end
-  if src.allPassed and #dst.rolls == 0 then dst.allPassed = true end
+  if src.allPassed and not dst.winner then dst.allPassed = true end
   local srcNums = CountNumericRolls(src.rolls)
   local dstNums = CountNumericRolls(dst.rolls)
   local prevRolls = dst.rolls
   local otherRolls = src.rolls
-  if srcNums > dstNums or (srcNums == dstNums and #src.rolls > #dst.rolls) then
+  if (promoted and #(src.rolls or {}) > 0) or srcNums > dstNums or (srcNums == dstNums and #src.rolls > #dst.rolls) then
     dst.rolls = src.rolls
     otherRolls = prevRolls
   end
@@ -3393,6 +3409,9 @@ function Drawer.SetTucked(wantTucked, instant)
   else
     unreadCount = 0
     ClearGhostToasts()
+    if Helper.LootRoll and type(Helper.LootRoll.SyncUnresolvedFromLootHistory) == "function" then
+      Helper.LootRoll.SyncUnresolvedFromLootHistory()
+    end
     InvalidateData()
   end
   if Drawer.IsEnabled() or demoRecords then

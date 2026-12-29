@@ -1,5 +1,9 @@
 # ReadyToWork Changelog
 
+## 2.7.11 (2026-12-29)
+- **Raid multi-drop roll fix:** Fixed duplicate and mixed-up roll cards when a raid boss drops multiple copies of the same item at once (such as Tier helms on Onyxia) so every copy tracks its own votes and winner cleanly.
+- **Reliable 40-player raid winners:** Opening the Loot Window or finishing a burst of raid rolls now automatically fills in any winners that arrived during heavy raid chat traffic instead of leaving items stuck as unresolved.
+
 ## 2.7.10 (2026-12-26)
 - **All-Pass duplicate fix:** Fixed an issue where items everyone passed on (including Auto-Pass items) could appear twice in your Loot Window and loot roll history. Existing duplicates from recent runs are cleaned up automatically on reload.
 

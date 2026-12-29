@@ -14,6 +14,14 @@ local WHATS_NEW_LINK = "|cff33d996|H" .. WHATS_NEW_LINK_TYPE .. "|h[What's New]|
 
 local CHANGELOG = {
   {
+    version = "2.7.11",
+    newModule = false,
+    notes = {
+      "Raid multi-drop roll fix: fixed duplicate and mixed-up roll cards when a raid boss drops multiple copies of the same item at once (such as Tier helms on Onyxia), keeping each copy's votes and winner separate.",
+      "Reliable 40-player raid winners: opening the Loot Window or finishing a burst of raid rolls now fills in any winners missed during heavy raid chat traffic.",
+    },
+  },
+  {
     version = "2.7.10",
     newModule = false,
     notes = {
